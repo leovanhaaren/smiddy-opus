@@ -1,0 +1,6 @@
+data: {"id":"gen-fixture-5","choices":[{"index":0,"delta":{"content":"Partial"},"finish_reason":null}]}
+
+data: {"error":{"code":502,"message":"Upstream provider error"}}
+
+data: [DONE]
+

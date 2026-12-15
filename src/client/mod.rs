@@ -1,0 +1,823 @@
+//! The terminal client. It draws an editable composer before doing anything
+//! else, then connects to (or starts) the daemon in the background.
+
+pub mod app;
+pub mod conn;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEvent};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::ExecutableCommand;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use tokio::sync::mpsc;
+
+use crate::ids::new_id;
+use crate::paths::Paths;
+use crate::protocol::{Request, Response};
+use crate::session::MAX_PROMPT_BYTES;
+use app::{Action, App, Link, NoticeKind, TurnState};
+use conn::{Conn, ConnectError, RequestError};
+
+/// How long Ctrl+Q waits for in-flight commands to be answered.
+const QUIT_ACK_WAIT: Duration = Duration::from_secs(3);
+/// How soon an inconclusive submit is asked about again.
+const RECHECK: Duration = Duration::from_millis(500);
+
+enum Msg {
+    Key(KeyEvent),
+    Paste(String),
+    Resize,
+    InputClosed,
+    Connected(Arc<Conn>, String),
+    /// Connecting or opening the session failed. `unreachable`: nothing
+    /// answers on the socket; `stopping`: the daemon refuses new clients.
+    ConnectFailed {
+        error: String,
+        unreachable: bool,
+        stopping: bool,
+    },
+    Event(crate::store::Event),
+    Stopping(usize),
+    WatchEnded(String),
+    Submitted {
+        command_id: String,
+        result: Result<Response, RequestError>,
+    },
+    Queried {
+        command_id: String,
+        result: Result<Response, RequestError>,
+    },
+    Recheck(String),
+    /// A cancel or retry finished; `id` matches its tracking entry.
+    Reply {
+        id: u64,
+        what: &'static str,
+        result: Result<Response, String>,
+    },
+}
+
+/// Restores the terminal even when the client panics or errors out.
+struct TermGuard;
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        let _ = std::io::stdout().execute(DisableBracketedPaste);
+        let _ = disable_raw_mode();
+        let _ = std::io::stdout().execute(LeaveAlternateScreen);
+        let _ = std::io::stdout().execute(crossterm::cursor::Show);
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    let paths = Paths::resolve()?;
+    // Raw mode first, so keys typed while starting stay in the tty buffer.
+    enable_raw_mode().map_err(|e| format!("this terminal does not support raw mode: {e}"))?;
+    let guard = TermGuard;
+    std::io::stdout()
+        .execute(EnterAlternateScreen)
+        .map_err(|e| e.to_string())?;
+    // Pasted text arrives as one event, so a newline in it never sends.
+    let _ = std::io::stdout().execute(EnableBracketedPaste);
+    let mut term =
+        Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(|e| e.to_string())?;
+    let mut app = App::new();
+    term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let result = rt.block_on(run_loop(paths, &mut term, &mut app));
+    drop(term);
+    drop(guard);
+    match &result {
+        Err(e) => eprintln!("smiddy: {e}"),
+        Ok(exit) => {
+            for line in &exit.lines {
+                println!("{line}");
+            }
+        }
+    }
+    result.map(|_| ())
+}
+
+/// What the shell is told after the client exits.
+#[derive(Default)]
+struct Exit {
+    lines: Vec<String>,
+}
+
+fn spawn_input(tx: mpsc::UnboundedSender<Msg>) {
+    std::thread::spawn(move || loop {
+        let msg = match crossterm::event::read() {
+            Ok(TermEvent::Key(k)) => Msg::Key(k),
+            Ok(TermEvent::Paste(s)) => Msg::Paste(s),
+            Ok(TermEvent::Resize(..)) => Msg::Resize,
+            Ok(_) => continue,
+            Err(_) => {
+                let _ = tx.send(Msg::InputClosed);
+                return;
+            }
+        };
+        if tx.send(msg).is_err() {
+            return;
+        }
+    });
+}
+
+/// Connect, and open the session. Only the first connection of a client may
+/// start a daemon; once a client has been connected, a daemon that went
+/// away (stopped, crashed or drained) is never started again by it.
+fn spawn_connect(
+    paths: Paths,
+    session: Option<String>,
+    tx: mpsc::UnboundedSender<Msg>,
+    delay: Duration,
+    may_start: bool,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if let Some(ms) = std::env::var("SMIDDY_TEST_CONNECT_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            // Test hook: hold the connection back to observe the pre-connect composer.
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        let connected = if may_start {
+            conn::connect_or_start(&paths).await.map_err(|e| (e, false))
+        } else {
+            Conn::connect(&paths).await.map_err(|e| match e {
+                ConnectError::Unreachable(m) => (m, true),
+                ConnectError::Fatal(m) => (m, false),
+            })
+        };
+        let conn = match connected {
+            Ok(c) => Arc::new(c),
+            Err((error, unreachable)) => {
+                let _ = tx.send(Msg::ConnectFailed {
+                    error,
+                    unreachable,
+                    stopping: false,
+                });
+                return;
+            }
+        };
+        let msg = match conn.request(Request::Open { session }).await {
+            Ok(Response::Session { session, .. }) => Msg::Connected(conn, session),
+            Ok(Response::Error { code, message }) => Msg::ConnectFailed {
+                stopping: code == "stopping",
+                error: message,
+                unreachable: false,
+            },
+            Ok(other) => Msg::ConnectFailed {
+                error: format!("unexpected reply {other:?}"),
+                unreachable: false,
+                stopping: false,
+            },
+            Err(error) => Msg::ConnectFailed {
+                error,
+                unreachable: true,
+                stopping: false,
+            },
+        };
+        let _ = tx.send(msg);
+    });
+}
+
+fn spawn_watch(conn: Arc<Conn>, session: String, after: i64, tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let mut rx = match conn.watch(session, after).await {
+            Ok(rx) => rx,
+            Err(e) => {
+                let _ = tx.send(Msg::WatchEnded(e));
+                return;
+            }
+        };
+        // Read the watch until it ends. The connection reader forwards every
+        // message, a stop notice included, before it closes the channel, so
+        // nothing queued is lost to a closing connection.
+        let reason = loop {
+            match rx.recv().await {
+                Some(Response::Event { event }) => {
+                    if tx.send(Msg::Event(event)).is_err() {
+                        return;
+                    }
+                }
+                Some(Response::Stopping { running }) => {
+                    let _ = tx.send(Msg::Stopping(running.len()));
+                }
+                Some(Response::WatchEnded { reason }) => break reason,
+                Some(Response::Error { message, .. }) => break message,
+                Some(_) => {}
+                None => break "the daemon connection closed".to_string(),
+            }
+        };
+        let _ = tx.send(Msg::WatchEnded(reason));
+    });
+}
+
+fn submit(
+    conn: Arc<Conn>,
+    session: String,
+    command_id: String,
+    text: String,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    tokio::spawn(async move {
+        let result = conn
+            .request_checked(Request::Submit {
+                command_id: command_id.clone(),
+                session,
+                text,
+            })
+            .await;
+        let _ = tx.send(Msg::Submitted { command_id, result });
+    });
+}
+
+fn query(conn: Arc<Conn>, command_id: String, tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let result = conn
+            .request_checked(Request::Query {
+                command_id: command_id.clone(),
+            })
+            .await;
+        let _ = tx.send(Msg::Queried { command_id, result });
+    });
+}
+
+/// A submit whose outcome is not known yet. It stays until the daemon
+/// answers conclusively; it is never resent blindly.
+#[derive(Clone)]
+struct Unacked {
+    command_id: String,
+    text: String,
+}
+
+/// Where Ctrl+Q stands. Confirmation itself lives in `App` (its key
+/// handling knows that only a second Ctrl+Q confirms).
+#[derive(PartialEq)]
+enum Quit {
+    No,
+    /// Waiting for commands already on their way. Ctrl+Q again asks before
+    /// abandoning them.
+    Finishing,
+    Now,
+}
+
+/// What this client knows about the reply it last acted on, for the line
+/// printed when it detaches.
+#[derive(Clone, Debug, PartialEq)]
+enum Last {
+    None,
+    /// A prompt or retry was admitted as this attempt.
+    Started(i64, i64),
+    /// This client's cancel of this attempt was acknowledged.
+    Cancelled(i64, i64),
+}
+
+struct Client {
+    paths: Paths,
+    tx: mpsc::UnboundedSender<Msg>,
+    conn: Option<Arc<Conn>>,
+    /// A connection attempt is under way.
+    connecting: bool,
+    /// The client was connected once; it never starts a daemon after that.
+    was_connected: bool,
+    unacked: Option<Unacked>,
+    reconnect_delay: Duration,
+    /// An explicit stop was observed.
+    stop_seen: bool,
+    /// Cancel and retry requests sent and not answered yet.
+    in_flight: Vec<(u64, &'static str)>,
+    next_req: u64,
+    quit: Quit,
+    last: Last,
+    /// The terminal closed: no one can answer a question any more.
+    input_closed: bool,
+    /// Outcomes the user may not have seen (failed or unsent commands),
+    /// repeated in the shell after detaching.
+    outcomes: Vec<String>,
+}
+
+impl Client {
+    fn connect_again(&mut self, app: &App) {
+        if self.connecting {
+            return;
+        }
+        self.connecting = true;
+        spawn_connect(
+            self.paths.clone(),
+            app.session.clone(),
+            self.tx.clone(),
+            self.reconnect_delay,
+            false,
+        );
+        self.reconnect_delay = (self.reconnect_delay * 2).min(Duration::from_secs(2));
+    }
+
+    /// Send the queued prompt if nothing is in flight and we are connected.
+    fn pump(&mut self, app: &mut App) {
+        if self.unacked.is_some() {
+            return;
+        }
+        let (Some(c), Some(s)) = (&self.conn, &app.session) else {
+            return;
+        };
+        if let Some(text) = app.queued.take() {
+            let command_id = new_id("c");
+            submit(
+                c.clone(),
+                s.clone(),
+                command_id.clone(),
+                text.clone(),
+                self.tx.clone(),
+            );
+            self.unacked = Some(Unacked { command_id, text });
+        }
+    }
+
+    /// Ask about the uncertain submit again soon, on the current connection.
+    fn recheck_later(&self, command_id: String) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(RECHECK).await;
+            let _ = tx.send(Msg::Recheck(command_id));
+        });
+    }
+
+    fn track(&mut self, app: &mut App, what: &'static str, req: Request) {
+        let Some(c) = self.conn.clone() else {
+            self.outcome(
+                app,
+                format!("Not connected to the daemon, so the {what} was not sent."),
+            );
+            return;
+        };
+        let id = self.next_req;
+        self.next_req += 1;
+        self.in_flight.push((id, what));
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = c.request(req).await;
+            let _ = tx.send(Msg::Reply { id, what, result });
+        });
+    }
+
+    fn busy_with_commands(&self, app: &App) -> bool {
+        self.unacked.is_some() || app.queued.is_some() || !self.in_flight.is_empty()
+    }
+
+    /// Whether a command still waiting can reach the daemon at all.
+    fn can_progress(&self) -> bool {
+        self.conn.is_some() || self.connecting
+    }
+
+    /// Show an outcome, and keep it for the shell: a notice can be cleared
+    /// by the very next key, Ctrl+Q included.
+    fn outcome(&mut self, app: &mut App, text: String) {
+        self.outcomes.push(text.clone());
+        app.notify(text, NoticeKind::Transient);
+    }
+
+    /// The daemon refused or never received a prompt: give it back without
+    /// overwriting what the user typed since. A prompt returned while
+    /// finishing stops the detach, so it is never dropped silently.
+    fn give_back(&mut self, app: &mut App, text: String, message: String, kind: NoticeKind) {
+        if self.quit == Quit::Finishing {
+            self.quit = Quit::No;
+            app.notify(
+                format!("{message} Your prompt is back in the composer; detaching stopped."),
+                NoticeKind::Sticky,
+            );
+            app.give_back(text);
+            return;
+        }
+        app.give_back(text);
+        app.notify(message, kind);
+    }
+
+    /// What leaving now would lose, if anything.
+    fn would_lose(&self, app: &App) -> Option<&'static str> {
+        if !app.composer.text.trim().is_empty() {
+            Some("Unsent text is not kept.")
+        } else if self.busy_with_commands(app) && !self.can_progress() {
+            Some("Not sent and cannot be now.")
+        } else {
+            None
+        }
+    }
+
+    /// Ctrl+Q: leave, finish what is on its way first, or ask once.
+    fn request_quit(&mut self, app: &mut App) {
+        // Nobody is left to confirm when the terminal is gone.
+        if self.input_closed {
+            self.quit = if self.busy_with_commands(app) && self.can_progress() {
+                Quit::Finishing
+            } else {
+                Quit::Now
+            };
+            return;
+        }
+        if let Some(loss) = self.would_lose(app) {
+            app.confirming_quit = true;
+            app.notify(format!("{loss} Ctrl+Q again quits."), NoticeKind::Sticky);
+        } else if self.busy_with_commands(app) {
+            self.quit = Quit::Finishing;
+            app.notify("Sending before detaching...", NoticeKind::Sticky);
+        } else {
+            self.quit = Quit::Now;
+        }
+    }
+}
+
+async fn run_loop(
+    paths: Paths,
+    term: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut App,
+) -> Result<Exit, String> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+    spawn_input(tx.clone());
+    spawn_connect(paths.clone(), None, tx.clone(), Duration::ZERO, true);
+
+    let mut cl = Client {
+        paths,
+        tx: tx.clone(),
+        conn: None,
+        connecting: true,
+        was_connected: false,
+        unacked: None,
+        reconnect_delay: Duration::from_millis(100),
+        stop_seen: false,
+        in_flight: Vec::new(),
+        next_req: 1,
+        quit: Quit::No,
+        last: Last::None,
+        input_closed: false,
+        outcomes: Vec::new(),
+    };
+    let mut quit_deadline: Option<tokio::time::Instant> = None;
+
+    let mut batch: Vec<Msg> = Vec::new();
+    loop {
+        let first = match quit_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(m) => m,
+                // Out of time: ask, never drop silently.
+                Err(_) if cl.input_closed => break,
+                Err(_) => {
+                    quit_deadline = None;
+                    cl.quit = Quit::No;
+                    app.confirming_quit = true;
+                    app.notify("No answer yet. Ctrl+Q again quits now.", NoticeKind::Sticky);
+                    term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+                    continue;
+                }
+            },
+            None => rx.recv().await,
+        };
+        let Some(first) = first else { break };
+        // Apply everything already queued, then draw once.
+        batch.push(first);
+        while let Ok(m) = rx.try_recv() {
+            batch.push(m);
+            if batch.len() >= 1024 {
+                break;
+            }
+        }
+        for msg in batch.drain(..) {
+            handle(msg, app, &mut cl);
+        }
+        if cl.quit == Quit::Now {
+            break;
+        }
+        if cl.quit == Quit::Finishing {
+            // Leave once everything on its way was answered. If it can no
+            // longer get there, ask instead of dropping it.
+            if !cl.busy_with_commands(app) {
+                break;
+            }
+            if !cl.can_progress() {
+                cl.quit = Quit::No;
+                quit_deadline = None;
+                cl.request_quit(app);
+            }
+        } else {
+            quit_deadline = None;
+        }
+        if cl.quit == Quit::Finishing && quit_deadline.is_none() {
+            // A connection still being made gets the time it needs.
+            let wait = if cl.conn.is_none() {
+                conn::START_TIMEOUT + QUIT_ACK_WAIT
+            } else {
+                QUIT_ACK_WAIT
+            };
+            quit_deadline = Some(tokio::time::Instant::now() + wait);
+        }
+        term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+    }
+
+    let mut exit = Exit::default();
+    exit.lines.append(&mut cl.outcomes);
+    if let Some(u) = &cl.unacked {
+        exit.lines.push(format!(
+            "Your prompt may not have reached the daemon; run `smiddy` to check. It was: {}",
+            preview(&u.text)
+        ));
+    } else if let Some(q) = &app.queued {
+        exit.lines
+            .push(format!("Your prompt was not sent: {}", preview(q)));
+    }
+    let uncertain = !cl.in_flight.is_empty();
+    for (_, what) in &cl.in_flight {
+        exit.lines.push(format!(
+            "The {what} you asked for may not have reached the daemon; run `smiddy` to check."
+        ));
+    }
+    // Only what this client knows for its own attempt, and nothing at all
+    // when a command's outcome is uncertain.
+    let latest = app
+        .turns
+        .last()
+        .map(|t| (t.turn, t.attempt, t.state.clone()));
+    if !uncertain && cl.was_connected {
+        match (&cl.last, latest) {
+            (Last::Cancelled(t, a), Some((lt, la, _))) if (*t, *a) == (lt, la) => {
+                exit.lines.push("The reply was cancelled.".into())
+            }
+            (last, latest) if !matches!(app.link, Link::Stopped) => {
+                let shown_running = matches!(
+                    latest,
+                    Some((_, _, TurnState::Waiting | TurnState::Streaming))
+                );
+                // An attempt this client just started whose events have not
+                // arrived yet: the local view still shows the turn (or its
+                // previous attempt) as ended.
+                let started_unseen = match (last, &latest) {
+                    (Last::Started(t, a), Some((lt, la, _))) => (*t, *a) != (*lt, *la),
+                    (Last::Started(..), None) => true,
+                    _ => false,
+                };
+                if shown_running || started_unseen {
+                    exit.lines.push(
+                        "Detached. The reply keeps running; run `smiddy` to return to it.".into(),
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+    if !app.composer.text.trim().is_empty() {
+        exit.lines.push("Your unsent draft was discarded.".into());
+    }
+    // Everything printed after leaving the alternate screen is shown
+    // escaped: pasted text can carry terminal control sequences.
+    exit.lines = exit
+        .lines
+        .iter()
+        .map(|l| app::sanitize(l).replace('\n', " "))
+        .collect();
+    Ok(exit)
+}
+
+fn is_quit_key(k: &KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    k.kind != KeyEventKind::Release
+        && k.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(k.code, KeyCode::Char('q') | KeyCode::Char('d'))
+}
+
+/// The start of a prompt, on one line, for messages in the shell.
+fn preview(text: &str) -> String {
+    let one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = one_line.chars().take(60).collect();
+    if out.len() < one_line.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
+    match msg {
+        Msg::Key(k) => {
+            // While finishing, keys are not dispatched (they could change
+            // what is waiting to be sent); only Ctrl+Q acts, and it asks.
+            if cl.quit == Quit::Finishing {
+                if is_quit_key(&k) {
+                    if app.confirming_quit {
+                        cl.quit = Quit::Now;
+                    } else {
+                        app.confirming_quit = true;
+                        app.notify("Still sending. Ctrl+Q again quits now.", NoticeKind::Sticky);
+                    }
+                }
+                return;
+            }
+            match app.key(k) {
+                Action::Quit => cl.request_quit(app),
+                Action::ConfirmQuit => cl.quit = Quit::Now,
+                Action::Submit(text) => {
+                    if text.len() > MAX_PROMPT_BYTES {
+                        cl.give_back(
+                            app,
+                            text,
+                            format!(
+                                "This prompt is over the {} KiB limit; shorten it and send again.",
+                                MAX_PROMPT_BYTES / 1024
+                            ),
+                            NoticeKind::Sticky,
+                        );
+                        return;
+                    }
+                    app.queued = Some(text);
+                    cl.pump(app);
+                }
+                Action::Cancel => {
+                    if let Some(s) = app.session.clone() {
+                        cl.track(app, "cancel", Request::Cancel { session: Some(s) });
+                    }
+                }
+                Action::Retry(turn) => {
+                    if let Some(s) = app.session.clone() {
+                        cl.track(
+                            app,
+                            "retry",
+                            Request::Retry {
+                                command_id: new_id("c"),
+                                session: s,
+                                turn,
+                            },
+                        );
+                    }
+                }
+                Action::None => {}
+            }
+        }
+        Msg::Paste(_) if cl.quit == Quit::Finishing => {}
+        Msg::Paste(s) => {
+            if app.confirming_quit {
+                app.confirming_quit = false;
+                app.clear_sticky();
+            }
+            app.paste(&s)
+        }
+        Msg::Resize => {}
+        // The terminal is gone: nobody can confirm, so finish what is on its
+        // way and leave.
+        Msg::InputClosed => {
+            cl.input_closed = true;
+            cl.request_quit(app);
+        }
+        Msg::Connected(c, session) => {
+            cl.connecting = false;
+            cl.was_connected = true;
+            cl.reconnect_delay = Duration::from_millis(100);
+            if !matches!(app.link, Link::Stopping { .. }) {
+                app.link = Link::Connected {
+                    build: c.daemon_build.clone(),
+                    pid: c.daemon_pid,
+                };
+            }
+            app.session = Some(session.clone());
+            spawn_watch(c.clone(), session, app.cursor_seq, cl.tx.clone());
+            // Resolve an uncertain submit by asking, never by resending.
+            if let Some(u) = &cl.unacked {
+                query(c.clone(), u.command_id.clone(), cl.tx.clone());
+            }
+            cl.conn = Some(c);
+            cl.pump(app);
+        }
+        Msg::ConnectFailed {
+            error,
+            unreachable,
+            stopping,
+        } => {
+            cl.connecting = false;
+            if stopping {
+                // A stopping daemon takes no new attachments; the message
+                // says how to cancel what it still runs.
+                cl.stop_seen = true;
+                app.link = Link::Failed(error);
+            } else if cl.was_connected && unreachable {
+                // The daemon went away. Look again later, but never start one.
+                app.link = Link::Stopped;
+                if !cl.stop_seen {
+                    cl.connect_again(app);
+                }
+            } else if cl.was_connected {
+                app.link = Link::Reconnecting(error);
+                cl.connect_again(app);
+            } else {
+                app.link = Link::Failed(error);
+            }
+        }
+        Msg::Event(e) => app.apply(&e),
+        Msg::Stopping(n) => {
+            cl.stop_seen = true;
+            app.link = Link::Stopping { running: n };
+        }
+        Msg::WatchEnded(reason) => {
+            cl.conn = None;
+            if cl.stop_seen {
+                // The daemon finished draining; do not start a new one.
+                app.link = Link::Stopped;
+            } else {
+                app.link = Link::Reconnecting(reason);
+                cl.connect_again(app);
+            }
+        }
+        Msg::Submitted { command_id, result } => {
+            let Some(u) = cl.unacked.clone() else { return };
+            if u.command_id != command_id {
+                return;
+            }
+            match result {
+                Ok(Response::Admitted { turn, attempt, .. }) => {
+                    cl.unacked = None;
+                    cl.last = Last::Started(turn, attempt);
+                    app.clear_sticky();
+                }
+                // Refused for a reason that describes the current state
+                // (busy, too large, invalid inputs): give it back.
+                Ok(Response::Error { code, message }) if code != "storage" => {
+                    cl.unacked = None;
+                    cl.give_back(app, u.text, message, NoticeKind::Transient);
+                }
+                // Never left this process: give it back as well.
+                Err(RequestError::NotSent(message)) => {
+                    cl.unacked = None;
+                    cl.give_back(app, u.text, message, NoticeKind::Sticky);
+                }
+                // Storage trouble or a lost answer: the outcome is unknown.
+                // Ask on this connection soon; reconnecting asks too.
+                Ok(Response::Error { message, .. }) => {
+                    app.notify(message, NoticeKind::Transient);
+                    cl.recheck_later(command_id);
+                }
+                _ => {}
+            }
+            cl.pump(app);
+        }
+        Msg::Recheck(command_id) => {
+            if cl.unacked.as_ref().map(|u| &u.command_id) == Some(&command_id) {
+                if let Some(c) = &cl.conn {
+                    query(c.clone(), command_id, cl.tx.clone());
+                }
+            }
+        }
+        Msg::Queried { command_id, result } => {
+            let Some(u) = cl.unacked.clone() else { return };
+            if u.command_id != command_id {
+                return;
+            }
+            match result {
+                Ok(Response::Admitted { turn, attempt, .. }) => {
+                    cl.unacked = None;
+                    cl.last = Last::Started(turn, attempt);
+                    app.clear_sticky();
+                }
+                Ok(Response::Unknown { .. }) => {
+                    cl.unacked = None;
+                    cl.give_back(
+                        app,
+                        u.text,
+                        "the daemon never received your prompt; press Enter to send it again"
+                            .into(),
+                        NoticeKind::Sticky,
+                    );
+                }
+                // Not conclusive; ask again on this connection.
+                Ok(_) => cl.recheck_later(command_id),
+                Err(_) => {}
+            }
+            cl.pump(app);
+        }
+        Msg::Reply { id, what, result } => {
+            cl.in_flight.retain(|(i, _)| *i != id);
+            match result {
+                Ok(Response::Cancelled { cancelled }) => {
+                    if let Some(c) = cancelled.last() {
+                        cl.last = Last::Cancelled(c.turn, c.attempt);
+                    }
+                }
+                Ok(Response::Admitted { turn, attempt, .. }) => {
+                    cl.last = Last::Started(turn, attempt);
+                }
+                Ok(Response::Error { message, .. }) => {
+                    cl.outcome(app, format!("The {what} did not happen: {message}"))
+                }
+                Err(e) => cl.outcome(
+                    app,
+                    format!("The {what} may not have reached the daemon: {e}"),
+                ),
+                Ok(_) => {}
+            }
+        }
+    }
+}

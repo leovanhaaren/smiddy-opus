@@ -1,0 +1,865 @@
+//! Append-only SQLite event log with a dedicated writer thread.
+//!
+//! All writes go through one thread that owns the write connection, takes
+//! jobs from a bounded queue, commits them (several jobs may share one
+//! transaction) and only then publishes the new events as change hints.
+//! Readers use separate connections; WAL keeps them consistent.
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::ids::now_ms;
+
+/// The first release layout. Versions 1 and 2 were written by pre-release
+/// builds and are refused, never migrated.
+pub const SCHEMA_VERSION: i64 = 3;
+pub const EVENT_VERSION: u32 = 1;
+/// Writer queue depth; producers wait when it is full.
+pub const QUEUE: usize = 256;
+const MAX_JOBS_PER_TX: usize = 64;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Event {
+    pub seq: i64,
+    pub v: u32,
+    pub kind: String,
+    pub ts: i64,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i64>,
+    /// Milliseconds since the attempt started, for attempt-scoped events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_ms: Option<i64>,
+    pub data: Value,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NewEvent {
+    pub kind: &'static str,
+    pub session: String,
+    pub turn: Option<i64>,
+    pub step: Option<i64>,
+    pub attempt: Option<i64>,
+    pub offset_ms: Option<i64>,
+    pub data: Value,
+}
+
+pub type JobResult = Result<Vec<Event>, String>;
+type RunFn = Box<dyn FnOnce(&Transaction) -> JobResult + Send>;
+type DoneFn = Box<dyn FnOnce(Result<(), String>) + Send>;
+
+struct Job {
+    run: RunFn,
+    done: DoneFn,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    jobs: mpsc::Sender<Job>,
+    hints: broadcast::Sender<Event>,
+    readers: Arc<Mutex<Vec<Connection>>>,
+    path: PathBuf,
+    faulted: Arc<AtomicBool>,
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    set_modes(&conn)?;
+    Ok(conn)
+}
+
+/// Per-connection settings plus WAL, which persists in the file; it is set
+/// only after the schema version was accepted.
+fn set_modes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+fn schema_version(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT value FROM meta WHERE key='schema_version'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Decide whether an existing event log may be opened, without any chance
+/// of changing it: the database and its sidecar files are copied into a
+/// private directory and only the copy is opened. Opening the original
+/// read-write, even just to read its schema, could roll back a hot journal
+/// or checkpoint a WAL. `Ok(())` for a missing or empty file or the current
+/// version.
+fn check_compatible(path: &Path) -> Result<(), String> {
+    let main = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        Ok(m) => m,
+    };
+    let sidecars = ["-wal", "-journal"];
+    let has_sidecar = sidecars
+        .iter()
+        .any(|ext| Path::new(&format!("{}{ext}", path.display())).exists());
+    if main.len() == 0 && !has_sidecar {
+        return Ok(());
+    }
+    let scratch = scratch_dir(path)?;
+    let copy = scratch.join("inspect.sqlite");
+    let result = (|| {
+        let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
+        std::fs::copy(path, &copy).map_err(|e| fail(&e))?;
+        for ext in sidecars {
+            let side = format!("{}{ext}", path.display());
+            if Path::new(&side).exists() {
+                std::fs::copy(&side, format!("{}{ext}", copy.display())).map_err(|e| fail(&e))?;
+            }
+        }
+        let conn = Connection::open(&copy).map_err(|e| fail(&e))?;
+        let empty: bool = conn
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| fail(&e))?;
+        let found = schema_version(&conn).map_err(|e| fail(&e))?;
+        match found.as_deref() {
+            Some(v) if v == SCHEMA_VERSION.to_string() => Ok(()),
+            None if empty => Ok(()),
+            other => {
+                let what = match other {
+                    Some(v) => format!("schema version {v}"),
+                    None => "an unrecognised layout".into(),
+                };
+                Err(format!(
+                    "the event log has {what}, and this build reads only version {SCHEMA_VERSION}; \
+                     earlier versions were pre-release builds without a migration. \
+                     Use the build that wrote it, or move the data/ directory aside to start fresh"
+                ))
+            }
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// A new owner-only directory next to the database, for inspecting copies.
+fn scratch_dir(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    for n in 0..100u32 {
+        let dir = parent.join(format!(".inspect-{}-{n}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot inspect the event log: {e}")),
+        }
+    }
+    Err("cannot inspect the event log: no scratch directory".into())
+}
+
+/// Create the schema in one transaction; only after `check_compatible`
+/// accepted the file.
+fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS events (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT,
+             v INTEGER NOT NULL,
+             kind TEXT NOT NULL,
+             ts INTEGER NOT NULL,
+             session TEXT NOT NULL,
+             turn INTEGER,
+             step INTEGER,
+             attempt INTEGER,
+             offset_ms INTEGER,
+             data TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS events_session_seq ON events(session, seq);
+         CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+             BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+         CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+             BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+         -- INSERT OR REPLACE deletes without firing delete triggers.
+         CREATE TRIGGER IF NOT EXISTS events_no_replace BEFORE INSERT ON events
+             WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq)
+             BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+         CREATE TABLE IF NOT EXISTS sessions (
+             id TEXT PRIMARY KEY,
+             created_ms INTEGER NOT NULL,
+             last_seq INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS revisions (
+             id TEXT PRIMARY KEY,
+             kind TEXT NOT NULL,
+             content TEXT NOT NULL,
+             first_seen_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS admissions (
+             command_id TEXT PRIMARY KEY,
+             digest TEXT NOT NULL,
+             session TEXT NOT NULL,
+             turn INTEGER NOT NULL,
+             attempt INTEGER NOT NULL,
+             seq INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS turns (
+             session TEXT NOT NULL,
+             turn INTEGER NOT NULL,
+             command_id TEXT NOT NULL,
+             text TEXT NOT NULL,
+             system_rev TEXT NOT NULL,
+             config_rev TEXT NOT NULL,
+             status TEXT NOT NULL,
+             attempts INTEGER NOT NULL,
+             -- Durable cancel intent; set before a cancel is acknowledged.
+             cancel_requested INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (session, turn)
+         );
+         CREATE TABLE IF NOT EXISTS answers (
+             session TEXT NOT NULL,
+             turn INTEGER NOT NULL,
+             attempt INTEGER NOT NULL,
+             text TEXT NOT NULL,
+             reasoning TEXT NOT NULL,
+             finish TEXT NOT NULL,
+             usage TEXT,
+             seq INTEGER NOT NULL,
+             PRIMARY KEY (session, turn, attempt)
+         );",
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    tx.commit()
+}
+
+/// Append an event inside a writer transaction and return it with its seq.
+pub fn append(tx: &Transaction, e: NewEvent) -> rusqlite::Result<Event> {
+    let ts = now_ms();
+    let data = serde_json::to_string(&e.data).expect("event data serializes");
+    tx.execute(
+        "INSERT INTO events(v, kind, ts, session, turn, step, attempt, offset_ms, data)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            EVENT_VERSION,
+            e.kind,
+            ts,
+            e.session,
+            e.turn,
+            e.step,
+            e.attempt,
+            e.offset_ms,
+            data
+        ],
+    )?;
+    let seq = tx.last_insert_rowid();
+    tx.execute(
+        "UPDATE sessions SET last_seq = ?1 WHERE id = ?2",
+        params![seq, e.session],
+    )?;
+    Ok(Event {
+        seq,
+        v: EVENT_VERSION,
+        kind: e.kind.to_string(),
+        ts,
+        session: e.session,
+        turn: e.turn,
+        step: e.step,
+        attempt: e.attempt,
+        offset_ms: e.offset_ms,
+        data: e.data,
+    })
+}
+
+pub fn row_to_event(r: &rusqlite::Row) -> rusqlite::Result<Event> {
+    let data: String = r.get(9)?;
+    Ok(Event {
+        seq: r.get(0)?,
+        v: r.get(1)?,
+        kind: r.get(2)?,
+        ts: r.get(3)?,
+        session: r.get(4)?,
+        turn: r.get(5)?,
+        step: r.get(6)?,
+        attempt: r.get(7)?,
+        offset_ms: r.get(8)?,
+        data: serde_json::from_str(&data).unwrap_or(Value::Null),
+    })
+}
+
+pub const EVENT_COLUMNS: &str = "seq, v, kind, ts, session, turn, step, attempt, offset_ms, data";
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store, String> {
+        check_compatible(path)?;
+        let mut conn = Connection::open(path).map_err(|e| format!("cannot open event log: {e}"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| format!("cannot open event log: {e}"))?;
+        migrate(&mut conn).map_err(|e| format!("cannot prepare event log: {e}"))?;
+        set_modes(&conn).map_err(|e| format!("cannot prepare event log: {e}"))?;
+        restrict(path);
+        let (jobs, rx) = mpsc::channel::<Job>(QUEUE);
+        let (hints, _) = broadcast::channel(1024);
+        let faulted = Arc::new(AtomicBool::new(false));
+        let writer_hints = hints.clone();
+        let writer_fault = faulted.clone();
+        let wal = path.with_extension("sqlite-wal");
+        std::thread::Builder::new()
+            .name("smiddy-writer".into())
+            .spawn(move || writer_loop(conn, rx, writer_hints, writer_fault, wal))
+            .map_err(|e| format!("cannot start writer thread: {e}"))?;
+        Ok(Store {
+            jobs,
+            hints,
+            readers: Arc::new(Mutex::new(Vec::new())),
+            path: path.to_path_buf(),
+            faulted,
+        })
+    }
+
+    pub fn faulted(&self) -> bool {
+        self.faulted.load(Ordering::SeqCst)
+    }
+
+    /// Stop accepting writes after a failure the daemon cannot recover from
+    /// in place; a restart recovers from the last commit.
+    pub fn set_fault(&self, why: &str) {
+        if !self.faulted.swap(true, Ordering::SeqCst) {
+            crate::ids::log_line(&format!(
+                "storage fault: {why}; new admissions are refused until restart"
+            ));
+        }
+    }
+
+    /// Free slots in the writer queue (for diagnostics and tests).
+    pub fn queue_capacity(&self) -> usize {
+        self.jobs.capacity()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.hints.subscribe()
+    }
+
+    /// Run `f` in a writer transaction. Resolves after commit and publish.
+    pub async fn write<T, F>(&self, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction) -> Result<(T, Vec<Event>), String> + Send + 'static,
+    {
+        let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+        let run_slot = slot.clone();
+        let (tx, rx) = oneshot::channel();
+        let job = Job {
+            run: Box::new(move |t| {
+                let (value, events) = f(t)?;
+                *run_slot.lock().unwrap() = Some(value);
+                Ok(events)
+            }),
+            done: Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        };
+        // Backpressure: a full queue suspends the producer, never the editor.
+        self.jobs
+            .send(job)
+            .await
+            .map_err(|_| "event writer stopped".to_string())?;
+        rx.await.map_err(|_| "event writer stopped".to_string())??;
+        let value = slot.lock().unwrap().take();
+        value.ok_or_else(|| "write produced no value".to_string())
+    }
+
+    /// Inspect the writer connection from inside a writer transaction:
+    /// the pragma value and the name of the thread that ran it.
+    pub async fn writer_pragma(&self, name: &'static str) -> Result<(String, String), String> {
+        self.write(move |tx| {
+            let v: rusqlite::types::Value = tx
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let thread = std::thread::current().name().unwrap_or("").to_string();
+            Ok(((format!("{v:?}"), thread), vec![]))
+        })
+        .await
+    }
+
+    /// Run `f` on a pooled read connection off the async threads.
+    pub async fn read<T, F>(&self, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let readers = self.readers.clone();
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = match readers.lock().unwrap().pop() {
+                Some(c) => c,
+                None => open(&path).map_err(|e| format!("cannot open reader: {e}"))?,
+            };
+            let out = f(&conn).map_err(|e| format!("read failed: {e}"));
+            let mut pool = readers.lock().unwrap();
+            if pool.len() < 4 {
+                pool.push(conn);
+            }
+            out
+        })
+        .await
+        .map_err(|e| format!("reader task failed: {e}"))?
+    }
+
+    pub async fn events_after(
+        &self,
+        session: String,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<Event>, String> {
+        self.read(move |c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {EVENT_COLUMNS} FROM events WHERE session = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![session, after, limit], row_to_event)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    pub async fn high_water(&self) -> Result<i64, String> {
+        self.read(|c| c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0)))
+            .await
+    }
+}
+
+fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for p in [
+        path.to_path_buf(),
+        path.with_extension("sqlite-wal"),
+        path.with_extension("sqlite-shm"),
+    ] {
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn writer_loop(
+    mut conn: Connection,
+    mut rx: mpsc::Receiver<Job>,
+    hints: broadcast::Sender<Event>,
+    faulted: Arc<AtomicBool>,
+    wal: PathBuf,
+) {
+    let mut restricted_wal = false;
+    while let Some(first) = rx.blocking_recv() {
+        let mut batch = vec![first];
+        while batch.len() < MAX_JOBS_PER_TX {
+            match rx.try_recv() {
+                Ok(j) => batch.push(j),
+                Err(_) => break,
+            }
+        }
+        if faulted.load(Ordering::SeqCst) {
+            for job in batch {
+                (job.done)(Err(
+                    "storage fault: the event log stopped accepting writes".into()
+                ));
+            }
+            continue;
+        }
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(e) => {
+                fault(&faulted, &e);
+                for job in batch {
+                    (job.done)(Err(format!("storage fault: {e}")));
+                }
+                continue;
+            }
+        };
+        let mut outcomes: Vec<(DoneFn, JobResult)> = Vec::with_capacity(batch.len());
+        let mut jobs = batch.into_iter();
+        let mut lost: Option<String> = None;
+        for job in jobs.by_ref() {
+            let result = match tx.execute_batch("SAVEPOINT job") {
+                Err(e) => {
+                    lost = Some(e.to_string());
+                    outcomes.push((job.done, Err(String::new())));
+                    break;
+                }
+                Ok(()) => {
+                    let r = (job.run)(&tx);
+                    let end = if r.is_ok() {
+                        "RELEASE job"
+                    } else {
+                        "ROLLBACK TO job; RELEASE job"
+                    };
+                    let ended = tx.execute_batch(end);
+                    // A statement can roll back the whole transaction (for
+                    // example RAISE(ROLLBACK)); savepoints after that would
+                    // each commit on their own, so stop the batch here.
+                    if let Err(e) = ended {
+                        lost = Some(e.to_string());
+                    } else if tx.is_autocommit() {
+                        lost = Some("the transaction was rolled back".into());
+                    }
+                    r
+                }
+            };
+            outcomes.push((job.done, result));
+            if lost.is_some() {
+                break;
+            }
+        }
+        if let Some(why) = lost {
+            // Nothing in this batch committed. Jobs not yet run were never
+            // attempted; report them as failed writes, never as admitted.
+            drop(tx);
+            for (done, _) in outcomes {
+                done(Err(format!("storage fault: {why}")));
+            }
+            for job in jobs {
+                (job.done)(Err(format!("storage fault: {why}")));
+            }
+            continue;
+        }
+        // Test hook: a job asked for this batch's commit to fail after its
+        // work succeeded, as a full disk would.
+        let committed = if FAIL_NEXT_COMMIT.swap(false, Ordering::SeqCst) {
+            drop(tx);
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("test hook: commit failed".into()),
+            ))
+        } else {
+            tx.commit()
+        };
+        if let Err(e) = committed {
+            fault(&faulted, &e);
+            for (done, _) in outcomes {
+                done(Err(format!("storage fault: {e}")));
+            }
+            continue;
+        }
+        if !restricted_wal {
+            restrict_one(&wal);
+            restricted_wal = true;
+        }
+        for (done, result) in outcomes {
+            match result {
+                Ok(events) => {
+                    for e in events {
+                        let _ = hints.send(e);
+                    }
+                    done(Ok(()));
+                }
+                Err(e) => done(Err(e)),
+            }
+        }
+    }
+}
+
+static FAIL_NEXT_COMMIT: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: make the commit of the batch the calling job is in fail.
+pub fn fail_this_commit() {
+    FAIL_NEXT_COMMIT.store(true, Ordering::SeqCst);
+}
+
+fn restrict_one(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+fn fault(flag: &AtomicBool, e: &rusqlite::Error) {
+    flag.store(true, Ordering::SeqCst);
+    crate::ids::log_line(&format!(
+        "storage fault: {e}; new admissions are refused until restart"
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("smiddy-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("events.sqlite")
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn insert_meta(tx: &Transaction, key: &str) -> Result<((), Vec<Event>), String> {
+        tx.execute("INSERT INTO meta(key, value) VALUES (?1, 'x')", [key])
+            .map_err(|e| e.to_string())?;
+        Ok(((), vec![]))
+    }
+
+    #[test]
+    fn a_job_that_rolls_back_the_transaction_fails_the_whole_batch() {
+        let path = temp_db("rollback");
+        rt().block_on(async {
+            let store = Store::open(&path).unwrap();
+            // Hold the writer so the next three jobs share one batch.
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = {
+                let s = store.clone();
+                tokio::spawn(async move {
+                    s.write(move |_| {
+                        release_rx.recv().unwrap();
+                        Ok(((), vec![]))
+                    })
+                    .await
+                })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let a = {
+                let s = store.clone();
+                tokio::spawn(async move { s.write(|tx| insert_meta(tx, "a")).await })
+            };
+            let bad = {
+                let s = store.clone();
+                tokio::spawn(async move {
+                    s.write(|tx| {
+                        // A statement that rolls back the whole transaction.
+                        tx.execute_batch(
+                            "CREATE TEMP TRIGGER boom BEFORE INSERT ON meta WHEN NEW.key = 'b'
+                             BEGIN SELECT RAISE(ROLLBACK, 'boom'); END;",
+                        )
+                        .map_err(|e| e.to_string())?;
+                        insert_meta(tx, "b")
+                    })
+                    .await
+                })
+            };
+            let c = {
+                let s = store.clone();
+                tokio::spawn(async move { s.write(|tx| insert_meta(tx, "c")).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let (ra, rb, rc) = (a.await.unwrap(), bad.await.unwrap(), c.await.unwrap());
+            assert!(rb.is_err());
+            // Whatever each caller was told must match what is on disk.
+            let on_disk = |k: &'static str| {
+                let s = store.clone();
+                async move {
+                    s.read(move |c| {
+                        c.query_row("SELECT COUNT(*) FROM meta WHERE key = ?1", [k], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            assert_eq!(ra.is_ok(), on_disk("a").await == 1, "a: {ra:?}");
+            assert_eq!(rc.is_ok(), on_disk("c").await == 1, "c: {rc:?}");
+            assert_eq!(on_disk("b").await, 0);
+        });
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The database as it is on disk, byte for byte, with its sidecars.
+    fn snapshot(path: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+        ["", "-wal", "-shm", "-journal"]
+            .iter()
+            .map(|ext| {
+                let p = format!("{}{ext}", path.display());
+                (p.clone(), std::fs::read(&p).ok())
+            })
+            .collect()
+    }
+
+    /// A database left as a crashed writer leaves it: WAL mode with
+    /// committed but uncheckpointed frames in the -wal file, written by a
+    /// child process that exits without closing (so nothing checkpoints).
+    fn crashed_wal_db(path: &Path, version: &str) {
+        let script = format!(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '{version}');
+             CREATE TABLE turns (session TEXT, turn INTEGER, status TEXT,
+                 cancel_requested INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO turns VALUES ('s', 1, 'running', 0);"
+        );
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(&script).unwrap();
+        // Leak the connection: no close, no checkpoint, WAL stays.
+        std::mem::forget(c);
+    }
+
+    #[test]
+    fn a_crashed_pre_release_wal_database_is_refused_without_recovery() {
+        // Version 2 is what the build before this one wrote.
+        for version in ["2", "1"] {
+            let path = temp_db(&format!("walcrash{version}"));
+            crashed_wal_db(&path, version);
+            let wal = format!("{}-wal", path.display());
+            assert!(
+                std::fs::metadata(&wal)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false),
+                "fixture has WAL contents"
+            );
+            let before = snapshot(&path);
+            let err = Store::open(&path).err().unwrap();
+            assert!(err.contains(&format!("schema version {version}")), "{err}");
+            assert_eq!(snapshot(&path), before, "database or sidecars changed");
+            // No scratch directory is left behind.
+            let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with(".inspect"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_hot_rollback_journal_is_not_rolled_back_by_the_refusal() {
+        let path = temp_db("hotjournal");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');",
+            )
+            .unwrap();
+        }
+        // A hot journal: a rollback journal next to the database, as a
+        // writer that died mid-transaction leaves it.
+        let journal = format!("{}-journal", path.display());
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA cache_size=1;
+                 BEGIN; UPDATE meta SET value = 'changed';",
+            )
+            .unwrap();
+            // Force the change to the database file so the journal is hot:
+            // more dirty pages than the cache holds spill to disk.
+            c.execute_batch(
+                "CREATE TABLE pad (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+                 INSERT INTO pad SELECT randomblob(900) FROM n;",
+            )
+            .unwrap();
+            assert!(Path::new(&journal).exists(), "fixture has a journal");
+            // Copy the journal and the half-written database while the
+            // transaction is open, then roll back the original.
+            {
+                let held_db = std::fs::read(&path).unwrap();
+                let held_journal = std::fs::read(&journal).unwrap();
+                c.execute_batch("ROLLBACK").unwrap();
+                drop(c);
+                std::fs::write(&path, held_db).unwrap();
+                std::fs::write(&journal, held_journal).unwrap();
+            }
+        }
+        let before = snapshot(&path);
+        let err = Store::open(&path).err().unwrap();
+        assert!(err.contains("reads only version 3"), "{err}");
+        assert_eq!(snapshot(&path), before, "journal or database changed");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pre_release_databases_are_refused_byte_for_byte_unchanged() {
+        // Version 1 in both shapes the pre-release builds wrote (with and
+        // without cancel_requested), and a non-empty file without meta.
+        let layouts = [
+            (
+                "v1",
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO meta VALUES ('schema_version', '1');
+                    CREATE TABLE turns (session TEXT, turn INTEGER, status TEXT);",
+            ),
+            (
+                "v1c",
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO meta VALUES ('schema_version', '1');
+                    CREATE TABLE turns (session TEXT, turn INTEGER, status TEXT,
+                        cancel_requested INTEGER NOT NULL DEFAULT 0);",
+            ),
+            ("nometa", "CREATE TABLE other (x);"),
+        ];
+        for (name, sql) in layouts {
+            let path = temp_db(name);
+            {
+                let c = Connection::open(&path).unwrap();
+                c.execute_batch(sql).unwrap();
+            }
+            let before = snapshot(&path);
+            let err = Store::open(&path).err().unwrap();
+            assert!(err.contains("reads only version 3"), "{name}: {err}");
+            assert!(err.contains("data/"), "{err}");
+            assert_eq!(snapshot(&path), before, "{name}: file changed");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_without_being_modified() {
+        let path = temp_db("newer");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '99');",
+            )
+            .unwrap();
+        }
+        let tables = || {
+            let c = Connection::open(&path).unwrap();
+            let mut s = c
+                .prepare("SELECT name FROM sqlite_master ORDER BY name")
+                .unwrap();
+            s.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let mode = || {
+            Connection::open(&path)
+                .unwrap()
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap()
+        };
+        let (before, mode_before) = (tables(), mode());
+        let bytes = snapshot(&path);
+        let err = Store::open(&path).err().unwrap();
+        assert!(err.contains("schema version 99"), "{err}");
+        assert_eq!(snapshot(&path), bytes);
+        assert_eq!(tables(), before);
+        assert_eq!(mode(), mode_before, "journal mode untouched");
+        assert_ne!(mode_before, "wal");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

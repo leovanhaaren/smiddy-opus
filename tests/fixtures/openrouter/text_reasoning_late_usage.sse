@@ -1,0 +1,18 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-fixture-2","object":"chat.completion.chunk","model":"fixture/model","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Thinking about "},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-2","object":"chat.completion.chunk","model":"fixture/model","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"the answer."},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-2","object":"chat.completion.chunk","model":"fixture/model","choices":[{"index":0,"delta":{"role":"assistant","content":"Caf\u00e9 "},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-2","object":"chat.completion.chunk","model":"fixture/model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-2","object":"chat.completion.chunk","model":"fixture/model","choices":[{"index":0,"delta":{"role":"assistant","content":"crème brûlée 🍮"},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-2","object":"chat.completion.chunk","model":"fixture/model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"stop"}]}
+
+data: {"id":"gen-fixture-2","object":"chat.completion.chunk","model":"fixture/model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":9,"total_tokens":21}}
+
+data: [DONE]
+
