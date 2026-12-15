@@ -125,23 +125,59 @@ fn check_compatible(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     let scratch = scratch_dir(path)?;
-    let copy = scratch.join("inspect.sqlite");
     let result = (|| {
-        let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
-        std::fs::copy(path, &copy).map_err(|e| fail(&e))?;
-        for ext in sidecars {
-            let side = format!("{}{ext}", path.display());
-            if Path::new(&side).exists() {
-                std::fs::copy(&side, format!("{}{ext}", copy.display())).map_err(|e| fail(&e))?;
-            }
+        let conn = open_copy(path, &scratch)?;
+        check_schema(&conn)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// Copy the database and its sidecars into `scratch` and open the copy, so
+/// reading it can never change the original.
+fn open_copy(path: &Path, scratch: &Path) -> Result<Connection, String> {
+    let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
+    let copy = scratch.join("inspect.sqlite");
+    std::fs::copy(path, &copy).map_err(|e| fail(&e))?;
+    for ext in ["-wal", "-journal"] {
+        let side = format!("{}{ext}", path.display());
+        if Path::new(&side).exists() {
+            std::fs::copy(&side, format!("{}{ext}", copy.display())).map_err(|e| fail(&e))?;
         }
-        let conn = Connection::open(&copy).map_err(|e| fail(&e))?;
+    }
+    Connection::open(&copy).map_err(|e| fail(&e))
+}
+
+/// Read an existing event log without any chance of changing it, after the
+/// same compatibility check the daemon makes: `f` gets a connection to a
+/// private copy, removed afterwards.
+pub fn read_copy<T>(
+    path: &Path,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    if !path.is_file() {
+        return Err(format!("no event log at {}", path.display()));
+    }
+    let scratch = scratch_dir(path)?;
+    let result = (|| {
+        let conn = open_copy(path, &scratch)?;
+        check_schema(&conn)?;
+        f(&conn)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// Whether an opened log has this build's schema (or is empty).
+fn check_schema(conn: &Connection) -> Result<(), String> {
+    {
+        let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
         let empty: bool = conn
             .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
                 r.get(0)
             })
             .map_err(|e| fail(&e))?;
-        let found = schema_version(&conn).map_err(|e| fail(&e))?;
+        let found = schema_version(conn).map_err(|e| fail(&e))?;
         match found.as_deref() {
             Some(v) if v == SCHEMA_VERSION.to_string() => Ok(()),
             None if empty => Ok(()),
@@ -157,9 +193,7 @@ fn check_compatible(path: &Path) -> Result<(), String> {
                 ))
             }
         }
-    })();
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
+    }
 }
 
 /// A new owner-only directory next to the database, for inspecting copies.
@@ -256,10 +290,27 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Largest serialized event the log accepts: every committed event must fit
+/// one protocol message with its envelope (watch, trace and events pages
+/// always carry at least one event).
+pub const EVENT_MAX: usize = crate::protocol::MAX_LINE as usize - (64 << 10);
+
 /// Append an event inside a writer transaction and return it with its seq.
+/// Refuses an event larger than `EVENT_MAX`, so nothing undeliverable is
+/// ever committed.
 pub fn append(tx: &Transaction, e: NewEvent) -> rusqlite::Result<Event> {
     let ts = now_ms();
     let data = serde_json::to_string(&e.data).expect("event data serializes");
+    let size = data.len() + e.session.len() + e.kind.len() + 256;
+    if size > EVENT_MAX {
+        return Err(rusqlite::Error::ToSqlConversionFailure(
+            format!(
+                "a {} event of {size} bytes is over the {EVENT_MAX}-byte limit",
+                e.kind
+            )
+            .into(),
+        ));
+    }
     tx.execute(
         "INSERT INTO events(v, kind, ts, session, turn, step, attempt, offset_ms, data)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -481,10 +532,16 @@ impl Store {
 
     /// Turn summaries and the high-water seq they are consistent with, read
     /// in one transaction so no commit falls between them.
-    pub async fn snapshot(&self, session: String) -> Result<(i64, Vec<TurnSummary>), String> {
+    /// A page of turn summaries; see `snapshot_in`.
+    pub async fn snapshot(
+        &self,
+        session: String,
+        before: Option<i64>,
+        budget: usize,
+    ) -> Result<SnapshotPage, String> {
         self.read(move |c| {
             c.execute_batch("BEGIN")?;
-            let out = snapshot_in(c, &session);
+            let out = snapshot_in(c, &session, before, budget);
             // End the read transaction on every path: the connection goes
             // back to the pool.
             let end = c.execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" });
@@ -515,33 +572,88 @@ pub fn trace_page(
     rows.collect()
 }
 
-fn snapshot_in(c: &Connection, session: &str) -> rusqlite::Result<(i64, Vec<TurnSummary>)> {
+/// Serialized size of a summary, escapes included.
+pub fn summary_size(t: &TurnSummary) -> usize {
+    serde_json::to_string(t)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Keep the tail of `s` of at most `max` bytes, on a char boundary.
+fn keep_tail(s: &mut String, max: usize) -> usize {
+    if s.len() <= max {
+        return 0;
+    }
+    let mut cut = s.len() - max;
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    s.drain(..cut);
+    cut
+}
+
+/// Shrink one turn's texts, keeping their ends, until its serialized size
+/// fits `budget`; superseded attempts past the newest few are dropped.
+fn shrink_turn(t: &mut TurnSummary, budget: usize) {
+    if t.superseded.len() > 8 {
+        let n = t.superseded.len() - 8;
+        t.superseded.drain(..n);
+        t.cut_attempts += n;
+    }
+    let mut max = [t.reply.len(), t.prompt.len()]
+        .into_iter()
+        .chain(t.superseded.iter().map(|s| s.1.len()))
+        .max()
+        .unwrap_or(0);
+    while summary_size(t) > budget && max > 0 {
+        max /= 2;
+        let mut cut = keep_tail(&mut t.reply, max) + keep_tail(&mut t.prompt, max);
+        for (_, text, _) in &mut t.superseded {
+            cut += keep_tail(text, max);
+        }
+        if let Some(e) = &mut t.error {
+            cut += keep_tail(e, max);
+        }
+        t.cut_bytes += cut;
+    }
+}
+
+/// One page of turn summaries, newest first back from `before` (exclusive;
+/// `None` for the newest), within `budget` serialized bytes, returned in
+/// turn order. Always holds at least one turn when one exists: a turn too
+/// large on its own keeps the ends of its texts. With the high-water seq of
+/// the same read transaction.
+fn snapshot_in(
+    c: &Connection,
+    session: &str,
+    before: Option<i64>,
+    budget: usize,
+) -> rusqlite::Result<SnapshotPage> {
     let high_water: i64 =
         c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
     let mut stmt = c.prepare_cached(
-        "SELECT t.turn, t.text, t.attempts, t.status, a.text, a.reasoning
+        "SELECT t.turn, t.text, t.attempts, t.status, a.text, length(a.reasoning)
          FROM turns t LEFT JOIN answers a
            ON a.session = t.session AND a.turn = t.turn AND a.attempt = t.attempts
-         WHERE t.session = ?1 ORDER BY t.turn",
+         WHERE t.session = ?1 AND t.turn < ?2 ORDER BY t.turn DESC",
     )?;
-    type Row = (i64, String, i64, String, Option<String>, Option<String>);
-    let rows: Vec<Row> = stmt
-        .query_map([session], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        })?
-        .collect::<Result<_, _>>()?;
-    let mut turns = Vec::with_capacity(rows.len());
-    for (turn, prompt, attempts, status, answer, reasoning) in rows {
+    type Row = (i64, String, i64, String, Option<String>, Option<i64>);
+    let mut rows = stmt.query(params![session, before.unwrap_or(i64::MAX)])?;
+    let mut turns: Vec<TurnSummary> = Vec::new();
+    let mut size = 0;
+    let mut more = false;
+    while let Some(r) = rows.next()? {
+        let (turn, prompt, attempts, status, answer, reasoning): Row = (
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        );
         // Settled answers are read whole; only unsettled attempts need their frames.
         let (reply, reasoning_bytes) = match (answer, reasoning) {
-            (Some(a), Some(r)) => (a, r.len()),
+            (Some(a), Some(r)) => (a, r as usize),
             _ => attempt_text(c, session, turn, attempts)?,
         };
         let mut superseded = Vec::new();
@@ -555,7 +667,7 @@ fn snapshot_in(c: &Connection, session: &str) -> rusqlite::Result<(i64, Vec<Turn
         } else {
             None
         };
-        turns.push(TurnSummary {
+        let mut t = TurnSummary {
             turn,
             prompt,
             attempt: attempts,
@@ -565,9 +677,33 @@ fn snapshot_in(c: &Connection, session: &str) -> rusqlite::Result<(i64, Vec<Turn
             error,
             superseded,
             cut_bytes: 0,
-        });
+            cut_attempts: 0,
+        };
+        if turns.is_empty() {
+            shrink_turn(&mut t, budget);
+        }
+        let n = summary_size(&t) + 1;
+        if !turns.is_empty() && size + n > budget {
+            more = true;
+            break;
+        }
+        size += n;
+        turns.push(t);
     }
-    Ok((high_water, turns))
+    turns.reverse();
+    Ok(SnapshotPage {
+        high_water,
+        turns,
+        more,
+    })
+}
+
+/// A page of turn summaries consistent with `high_water`.
+pub struct SnapshotPage {
+    pub high_water: i64,
+    pub turns: Vec<TurnSummary>,
+    /// Earlier turns exist before the first one here.
+    pub more: bool,
 }
 
 fn attempt_text(
@@ -789,6 +925,41 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn an_event_too_large_for_one_message_is_never_committed() {
+        let path = temp_db("event-max");
+        rt().block_on(async {
+            let store = Store::open(&path).unwrap();
+            let big = |n: usize| NewEvent {
+                kind: "attempt.started",
+                session: "s".into(),
+                data: serde_json::json!({ "model": "\u{1}".repeat(n) }),
+                ..Default::default()
+            };
+            // Escaped, 700 KiB of control characters is over 4 MiB.
+            let r = store
+                .write(move |tx| {
+                    let e = append(tx, big(700 << 10)).map_err(|e| e.to_string())?;
+                    Ok(((), vec![e]))
+                })
+                .await;
+            assert!(r.unwrap_err().contains("limit"));
+            let ok = store
+                .write(move |tx| {
+                    let e = append(tx, big(1000)).map_err(|e| e.to_string())?;
+                    Ok(((), vec![e]))
+                })
+                .await;
+            assert!(ok.is_ok());
+            let n: i64 = store
+                .read(|c| c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)))
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+        });
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn insert_meta(tx: &Transaction, key: &str) -> Result<((), Vec<Event>), String> {

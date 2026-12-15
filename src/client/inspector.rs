@@ -1,11 +1,16 @@
-//! Inspector: one turn's committed events as a tree of
+//! Inspector: one session's committed events as a tree of
 //! turn -> step -> attempt -> block -> timed chunk, with escaped event JSON.
 //!
 //! Every node has a stable key derived from its anchor
 //! `(session, turn, step, attempt, seq, ordinal)`, so the cursor stays on the
 //! same node while new events arrive and the same tree rebuilds after a
-//! daemon restart. Rows only ever append within their parent, so the rows
-//! above the cursor do not move.
+//! daemon restart.
+//!
+//! Rows never move under the reader: a turn's events are placed strictly in
+//! seq order, and a block is a contiguous run of same-kind chunks, so new
+//! events only ever add rows after every existing row of their attempt.
+//! Trace pages fill a turn from its first event up; live events arriving
+//! before the trace has caught up are held back and placed when it has.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -27,7 +32,8 @@ pub enum Key {
     Turn(i64),
     Step(i64, i64),
     Attempt(i64, i64, i64),
-    Block(i64, i64, i64, String),
+    /// A block: a run of chunks of one kind, named by its first chunk.
+    Block(i64, i64, i64, i64, usize),
     Chunk(i64, usize),
     Event(i64),
 }
@@ -72,18 +78,20 @@ pub struct ChunkInfo {
     pub initial_ms: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default)]
-struct BlockNode {
-    id: String,
-    chunks: Vec<(i64, usize)>,
+/// One row-producing item of an attempt, in seq order.
+#[derive(Clone, Debug)]
+enum Item {
+    Event(i64),
+    Block {
+        kind: String,
+        chunks: Vec<(i64, usize)>,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
 struct AttemptNode {
     initial_ms: Option<i64>,
-    /// Lifecycle events and frames in seq order, as (seq, is_frame).
-    lifecycle: Vec<i64>,
-    blocks: Vec<BlockNode>,
+    items: Vec<Item>,
     terminal: Option<String>,
 }
 
@@ -92,45 +100,46 @@ struct StepNode {
     attempts: BTreeMap<i64, AttemptNode>,
 }
 
+/// Where a turn's trace stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Load {
+    /// Not requested.
+    #[default]
+    Idle,
+    /// A page after `cursor` was requested with this token.
+    Fetching(u64),
+    /// The last request failed; the next key asks again.
+    Failed,
+    /// Every committed event up to the last page is placed; live events
+    /// are placed as they arrive.
+    Loaded,
+}
+
 #[derive(Clone, Debug, Default)]
 struct TurnNode {
-    loaded: bool,
-    /// Trace pages requested and not yet answered.
-    fetching: bool,
-    /// The last request for this trace failed; the next key asks again.
-    failed: bool,
+    load: Load,
+    /// Seq of the last event placed from trace pages (or live once
+    /// loaded): everything up to it is placed, in order.
+    cursor: i64,
     events: BTreeMap<i64, Event>,
-    max_seq: i64,
-    /// Events without a step (admission, retry), in seq order.
+    /// Live events that arrived before the trace caught up with them.
+    held: BTreeMap<i64, Event>,
+    /// Items without an attempt (the turn admission), in seq order.
     leaves: Vec<i64>,
+    /// Steps and leaves in the order they first appeared.
+    order: Vec<Option<i64>>,
     steps: BTreeMap<i64, StepNode>,
 }
 
 impl TurnNode {
-    fn insert(&mut self, e: Event) {
-        if self.events.contains_key(&e.seq) {
+    /// Place an event after every event placed so far.
+    fn place(&mut self, e: Event) {
+        if e.seq <= self.cursor || self.events.contains_key(&e.seq) {
             return;
         }
-        let seq = e.seq;
-        self.events.insert(seq, e);
-        if seq > self.max_seq {
-            self.max_seq = seq;
-            let e = self.events[&seq].clone();
-            self.place(&e);
-        } else {
-            // Arrived out of order (a trace page after live events): rebuild.
-            self.leaves.clear();
-            self.steps.clear();
-            let all: Vec<Event> = self.events.values().cloned().collect();
-            for e in &all {
-                self.place(e);
-            }
-        }
-    }
-
-    fn place(&mut self, e: &Event) {
+        self.cursor = e.seq;
         // Attempt events recorded without a step (a retry admission) belong
-        // to the attempt's first step; only the turn admission stays a leaf.
+        // to the attempt's first step; only the turn admission is a leaf.
         let step = match (e.step, e.attempt) {
             (Some(s), _) => Some(s),
             (None, Some(_)) if e.kind != "turn.admitted" => Some(1),
@@ -138,8 +147,13 @@ impl TurnNode {
         };
         let (Some(step), Some(attempt)) = (step, e.attempt) else {
             self.leaves.push(e.seq);
+            self.order.push(None);
+            self.events.insert(e.seq, e);
             return;
         };
+        if !self.steps.contains_key(&step) {
+            self.order.push(Some(step));
+        }
         let a = self
             .steps
             .entry(step)
@@ -148,10 +162,6 @@ impl TurnNode {
             .entry(attempt)
             .or_default();
         match e.kind.as_str() {
-            "attempt.started" => {
-                a.initial_ms = Some(e.ts);
-                a.lifecycle.push(e.seq);
-            }
             "stream.frame" => {
                 for (ordinal, c) in e.data["chunks"]
                     .as_array()
@@ -159,27 +169,46 @@ impl TurnNode {
                     .flatten()
                     .enumerate()
                 {
-                    let id = block_id(c);
-                    match a.blocks.iter_mut().find(|b| b.id == id) {
-                        Some(b) => b.chunks.push((e.seq, ordinal)),
-                        None => a.blocks.push(BlockNode {
-                            id,
+                    let kind = block_kind(c);
+                    match a.items.last_mut() {
+                        Some(Item::Block { kind: k, chunks }) if *k == kind => {
+                            chunks.push((e.seq, ordinal))
+                        }
+                        _ => a.items.push(Item::Block {
+                            kind,
                             chunks: vec![(e.seq, ordinal)],
                         }),
                     }
                 }
             }
             k => {
-                if k.starts_with("attempt.") && k != "attempt.retry_admitted" {
+                if k == "attempt.started" {
+                    a.initial_ms = Some(e.ts);
+                }
+                if k.starts_with("attempt.")
+                    && !matches!(k, "attempt.retry_admitted" | "attempt.started")
+                {
                     a.terminal = Some(k.trim_start_matches("attempt.").to_string());
                 }
-                a.lifecycle.push(e.seq);
+                a.items.push(Item::Event(e.seq));
             }
+        }
+        self.events.insert(e.seq, e);
+    }
+
+    /// Place held live events that now follow the trace without a gap: once
+    /// loaded, all of them.
+    fn release_held(&mut self) {
+        if self.load != Load::Loaded {
+            return;
+        }
+        for (_, e) in std::mem::take(&mut self.held) {
+            self.place(e);
         }
     }
 }
 
-fn block_id(c: &Value) -> String {
+fn block_kind(c: &Value) -> String {
     match c["k"].as_str().unwrap_or("?") {
         "text" => "text".into(),
         "reasoning" => "reasoning".into(),
@@ -188,14 +217,14 @@ fn block_id(c: &Value) -> String {
     }
 }
 
-fn block_title(id: &str) -> String {
-    match id {
-        "stream" => "stream control (comments, finish, usage, done)".into(),
-        other => format!("{other} block"),
+fn block_title(kind: &str) -> String {
+    match kind {
+        "stream" => "stream control".into(),
+        other => other.to_string(),
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Focus {
     Tree,
     /// The expanded chunk or event below the tree.
@@ -207,13 +236,17 @@ pub enum Focus {
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     None,
-    /// Fetch trace pages of a turn after a seq.
+    /// Fetch a trace page of a turn after a seq; `token` comes back with
+    /// the answer so a stale one is recognised.
     Fetch {
         turn: i64,
         after: i64,
+        token: u64,
     },
     /// Leave the Inspector.
     Close,
+    /// Cancel the running reply (Ctrl+C), as from the conversation.
+    Cancel,
 }
 
 pub struct TurnHead {
@@ -228,21 +261,33 @@ pub struct Inspector {
     heads: Vec<TurnHead>,
     expanded: HashSet<Key>,
     pub cursor: Key,
+    /// Following the latest activity: set by End, or on opening at a
+    /// running turn; cleared by any other navigation.
     pub follow: bool,
+    /// Opened at the latest activity of this turn: the cursor moves there
+    /// once its trace has loaded, unless the reader navigated first.
+    landing: Option<i64>,
     pub focus: Vec<Focus>,
     /// First visible row of the tree; display state kept across draws.
     top: std::cell::Cell<usize>,
-    /// First shown row of the detail or JSON view; a logical offset, not
-    /// bounded by a 16-bit terminal scroll.
-    detail_scroll: usize,
-    /// Move the cursor to the latest activity once this turn's trace loads.
-    land_on_latest: Option<i64>,
+    /// The key of the tree's first visible row, to keep it in place when
+    /// rows are added below it.
+    top_key: std::cell::RefCell<Option<Key>>,
+    /// First shown row of the detail and JSON views, each its own, clamped
+    /// to the content at every draw; logical offsets, not 16-bit scrolls.
+    scroll: std::cell::Cell<[usize; 2]>,
     tree_height: std::cell::Cell<usize>,
+    /// Identifies this Inspector's requests; answers with another token
+    /// are dropped.
+    next_token: u64,
 }
+
+/// Distinguishes Inspectors in one client: tokens are unique across them.
+static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Inspector {
     /// Open on `turn`, expanding it; when `latest`, land on its newest node
-    /// and follow it once the trace has loaded.
+    /// once the trace has loaded, following it if it is still running.
     pub fn open(session: String, heads: Vec<TurnHead>, turn: i64, latest: bool) -> Inspector {
         let mut ins = Inspector {
             session,
@@ -251,11 +296,13 @@ impl Inspector {
             expanded: HashSet::new(),
             cursor: Key::Turn(turn),
             follow: false,
+            landing: latest.then_some(turn),
             focus: vec![Focus::Tree],
             top: std::cell::Cell::new(0),
-            detail_scroll: 0,
-            land_on_latest: latest.then_some(turn),
+            top_key: std::cell::RefCell::new(None),
+            scroll: std::cell::Cell::new([0, 0]),
             tree_height: std::cell::Cell::new(10),
+            next_token: 0,
         };
         ins.expanded.insert(Key::Turn(turn));
         ins
@@ -265,100 +312,147 @@ impl Inspector {
         self.heads = heads;
     }
 
-    /// The fetch needed to show an expanded turn whose trace is not loaded.
-    pub fn wanted(&mut self) -> Option<(i64, i64)> {
-        for k in &self.expanded {
-            if let Key::Turn(t) = k {
-                let node = self.turns.entry(*t).or_default();
-                if !node.loaded && !node.fetching {
-                    node.fetching = true;
-                    node.failed = false;
-                    return Some((*t, node.max_seq));
-                }
+    fn token(&mut self) -> u64 {
+        self.next_token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.next_token
+    }
+
+    /// The next fetch needed: the first expanded turn whose trace is not
+    /// loaded and not being fetched.
+    pub fn wanted(&mut self) -> Option<(i64, i64, u64)> {
+        let mut turns: Vec<i64> = self
+            .expanded
+            .iter()
+            .filter_map(|k| match k {
+                Key::Turn(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        turns.sort();
+        for t in turns {
+            let state = self.turns.entry(t).or_default().load.clone();
+            if matches!(state, Load::Idle | Load::Failed) {
+                let token = self.token();
+                let node = self.turns.get_mut(&t).unwrap();
+                node.load = Load::Fetching(token);
+                return Some((t, node.cursor, token));
             }
         }
         None
     }
 
-    /// A trace request failed (connection lost); it is asked again later.
-    pub fn page_failed(&mut self, turn: i64) {
-        if let Some(n) = self.turns.get_mut(&turn) {
-            n.fetching = false;
-            n.failed = true;
+    fn current(&self, turn: i64, token: u64) -> bool {
+        self.turns
+            .get(&turn)
+            .is_some_and(|n| n.load == Load::Fetching(token))
+    }
+
+    /// A trace request failed or was lost; it is asked again later. Ignored
+    /// unless it answers the current request.
+    pub fn page_failed(&mut self, turn: i64, token: u64) {
+        if self.current(turn, token) {
+            self.turns.get_mut(&turn).unwrap().load = Load::Failed;
         }
     }
 
-    /// A trace page arrived. `full` means more may follow after its last seq.
-    pub fn page(&mut self, turn: i64, events: Vec<Event>, full: bool) -> Outcome {
-        let node = self.turns.entry(turn).or_default();
-        let last = events.last().map(|e| e.seq);
-        for e in events {
-            node.insert(e);
+    /// A trace page arrived. An empty page ends the trace; otherwise the next
+    /// page after its last event is asked for. Stale answers are dropped.
+    pub fn page(&mut self, turn: i64, token: u64, events: Vec<Event>) -> Outcome {
+        if !self.current(turn, token) {
+            return Outcome::None;
         }
-        if full {
+        let node = self.turns.get_mut(&turn).unwrap();
+        let more = !events.is_empty();
+        for e in events {
+            node.held.remove(&e.seq);
+            node.place(e);
+        }
+        if more {
+            let token = self.token();
+            let node = self.turns.get_mut(&turn).unwrap();
+            node.load = Load::Fetching(token);
             return Outcome::Fetch {
                 turn,
-                after: last.unwrap_or(node.max_seq),
+                after: node.cursor,
+                token,
             };
         }
-        node.loaded = true;
-        node.fetching = false;
-        if self.land_on_latest == Some(turn) {
-            self.land_on_latest = None;
-            let running = self
+        node.load = Load::Loaded;
+        node.release_held();
+        if self.landing == Some(turn) {
+            self.landing = None;
+            self.follow = self
                 .heads
                 .iter()
                 .find(|h| h.turn == turn)
-                .is_some_and(|h| h.state == "running" || h.state == "waiting");
+                .is_some_and(|h| matches!(h.state.as_str(), "running" | "waiting"));
             self.move_to_latest(turn);
-            self.follow = running;
+        } else if self.follow && self.newest() == Some(turn) {
+            self.move_to_latest(turn);
         }
         Outcome::None
     }
 
-    /// A live committed event. Ignored for turns not opened yet: their trace
-    /// is fetched when opened.
-    pub fn live(&mut self, e: &Event) {
-        let Some(turn) = e.turn else { return };
-        let Some(node) = self.turns.get_mut(&turn) else {
-            return;
-        };
-        if !node.loaded && !node.fetching {
-            return;
-        }
-        node.insert(e.clone());
-        if self.follow {
-            self.move_to_latest(turn);
-        }
+    fn newest(&self) -> Option<i64> {
+        self.heads.last().map(|h| h.turn)
     }
 
+    /// A live committed event. Turns not opened are ignored (their trace is
+    /// fetched when opened); a turn still loading holds it back.
+    pub fn live(&mut self, e: &Event) -> Outcome {
+        let Some(turn) = e.turn else {
+            return Outcome::None;
+        };
+        if self.follow && self.newest() == Some(turn) && !self.turns.contains_key(&turn) {
+            // A turn started elsewhere while following: open it from its start.
+            self.expanded.insert(Key::Turn(turn));
+            if let Some((t, after, token)) = self.wanted() {
+                return Outcome::Fetch {
+                    turn: t,
+                    after,
+                    token,
+                };
+            }
+        }
+        let Some(node) = self.turns.get_mut(&turn) else {
+            return Outcome::None;
+        };
+        match node.load {
+            Load::Loaded => node.place(e.clone()),
+            Load::Idle => return Outcome::None,
+            Load::Fetching(_) | Load::Failed => {
+                if e.seq > node.cursor {
+                    node.held.insert(e.seq, e.clone());
+                }
+            }
+        }
+        let loaded = node.load == Load::Loaded;
+        if self.follow && loaded && self.newest() == Some(turn) {
+            self.move_to_latest(turn);
+        }
+        Outcome::None
+    }
+
+    /// The newest row-producing node of a turn.
     fn latest_key(&self, turn: i64) -> Key {
         let Some(node) = self.turns.get(&turn) else {
             return Key::Turn(turn);
         };
-        let Some((step, s)) = node.steps.iter().next_back() else {
-            return node
-                .leaves
-                .last()
-                .map_or(Key::Turn(turn), |q| Key::Event(*q));
+        let last_step = node.order.iter().rev().find_map(|s| *s);
+        let last_leaf = node.leaves.last().copied();
+        let Some(step) = last_step else {
+            return last_leaf.map_or(Key::Turn(turn), Key::Event);
         };
-        let Some((attempt, a)) = s.attempts.iter().next_back() else {
-            return Key::Step(turn, *step);
+        let Some((attempt, a)) = node.steps[&step].attempts.iter().next_back() else {
+            return Key::Step(turn, step);
         };
-        let last_life = a.lifecycle.last().copied();
-        let last_chunk = a
-            .blocks
-            .iter()
-            .filter_map(|b| b.chunks.last().map(|c| (b.id.clone(), *c)))
-            .max_by_key(|(_, c)| *c);
-        match (last_life, last_chunk) {
-            (Some(l), Some((_, (cs, _)))) if l > cs => Key::Event(l),
-            (_, Some((id, (cs, o)))) => {
-                let _ = id;
-                Key::Chunk(cs, o)
+        match a.items.last() {
+            Some(Item::Event(q)) => Key::Event(*q),
+            Some(Item::Block { chunks, .. }) => {
+                let (q, o) = *chunks.last().unwrap();
+                Key::Chunk(q, o)
             }
-            (Some(l), None) => Key::Event(l),
-            (None, None) => Key::Attempt(turn, *step, *attempt),
+            None => Key::Attempt(turn, step, *attempt),
         }
     }
 
@@ -382,13 +476,19 @@ impl Inspector {
                 path.push(Key::Step(*t, *s));
                 for (a, att) in &step.attempts {
                     path.push(Key::Attempt(*t, *s, *a));
-                    if matches!(key, Key::Event(q) if att.lifecycle.contains(q)) {
-                        return path;
-                    }
-                    for b in &att.blocks {
-                        if matches!(key, Key::Chunk(q, o) if b.chunks.contains(&(*q, *o))) {
-                            path.push(Key::Block(*t, *s, *a, b.id.clone()));
-                            return path;
+                    for item in &att.items {
+                        match item {
+                            Item::Event(q) if matches!(key, Key::Event(k) if k == q) => {
+                                return path
+                            }
+                            Item::Block { chunks, .. } => {
+                                if matches!(key, Key::Chunk(q, o) if chunks.contains(&(*q, *o))) {
+                                    let (q0, o0) = chunks[0];
+                                    path.push(Key::Block(*t, *s, *a, q0, o0));
+                                    return path;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     path.pop();
@@ -411,60 +511,39 @@ impl Inspector {
             let Some(node) = self.turns.get(&h.turn) else {
                 continue;
             };
-            // Step-less events and steps interleave by first seq.
-            let mut items: Vec<(i64, Option<i64>)> =
-                node.leaves.iter().map(|q| (*q, None)).collect();
-            for (s, step) in &node.steps {
-                let first = step
-                    .attempts
-                    .values()
-                    .flat_map(|a| {
-                        a.lifecycle.first().copied().into_iter().chain(
-                            a.blocks
-                                .iter()
-                                .filter_map(|b| b.chunks.first().map(|c| c.0)),
-                        )
-                    })
-                    .min()
-                    .unwrap_or(i64::MAX);
-                items.push((first, Some(*s)));
-            }
-            items.sort();
-            for (q, step) in items {
-                let Some(s) = step else {
-                    out.push((Key::Event(q), 1));
+            let mut leaves = node.leaves.iter();
+            for item in &node.order {
+                let Some(s) = item else {
+                    if let Some(q) = leaves.next() {
+                        out.push((Key::Event(*q), 1));
+                    }
                     continue;
                 };
-                let sk = Key::Step(h.turn, s);
+                let sk = Key::Step(h.turn, *s);
                 out.push((sk.clone(), 1));
                 if !self.expanded.contains(&sk) {
                     continue;
                 }
-                for (a, att) in &node.steps[&s].attempts {
-                    let ak = Key::Attempt(h.turn, s, *a);
+                for (a, att) in &node.steps[s].attempts {
+                    let ak = Key::Attempt(h.turn, *s, *a);
                     out.push((ak.clone(), 2));
                     if !self.expanded.contains(&ak) {
                         continue;
                     }
-                    // attempt.started first, blocks, then later lifecycle events.
-                    let (first, rest) = match att.lifecycle.split_first() {
-                        Some((f, r)) => (Some(*f), r),
-                        None => (None, &[][..]),
-                    };
-                    if let Some(f) = first {
-                        out.push((Key::Event(f), 3));
-                    }
-                    for b in &att.blocks {
-                        let bk = Key::Block(h.turn, s, *a, b.id.clone());
-                        out.push((bk.clone(), 3));
-                        if self.expanded.contains(&bk) {
-                            for (q, o) in &b.chunks {
-                                out.push((Key::Chunk(*q, *o), 4));
+                    for item in &att.items {
+                        match item {
+                            Item::Event(q) => out.push((Key::Event(*q), 3)),
+                            Item::Block { chunks, .. } => {
+                                let (q0, o0) = chunks[0];
+                                let bk = Key::Block(h.turn, *s, *a, q0, o0);
+                                out.push((bk.clone(), 3));
+                                if self.expanded.contains(&bk) {
+                                    for (q, o) in chunks {
+                                        out.push((Key::Chunk(*q, *o), 4));
+                                    }
+                                }
                             }
                         }
-                    }
-                    for q in rest {
-                        out.push((Key::Event(*q), 3));
                     }
                 }
             }
@@ -477,7 +556,7 @@ impl Inspector {
             Key::Turn(t) => self
                 .turns
                 .get(t)
-                .is_none_or(|n| !n.loaded || !n.events.is_empty()),
+                .is_none_or(|n| n.load != Load::Loaded || !n.events.is_empty()),
             Key::Step(..) | Key::Attempt(..) | Key::Block(..) => true,
             Key::Chunk(..) | Key::Event(..) => false,
         }
@@ -488,12 +567,26 @@ impl Inspector {
     }
 
     fn attempt_of(&self, e: &Event) -> Option<&AttemptNode> {
+        let step = e.step.unwrap_or(1);
         self.turns
             .get(&e.turn?)?
             .steps
-            .get(&e.step?)?
+            .get(&step)?
             .attempts
             .get(&e.attempt?)
+    }
+
+    fn block(&self, key: &Key) -> Option<(&str, &[(i64, usize)])> {
+        let Key::Block(t, s, a, q0, o0) = key else {
+            return None;
+        };
+        let att = self.turns.get(t)?.steps.get(s)?.attempts.get(a)?;
+        att.items.iter().find_map(|i| match i {
+            Item::Block { kind, chunks } if chunks[0] == (*q0, *o0) => {
+                Some((kind.as_str(), chunks.as_slice()))
+            }
+            _ => None,
+        })
     }
 
     pub fn anchor(&self, key: &Key) -> Option<Anchor> {
@@ -525,7 +618,7 @@ impl Inspector {
         })
     }
 
-    /// Every loaded chunk of a turn in address order.
+    /// Every placed chunk of a turn in address order.
     pub fn chunks(&self, turn: i64) -> Vec<ChunkInfo> {
         let Some(node) = self.turns.get(&turn) else {
             return Vec::new();
@@ -541,12 +634,48 @@ impl Inspector {
     }
 
     pub fn loaded(&self, turn: i64) -> bool {
-        self.turns.get(&turn).is_some_and(|n| n.loaded)
+        self.turns
+            .get(&turn)
+            .is_some_and(|n| n.load == Load::Loaded)
+    }
+
+    /// The focus now shown.
+    pub fn focus(&self) -> Focus {
+        self.focus.last().copied().unwrap_or(Focus::Tree)
+    }
+
+    fn scroll_slot(focus: Focus) -> usize {
+        match focus {
+            Focus::Json => 1,
+            _ => 0,
+        }
+    }
+
+    fn set_scroll(&self, focus: Focus, f: impl FnOnce(usize) -> usize) {
+        let mut s = self.scroll.get();
+        let i = Self::scroll_slot(focus);
+        s[i] = f(s[i]);
+        self.scroll.set(s);
+    }
+
+    /// Open the detail or JSON view of the selected node. Reading one node
+    /// stops following, so the view does not change under the reader.
+    fn push_view(&mut self, view: Focus) {
+        self.follow = false;
+        self.landing = None;
+        self.set_scroll(view, |_| 0);
+        self.focus.push(view);
     }
 
     pub fn key(&mut self, key: crossterm::event::KeyEvent) -> Outcome {
-        use crossterm::event::KeyCode;
-        let focus = self.focus.last().cloned().unwrap_or(Focus::Tree);
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let focus = self.focus();
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match key.code {
+                KeyCode::Char('c') => Outcome::Cancel,
+                _ => Outcome::None,
+            };
+        }
         if key.code == KeyCode::Esc {
             self.focus.pop();
             return if self.focus.is_empty() {
@@ -555,104 +684,97 @@ impl Inspector {
                 Outcome::None
             };
         }
-        match focus {
-            Focus::Json | Focus::Detail => {
-                match key.code {
-                    KeyCode::Up => self.detail_scroll = self.detail_scroll.saturating_sub(1),
-                    KeyCode::Down => self.detail_scroll = self.detail_scroll.saturating_add(1),
-                    KeyCode::End => self.detail_scroll = usize::MAX,
-                    KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
-                    KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(10),
-                    KeyCode::Home => self.detail_scroll = 0,
-                    KeyCode::Char('j') | KeyCode::Enter | KeyCode::Right
-                        if focus == Focus::Detail =>
-                    {
-                        self.detail_scroll = 0;
-                        self.focus.push(Focus::Json);
-                    }
-                    KeyCode::Left => {
-                        self.focus.pop();
-                    }
-                    _ => {}
+        if focus != Focus::Tree {
+            let page = self.tree_height.get().max(2) - 1;
+            match key.code {
+                KeyCode::Up => self.set_scroll(focus, |s| s.saturating_sub(1)),
+                KeyCode::Down => self.set_scroll(focus, |s| s.saturating_add(1)),
+                KeyCode::PageUp => self.set_scroll(focus, |s| s.saturating_sub(page)),
+                KeyCode::PageDown => self.set_scroll(focus, |s| s.saturating_add(page)),
+                KeyCode::Home => self.set_scroll(focus, |_| 0),
+                // Clamped to the content at the next draw.
+                KeyCode::End => self.set_scroll(focus, |_| usize::MAX),
+                KeyCode::Char('j') | KeyCode::Enter | KeyCode::Right if focus == Focus::Detail => {
+                    self.push_view(Focus::Json)
                 }
-                return Outcome::None;
+                KeyCode::Left => {
+                    self.focus.pop();
+                }
+                _ => {}
             }
-            Focus::Tree => {}
+            return Outcome::None;
         }
         let rows = self.rows();
         let idx = rows.iter().position(|(k, _)| *k == self.cursor);
         let page = self.tree_height.get().max(1);
+        // Every key but End is the reader taking over: stop following and
+        // forget where the Inspector was going to land.
+        if key.code != KeyCode::End {
+            self.follow = false;
+            self.landing = None;
+        }
+        let at = |i: usize| rows.get(i).map(|(k, _)| k.clone());
         match key.code {
             KeyCode::Up => {
-                self.follow = false;
-                if let Some(i) = idx {
-                    self.cursor = rows[i.saturating_sub(1)].0.clone();
+                if let Some(k) = idx.and_then(|i| at(i.saturating_sub(1))) {
+                    self.cursor = k;
                 }
             }
             KeyCode::Down => {
-                self.follow = false;
-                if let Some(i) = idx {
-                    self.cursor = rows[(i + 1).min(rows.len() - 1)].0.clone();
+                if let Some(k) = idx.and_then(|i| at((i + 1).min(rows.len() - 1))) {
+                    self.cursor = k;
                 }
             }
             KeyCode::PageUp => {
-                self.follow = false;
-                if let Some(i) = idx {
-                    self.cursor = rows[i.saturating_sub(page)].0.clone();
+                if let Some(k) = idx.and_then(|i| at(i.saturating_sub(page))) {
+                    self.cursor = k;
                 }
             }
             KeyCode::PageDown => {
-                self.follow = false;
-                if let Some(i) = idx {
-                    self.cursor = rows[(i + page).min(rows.len() - 1)].0.clone();
+                if let Some(k) = idx.and_then(|i| at((i + page).min(rows.len() - 1))) {
+                    self.cursor = k;
                 }
             }
             KeyCode::Home => {
-                self.follow = false;
-                if let Some((k, _)) = rows.first() {
-                    self.cursor = k.clone();
+                if let Some(k) = at(0) {
+                    self.cursor = k;
                 }
             }
             KeyCode::End => {
                 // Follow the latest activity of the newest turn.
-                if let Some(h) = self.heads.last() {
-                    let t = h.turn;
+                if let Some(t) = self.newest() {
                     self.expanded.insert(Key::Turn(t));
+                    self.follow = true;
                     if self.loaded(t) {
                         self.move_to_latest(t);
                     } else {
                         self.cursor = Key::Turn(t);
-                        self.land_on_latest = Some(t);
                     }
-                    self.follow = true;
                 }
             }
             KeyCode::Right | KeyCode::Enter => {
-                self.follow = false;
                 let k = self.cursor.clone();
                 if self.has_children(&k) {
-                    if self.expanded.insert(k.clone()) {
-                        // Just expanded; a turn may need its trace.
-                    } else if let Some(i) = idx {
-                        if let Some((child, d)) = rows.get(i + 1) {
-                            if *d > rows[i].1 {
-                                self.cursor = child.clone();
+                    if !self.expanded.insert(k.clone()) {
+                        // Already open: step to its first child.
+                        if let Some(i) = idx {
+                            if let Some((child, d)) = rows.get(i + 1) {
+                                if *d > rows[i].1 {
+                                    self.cursor = child.clone();
+                                }
                             }
                         }
                     }
                 } else {
-                    self.detail_scroll = 0;
-                    self.focus.push(Focus::Detail);
+                    self.push_view(Focus::Detail);
                 }
             }
             KeyCode::Char('j') => {
                 if matches!(self.cursor, Key::Chunk(..) | Key::Event(..)) {
-                    self.detail_scroll = 0;
-                    self.focus.push(Focus::Json);
+                    self.push_view(Focus::Json);
                 }
             }
             KeyCode::Left => {
-                self.follow = false;
                 let k = self.cursor.clone();
                 if self.expanded.contains(&k) && self.has_children(&k) {
                     self.expanded.remove(&k);
@@ -666,7 +788,7 @@ impl Inspector {
             _ => {}
         }
         match self.wanted() {
-            Some((turn, after)) => Outcome::Fetch { turn, after },
+            Some((turn, after, token)) => Outcome::Fetch { turn, after, token },
             None => Outcome::None,
         }
     }
@@ -677,9 +799,9 @@ impl Inspector {
                 let head = self.heads.iter().find(|h| h.turn == *t);
                 let prompt = head.map(|h| preview(&h.prompt, 40)).unwrap_or_default();
                 let state = head.map(|h| h.state.as_str()).unwrap_or("");
-                let loading = match self.turns.get(t) {
-                    Some(n) if n.fetching && !n.loaded => "  loading...",
-                    Some(n) if n.failed && !n.loaded => "  trace not loaded; any key retries",
+                let loading = match self.turns.get(t).map(|n| &n.load) {
+                    Some(Load::Fetching(_)) => "  loading...",
+                    Some(Load::Failed) => "  trace not loaded; any key retries",
                     _ => "",
                 };
                 format!("turn {t}  {state}  \"{prompt}\"{loading}")
@@ -698,27 +820,28 @@ impl Inspector {
                     .and_then(|n| n.initial_ms)
                     .map(clock)
                     .unwrap_or_else(|| "-".into());
-                let chunks: usize =
-                    node.map_or(0, |n| n.blocks.iter().map(|b| b.chunks.len()).sum());
+                let chunks: usize = node.map_or(0, |n| {
+                    n.items
+                        .iter()
+                        .map(|i| match i {
+                            Item::Block { chunks, .. } => chunks.len(),
+                            Item::Event(_) => 0,
+                        })
+                        .sum()
+                });
                 format!("attempt {a}  {state}  started {start}  {chunks} chunks")
             }
-            Key::Block(t, s, a, id) => {
-                let node = self
-                    .turns
-                    .get(t)
-                    .and_then(|n| n.steps.get(s))
-                    .and_then(|st| st.attempts.get(a))
-                    .and_then(|at| at.blocks.iter().find(|b| &b.id == id));
-                let n = node.map_or(0, |b| b.chunks.len());
-                let bytes: usize = node.map_or(0, |b| {
-                    b.chunks
+            Key::Block(..) => match self.block(key) {
+                Some((kind, chunks)) => {
+                    let bytes: usize = chunks
                         .iter()
                         .filter_map(|(q, o)| self.chunk(*q, *o))
                         .map(|c| c.text.len())
-                        .sum()
-                });
-                format!("{}  {n} chunks  {bytes} B", block_title(id))
-            }
+                        .sum();
+                    format!("{}  {} chunks  {bytes} B", block_title(kind), chunks.len())
+                }
+                None => "block".into(),
+            },
             Key::Chunk(q, o) => match self.chunk(*q, *o) {
                 Some(c) => format!(
                     "#{q}:{o}  +{} ms  {}  {}",
@@ -734,7 +857,7 @@ impl Inspector {
                         .offset_ms
                         .map(|o| format!("  +{o} ms"))
                         .unwrap_or_default();
-                    format!("#{q}  {}{off}  {}", e.kind, clock(e.ts))
+                    format!("#{q}  {}{off}  {}", escape_inline(&e.kind), clock(e.ts))
                 }
                 None => format!("#{q}"),
             },
@@ -745,7 +868,10 @@ impl Inspector {
         let dim = Style::default().add_modifier(Modifier::DIM);
         let mut lines = Vec::new();
         if let Some(a) = self.anchor(&self.cursor) {
-            lines.push(Line::styled(format!("address  {a}"), dim));
+            lines.push(Line::styled(
+                format!("address  {}", escape_inline(&a.to_string())),
+                dim,
+            ));
         }
         match &self.cursor {
             Key::Chunk(q, o) => {
@@ -763,27 +889,41 @@ impl Inspector {
                         .unwrap_or_else(|| format!("+{} ms", c.offset_ms));
                     lines.push(Line::styled(format!("time     {at}"), dim));
                     lines.push(Line::styled(
-                        format!("kind     {}  ({} bytes)", c.kind, c.text.len()),
+                        format!(
+                            "kind     {}  ({} bytes)",
+                            escape_inline(&c.kind),
+                            c.text.len()
+                        ),
                         dim,
                     ));
-                    for l in escape_all(&c.text).split('\n') {
-                        lines.push(Line::raw(l.to_string()));
+                    for l in escape_lines(&c.text) {
+                        lines.push(Line::raw(l));
                     }
                 }
             }
             Key::Event(q) => {
                 if let Some(e) = self.event(*q) {
                     lines.push(Line::styled(
-                        format!("kind     {}  at {}", e.kind, clock(e.ts)),
+                        format!("kind     {}  at {}", escape_inline(&e.kind), clock(e.ts)),
                         dim,
                     ));
                     if let Value::Object(m) = &e.data {
                         for (k, v) in m {
+                            // Strings show their exact content: newlines as
+                            // line breaks, every other control escaped.
                             let v = match v {
                                 Value::String(s) => s.clone(),
                                 other => other.to_string(),
                             };
-                            lines.push(Line::raw(format!("{k}: {}", escape_all(&v))));
+                            let mut first = true;
+                            for l in escape_lines(&v) {
+                                if first {
+                                    lines.push(Line::raw(format!("{}: {l}", escape_inline(k))));
+                                    first = false;
+                                } else {
+                                    lines.push(Line::raw(format!("  {l}")));
+                                }
+                            }
                         }
                     }
                 }
@@ -801,14 +941,14 @@ impl Inspector {
         let Some(e) = self.event(seq) else {
             return Vec::new();
         };
-        let json = serde_json::to_string_pretty(e).unwrap_or_default();
-        json.lines()
-            .map(|l| Line::raw(super::app::sanitize(l)))
+        json_text(e)
+            .lines()
+            .map(|l| Line::raw(l.to_string()))
             .collect()
     }
 
     pub fn draw(&self, f: &mut Frame, area: Rect, status: &str) {
-        let focus = self.focus.last().cloned().unwrap_or(Focus::Tree);
+        let focus = self.focus();
         let [header, body, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
@@ -816,7 +956,7 @@ impl Inspector {
         ])
         .areas(area);
         let follow = if self.follow { "  [following]" } else { "" };
-        let title = format!("Inspector · {}{follow}", self.session);
+        let title = format!("Inspector · {}{follow}", escape_inline(&self.session));
         f.render_widget(
             Paragraph::new(Line::styled(
                 truncate(&title, header.width as usize),
@@ -824,27 +964,30 @@ impl Inspector {
             )),
             header,
         );
+        // Keys first: they are what a reader needs; the status gets the rest.
         let hints = match focus {
-            Focus::Tree => "Right/Enter drill · Left collapse · End follow · j JSON · Esc back",
-            Focus::Detail => "Up/Down scroll · Enter JSON · Esc back",
-            Focus::Json => "Up/Down scroll · Esc back",
+            Focus::Tree => "→ open · ← close · End follow · j JSON · Esc back",
+            Focus::Detail => "↑↓ scroll · Enter JSON · Esc back",
+            Focus::Json => "↑↓ scroll · Esc back",
         };
-        let status = format!("{status}  {hints}");
+        let width = footer.width as usize;
+        let room = width.saturating_sub(hints.width() + 2);
+        let status = truncate(status, room);
+        let pad = width.saturating_sub(status.width() + hints.width());
         f.render_widget(
-            Paragraph::new(Line::styled(
-                truncate(&status, footer.width as usize),
-                Style::default().add_modifier(Modifier::DIM),
-            )),
+            Paragraph::new(Line::from(vec![
+                Span::styled(status, Style::default().add_modifier(Modifier::DIM)),
+                Span::raw(" ".repeat(pad)),
+                Span::raw(hints),
+            ])),
             footer,
         );
 
         if focus == Focus::Json {
-            let block = Block::default()
-                .borders(Borders::TOP)
-                .title(" event JSON (escaped) ");
+            let block = Block::default().borders(Borders::TOP).title(" event JSON ");
             let inner = block.inner(body);
             f.render_widget(block, body);
-            self.render_scrolled(f, inner, self.json_lines());
+            self.render_scrolled(f, inner, Focus::Json, self.json_lines());
             return;
         }
 
@@ -864,20 +1007,21 @@ impl Inspector {
         let block = Block::default().borders(Borders::TOP).title(title);
         let inner = block.inner(detail_area);
         f.render_widget(block, detail_area);
-        self.render_scrolled(f, inner, self.detail_lines());
+        self.render_scrolled(f, inner, Focus::Detail, self.detail_lines());
     }
 
-    /// Wrap lines to the area and show the rows from the scroll offset,
-    /// clamped so the last row can reach the bottom.
-    fn render_scrolled(&self, f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+    /// Wrap lines to the area and show the rows from the view's offset,
+    /// which is clamped (and kept clamped) so the last row reaches the
+    /// bottom and Up always moves.
+    fn render_scrolled(&self, f: &mut Frame, area: Rect, view: Focus, lines: Vec<Line<'static>>) {
         let width = area.width.max(1) as usize;
         let mut rows: Vec<Line<'static>> = Vec::new();
         for line in lines {
             rows.extend(wrap_line(line, width));
         }
-        let top = self
-            .detail_scroll
-            .min(rows.len().saturating_sub(area.height as usize));
+        let max = rows.len().saturating_sub(area.height as usize);
+        self.set_scroll(view, |s| s.min(max));
+        let top = self.scroll.get()[Self::scroll_slot(view)];
         let shown: Vec<Line> = rows
             .into_iter()
             .skip(top)
@@ -894,8 +1038,16 @@ impl Inspector {
             .iter()
             .position(|(k, _)| *k == self.cursor)
             .unwrap_or(0);
-        // Keep the cursor in view without moving rows that are already shown.
-        let mut top = self.top.get().min(rows.len().saturating_sub(1));
+        // Keep the first visible row where it was when rows were added or
+        // removed elsewhere; then keep the cursor in view.
+        let mut top = match self.top_key.borrow().as_ref() {
+            Some(k) => rows
+                .iter()
+                .position(|(r, _)| r == k)
+                .unwrap_or(self.top.get()),
+            None => self.top.get(),
+        }
+        .min(rows.len().saturating_sub(1));
         if idx < top {
             top = idx;
         } else if idx >= top + h {
@@ -928,7 +1080,32 @@ impl Inspector {
             .collect();
         f.render_widget(Paragraph::new(lines), area);
         self.top.set(top);
+        *self.top_key.borrow_mut() = rows.get(top).map(|(k, _)| k.clone());
     }
+}
+
+/// An event as pretty JSON that stays valid JSON and is safe on a terminal:
+/// every control character, including DEL and C1, is written as a JSON
+/// `\uXXXX` escape inside strings.
+pub fn json_text(e: &Event) -> String {
+    let pretty = serde_json::to_string_pretty(e).unwrap_or_default();
+    let mut out = String::with_capacity(pretty.len());
+    for c in pretty.chars() {
+        // serde_json already escapes C0 controls in strings; outside strings
+        // only spaces and newlines occur.
+        if c != '\n' && c.is_control() {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Text split at newlines, each line with every control escaped: shows the
+/// exact content, line breaks included.
+fn escape_lines(s: &str) -> Vec<String> {
+    s.split('\n').map(escape_inline).collect()
 }
 
 /// Split one line into rows of at most `width` columns, by character. Text
@@ -982,21 +1159,6 @@ pub fn escape_inline(s: &str) -> String {
     for c in s.chars() {
         match c {
             '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Escape control characters except newlines, for multi-line detail.
-fn escape_all(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\n' => out.push('\n'),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),

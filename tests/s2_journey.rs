@@ -10,7 +10,7 @@ use std::time::Duration;
 
 const T: Duration = Duration::from_secs(20);
 
-/// The line of the screen holding `needle`.
+/// The line of a screen holding `needle`.
 fn line_with(screen: &str, needle: &str) -> String {
     screen
         .lines()
@@ -25,36 +25,63 @@ fn selected(screen: &str) -> String {
     screen.split(" selected ").nth(1).unwrap_or("").to_string()
 }
 
-/// Press a key and wait until the selection pane changes.
-fn step(pty: &mut Pty, keys: &str) -> String {
-    let before = selected(&pty.contents());
+/// The selected tree row: the one drawn reversed has its text padded to the
+/// full width; recognise it by what the selection pane names.
+fn address(screen: &str) -> Option<String> {
+    selected(screen)
+        .lines()
+        .find(|l| l.contains("address"))
+        .map(|l| l.trim().to_string())
+}
+
+/// Press keys and wait until the selection shows a line containing `want`.
+fn step_to(pty: &mut Pty, keys: &str, want: &str) -> String {
     pty.type_text(keys);
-    let s = pty.wait_for_fn(T, |s| selected(s) != before);
+    let s = pty.wait_for_fn(T, |s| selected(s).contains(want));
     selected(&s)
 }
 
-/// From an opened Inspector, select the third chunk of the text block of
-/// turn 1 ("You said: ...") and return its address line.
+/// From an opened Inspector, select the "You said: ..." text chunk of turn 1
+/// by walking the tree, and return its address line.
 fn select_you_said_chunk(pty: &mut Pty) -> String {
-    let mut sel = step(pty, "\x1b[H"); // Home: turn 1
-    for _ in 0..10 {
-        if sel.contains("text block") {
+    step_to(pty, "\x1b[H", "turn 1 ");
+    // Down through the tree until the text run is selected.
+    let mut sel = String::new();
+    for _ in 0..12 {
+        let before = selected(&pty.contents());
+        pty.type_text("\x1b[B");
+        let s = pty.wait_for_fn(T, |s| selected(s) != before);
+        sel = selected(&s);
+        if sel.lines().any(|l| l.trim_start().starts_with("text  ")) {
             break;
         }
-        sel = step(pty, "\x1b[B");
     }
-    assert!(sel.contains("text block"), "{sel}");
-    // Right on an expanded block enters its first chunk.
-    let s = pty.contents();
-    if s.contains("▸ text block") {
+    assert!(sel.contains("text  "), "{sel}");
+    // Open the run if needed, then its first chunk, then walk down to the
+    // chunk holding "You said".
+    if !pty.contents().contains("▾ text  ") {
         pty.type_text("\x1b[C");
-        pty.wait_for("▾ text block", T);
+        pty.wait_for("▾ text  ", T);
     }
-    step(pty, "\x1b[C");
-    step(pty, "\x1b[B");
-    let sel = step(pty, "\x1b[B");
+    step_to(pty, "\x1b[C", "address");
+    for _ in 0..6 {
+        if selected(&pty.contents()).contains("You said: inspect this.") {
+            break;
+        }
+        let before = address(&pty.contents());
+        pty.type_text("\x1b[B");
+        pty.wait_for_fn(T, |s| address(s) != before);
+    }
+    let sel = selected(&pty.contents());
     assert!(sel.contains("You said: inspect this."), "{sel}");
     line_with(&sel, "address")
+}
+
+/// `#seq:ordinal` from an address line.
+fn seq_ordinal(address: &str) -> (String, String) {
+    let tail = address.rsplit('#').next().unwrap();
+    let (q, o) = tail.split_once(':').unwrap();
+    (q.trim().to_string(), o.trim().to_string())
 }
 
 #[test]
@@ -71,44 +98,49 @@ fn inspect_a_live_reply_reopen_it_after_restart_and_replay_it() {
     pty.type_text("\x0f");
     pty.wait_for("Inspector", T);
     pty.wait_for("[following]", T);
-    let s = pty.wait_for_fn(T, |s| {
-        s.contains("text block") && s.contains("+") && s.contains(" ms")
-    });
-    assert!(s.contains("turn 1"), "{s}");
-    assert!(s.contains("attempt 1"), "{s}");
+    let s = pty.wait_for_fn(T, |s| s.contains("text  ") && s.contains(" ms"));
+    assert!(s.contains("turn 1") && s.contains("attempt 1"), "{s}");
 
     // Pick a chunk: moving the cursor stops following.
-    let address = select_you_said_chunk(&mut pty);
-    let s = pty.contents();
+    let addr = select_you_said_chunk(&mut pty);
     assert!(
-        !s.contains("[following]"),
-        "reading history does not follow:\n{s}"
+        !pty.contents().contains("[following]"),
+        "reading does not follow"
     );
-    assert!(
-        address.contains("turn 1 · step 1 · attempt 1 · #"),
-        "{address}"
-    );
-    assert!(address.contains(':'), "a chunk ordinal: {address}");
+    assert!(addr.contains("turn 1 · step 1 · attempt 1 · #"), "{addr}");
+    let (seq, ordinal) = seq_ordinal(&addr);
 
-    // Expand it, then its JSON.
+    // Expand it, then its JSON: the selected chunk's own event, whose chunk
+    // at that ordinal is this text.
     pty.type_text("\r");
-    pty.wait_for("expanded", T);
+    pty.wait_for(" expanded ", T);
     let time = line_with(&pty.contents(), "time ");
     pty.type_text("\r");
-    pty.wait_for("event JSON", T);
-    pty.wait_for("\"kind\": \"stream.frame\"", T);
+    let json = pty.wait_for_fn(T, |s| s.contains("event JSON") && s.contains("\"seq\""));
+    assert!(json.contains(&format!("\"seq\": {seq},")), "{json}");
+    assert!(json.contains("\"kind\": \"stream.frame\""), "{json}");
+    let ev = home
+        .events()
+        .into_iter()
+        .find(|e| e["seq"].as_i64().map(|q| q.to_string()) == Some(seq.clone()))
+        .unwrap();
+    let ordinal: usize = ordinal.parse().unwrap();
+    assert_eq!(
+        ev["data"]["chunks"][ordinal]["t"],
+        "You said: inspect this."
+    );
+
     // Esc twice back to the tree, a third time to the conversation.
     pty.type_text("\x1b");
-    pty.wait_for("expanded", T);
+    pty.wait_for(" expanded ", T);
     pty.type_text("\x1b");
     pty.wait_for(" selected ", T);
     pty.type_text("\x1b");
     pty.wait_for(" prompt ", T);
 
-    // Quit, stop the daemon after the reply finishes, start again.
+    // Quit, stop the daemon once the reply has finished, start again.
     assert!(pty.quit().success());
     home.wait_for_kind("attempt.settled", 1, T);
-    // The client started this daemon; stop it the way a user does.
     let out = home.output_within(home.command_with("stop"), T);
     assert!(
         out.status.success(),
@@ -121,26 +153,24 @@ fn inspect_a_live_reply_reopen_it_after_restart_and_replay_it() {
     pty.wait_for("word120.", T);
     pty.type_text("\x0f");
     pty.wait_for("Inspector", T);
-    let s = pty.contents();
+    pty.wait_for("text  ", T);
     assert!(
-        !s.contains("[following]"),
-        "a finished turn is not followed:\n{s}"
+        !pty.contents().contains("[following]"),
+        "a finished turn is not followed"
     );
-    pty.wait_for("text block", T);
     let again = select_you_said_chunk(&mut pty);
-    assert_eq!(again, address, "the same chunk at the same address");
+    assert_eq!(again, addr, "the same chunk at the same address");
     pty.type_text("\r");
-    pty.wait_for("expanded", T);
+    pty.wait_for(" expanded ", T);
     assert_eq!(line_with(&pty.contents(), "time "), time, "same timing");
     assert!(pty.quit().success());
 
-    // Replay the turn offline, the provider gone.
-    drop(fixture);
-    let out = home
-        .command()
-        .args(["replay", "--speed", "10"])
-        .output()
-        .unwrap();
+    // Replay the turn offline; the provider sees nothing.
+    let before = fixture.requests().len();
+    let mut cmd = home.command_with("replay");
+    cmd.args(["--speed", "10"])
+        .env("SMIDDY_REPLAY_SCRATCH", &home.path);
+    let out = home.output_within(cmd, T);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -148,4 +178,5 @@ fn inspect_a_live_reply_reopen_it_after_restart_and_replay_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(text.contains("verdict: match"), "{text}");
+    assert_eq!(fixture.requests().len(), before);
 }

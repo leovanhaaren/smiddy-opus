@@ -15,14 +15,19 @@
 //! - `watch_error_at=N`: the Nth event scan (counted over all watches) fails.
 //! - `slow_client_ms=N`: disconnect a client whose queue stays full N ms
 //!   (default 10 s).
+//! - `log_requests`: log each request's type (and a trace's turn) to the
+//!   daemon log as `request <type>`, never its content.
 //! - `gate=DIR`: barriers for race tests. At a named point whose
 //!   `DIR/<point>.hold` file exists, the daemon creates
 //!   `DIR/<point>.reached`, then waits until `DIR/<point>.release` exists;
 //!   points without a `.hold` file pass. Points: `cancel_signal` (a cancel is recorded, its signal not
 //!   yet sent), `admission` (a submit passed the admission gate and is
 //!   not yet written) and `writer` (a connection's writer is about to write
-//!   its first watch event). Mark, which only creates `DIR/<name>.reached`:
-//!   `queue_full` (a watch found its connection's queue full).
+//!   its first watch event) and `frame` (an attempt is about to record a
+//!   stream frame; the `.release` file is removed again, so the next frame
+//!   holds too). Marks, which only create `DIR/<name>.reached`:
+//!   `queue_full` (a watch found its connection's queue full) and
+//!   `watch_idle` (a watch scanned everything committed and waits).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -39,6 +44,7 @@ pub struct Hooks {
     watch_error_at: u64,
     watch_scans: AtomicU64,
     pub slow_client_ms: Option<u64>,
+    pub log_requests: bool,
 }
 
 impl Hooks {
@@ -55,6 +61,7 @@ impl Hooks {
                 "gate" if !value.is_empty() => h.gate = Some(value.into()),
                 "watch_error_at" => h.watch_error_at = value.parse().unwrap_or(0),
                 "slow_client_ms" => h.slow_client_ms = value.parse().ok(),
+                "log_requests" => h.log_requests = true,
                 _ => {
                     crate::ids::log_line(&format!("ignoring unknown test hook {name}"));
                     continue;
@@ -86,6 +93,11 @@ impl Hooks {
         let release = dir.join(format!("{point}.release"));
         while !release.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if point == "frame" {
+            // Stepped: each release lets one frame through (the test
+            // removes `.reached` before releasing).
+            let _ = std::fs::remove_file(&release);
         }
     }
 

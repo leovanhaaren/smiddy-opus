@@ -86,11 +86,29 @@ pub struct Inputs {
     pub parsed: Config,
 }
 
+/// Longest provider name, model name or base URL accepted; they are
+/// recorded with every attempt.
+pub const CONFIG_FIELD_MAX: usize = 1024;
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
         let cfg: Config =
             serde_json::from_str(text).map_err(|e| format!("config.json is invalid: {e}"))?;
         cfg.active()?;
+        for (name, p) in &cfg.providers {
+            for (what, v) in [
+                ("provider name", name.as_str()),
+                ("model", p.model.as_str()),
+                ("base_url", p.base_url.as_str()),
+            ] {
+                if v.len() > CONFIG_FIELD_MAX {
+                    return Err(format!(
+                        "config.json: a {what} is {} bytes; the limit is {CONFIG_FIELD_MAX}",
+                        v.len()
+                    ));
+                }
+            }
+        }
         Ok(cfg)
     }
 
@@ -168,6 +186,18 @@ mod tests {
     fn default_config_parses() {
         let cfg = Config::parse(DEFAULT_CONFIG).unwrap();
         assert_eq!(cfg.active().unwrap().model, "openrouter/auto");
+    }
+
+    #[test]
+    fn oversized_recorded_config_fields_are_refused() {
+        let cfg = |model: &str| {
+            format!(
+                r#"{{"provider":"p","providers":{{"p":{{"base_url":"http://x","model":"{model}","credential":{{"env":"K"}}}}}}}}"#
+            )
+        };
+        assert!(Config::parse(&cfg("m")).is_ok());
+        let err = Config::parse(&cfg(&"m".repeat(CONFIG_FIELD_MAX + 1))).unwrap_err();
+        assert!(err.contains("model"), "{err}");
     }
 
     #[test]

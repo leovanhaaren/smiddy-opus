@@ -1,13 +1,14 @@
 //! S2.2: the Inspector shows the same anchors
 //! `(session, turn, step, attempt, seq, ordinal)`, contents and timing
 //! (initial time + offsets) live and after a daemon restart, through the
-//! real daemon.
+//! real daemon. Expectations come from the event log itself, not from the
+//! Inspector.
 
 mod common;
 
 use common::*;
 use serde_json::{json, Value};
-use smiddy::client::inspector::{ChunkInfo, Inspector, TurnHead};
+use smiddy::client::inspector::{ChunkInfo, Inspector, Outcome, TurnHead};
 use smiddy::store::Event;
 use std::time::{Duration, Instant};
 
@@ -17,9 +18,9 @@ fn to_event(v: &Value) -> Event {
     serde_json::from_value(v.clone()).unwrap()
 }
 
-/// Fetch every trace page of a turn after `after`.
-fn trace(c: &mut Client, s: &str, turn: i64, mut after: i64) -> Vec<Event> {
-    let mut out = Vec::new();
+/// Serve the Inspector's trace requests from the daemon, seven events a page.
+fn load(ins: &mut Inspector, c: &mut Client, s: &str) {
+    let (mut turn, mut after, mut token) = ins.wanted().expect("a fetch");
     loop {
         let r = c
             .call(json!({"type": "trace", "session": s, "turn": turn, "after": after, "limit": 7}));
@@ -30,13 +31,13 @@ fn trace(c: &mut Client, s: &str, turn: i64, mut after: i64) -> Vec<Event> {
             .iter()
             .map(to_event)
             .collect();
-        let full = page.len() == 7;
-        if let Some(l) = page.last() {
-            after = l.seq;
-        }
-        out.extend(page);
-        if !full {
-            return out;
+        match ins.page(turn, token, page) {
+            Outcome::Fetch {
+                turn: t,
+                after: a,
+                token: k,
+            } => (turn, after, token) = (t, a, k),
+            _ => return,
         }
     }
 }
@@ -65,6 +66,66 @@ fn stop(home: &Home, mut d: Daemon) {
     assert!(home.wait_no_daemon(T));
 }
 
+/// Every chunk of turn 1 as the log records it: anchor parts, kind, text,
+/// offset, and the attempt's `attempt.started` time.
+fn expected(home: &Home, s: &str) -> Vec<(i64, usize, String, String, i64, i64)> {
+    let events = home.events();
+    let started = events
+        .iter()
+        .find(|e| e["session"] == s && e["kind"] == "attempt.started")
+        .unwrap()["ts"]
+        .as_i64()
+        .unwrap();
+    let mut out = Vec::new();
+    for e in events
+        .iter()
+        .filter(|e| e["session"] == s && e["kind"] == "stream.frame")
+    {
+        assert_eq!(
+            (
+                e["turn"].as_i64(),
+                e["step"].as_i64(),
+                e["attempt"].as_i64()
+            ),
+            (Some(1), Some(1), Some(1))
+        );
+        for (o, c) in e["data"]["chunks"].as_array().unwrap().iter().enumerate() {
+            let text = match c["k"].as_str().unwrap() {
+                "usage" => c["usage"].to_string(),
+                _ => c["t"].as_str().unwrap_or("").to_string(),
+            };
+            out.push((
+                e["seq"].as_i64().unwrap(),
+                o,
+                c["k"].as_str().unwrap().to_string(),
+                text,
+                c["o"].as_i64().unwrap(),
+                started,
+            ));
+        }
+    }
+    out
+}
+
+fn shown(chunks: &[ChunkInfo], s: &str) -> Vec<(i64, usize, String, String, i64, i64)> {
+    chunks
+        .iter()
+        .map(|c| {
+            let a = &c.anchor;
+            assert_eq!(a.session, s);
+            assert_eq!((a.turn, a.step, a.attempt), (1, Some(1), Some(1)));
+            (
+                a.seq,
+                a.ordinal.unwrap(),
+                c.kind.clone(),
+                c.text.clone(),
+                c.offset_ms,
+                c.initial_ms.unwrap(),
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn same_addresses_contents_and_timing_live_and_after_restart() {
     let fixture = FixtureProvider::start().unwrap();
@@ -75,7 +136,7 @@ fn same_addresses_contents_and_timing_live_and_after_restart() {
     let ack = c.submit("c1", &s, "inspect me #words=60 #delay=8");
     assert_eq!(ack["type"], "admitted");
 
-    // Open the Inspector while it streams: wait for a few frames first.
+    // Open the Inspector while it streams, after a few frames.
     let mut w = Client::connect(&home);
     let early = w.watch_until(&s, 0, T, |e| {
         e["kind"] == "stream.frame" && e["data"]["text_end"].as_u64() > Some(20)
@@ -85,50 +146,32 @@ fn same_addresses_contents_and_timing_live_and_after_restart() {
         "still streaming when opened"
     );
     let mut live = Inspector::open(s.clone(), head("running"), 1, true);
-    let (turn, after) = live.wanted().unwrap();
-    assert_eq!((turn, after), (1, 0));
-    let page = trace(&mut c, &s, 1, 0);
-    let page_high = page.last().unwrap().seq;
-    live.page(1, page, false);
+    load(&mut live, &mut c, &s);
+    let paged_to = live.chunks(1).last().unwrap().anchor.seq;
     assert!(live.follow, "a running turn is followed");
 
-    // Then follow live events from the watch (overlap with the page is deduplicated).
+    // Live events from the watch, overlapping the pages.
     let rest = w.watch_until(
         &s,
         early.last().unwrap()["seq"].as_i64().unwrap(),
         T,
         is_terminal,
     );
+    assert!(
+        rest.iter()
+            .any(|e| e["kind"] == "stream.frame" && e["seq"].as_i64().unwrap() > paged_to),
+        "frames arrived live, after the pages"
+    );
     for e in early.iter().chain(rest.iter()) {
         live.live(&to_event(e));
     }
-    assert!(
-        rest.iter().any(|e| e["seq"].as_i64().unwrap() > page_high),
-        "events arrived after the page"
+    let want = expected(&home, &s);
+    assert!(want.len() > 60, "every chunk: {}", want.len());
+    assert_eq!(
+        shown(&live.chunks(1), &s),
+        want,
+        "live view matches the log"
     );
-    let live_chunks: Vec<ChunkInfo> = live.chunks(1);
-    assert!(live_chunks.len() > 60, "every chunk: {}", live_chunks.len());
-    let text: String = live_chunks
-        .iter()
-        .filter(|c| c.kind == "text")
-        .map(|c| c.text.as_str())
-        .collect();
-    assert!(text.ends_with("word60."), "{text}");
-
-    // Anchors carry every component; timing is initial time + offsets.
-    for ch in &live_chunks {
-        let a = &ch.anchor;
-        assert_eq!(a.session, s);
-        assert_eq!((a.turn, a.step, a.attempt), (1, Some(1), Some(1)));
-        assert!(a.ordinal.is_some());
-        assert!(ch.initial_ms.is_some());
-    }
-    let mut prev = (0, 0);
-    for ch in &live_chunks {
-        let k = (ch.anchor.seq, ch.anchor.ordinal.unwrap() as i64);
-        assert!(k > prev, "address order");
-        prev = k;
-    }
 
     // Restart the daemon and reopen from the log.
     drop(c);
@@ -139,17 +182,7 @@ fn same_addresses_contents_and_timing_live_and_after_restart() {
     let snap = c.call(json!({"type": "snapshot", "session": s}));
     assert_eq!(snap["turns"][0]["status"], "done");
     let mut reopened = Inspector::open(s.clone(), head("done"), 1, true);
-    reopened.wanted().unwrap();
-    reopened.page(1, trace(&mut c, &s, 1, 0), false);
+    load(&mut reopened, &mut c, &s);
     assert!(!reopened.follow, "a finished turn is not followed");
-    let again = reopened.chunks(1);
-
-    assert_eq!(live_chunks, again, "same anchors, contents and timing");
-    // The address shown for the last chunk is identical text, too.
-    let last = again.last().unwrap();
-    let k = smiddy::client::inspector::Key::Chunk(last.anchor.seq, last.anchor.ordinal.unwrap());
-    assert_eq!(
-        live.anchor(&k).unwrap().to_string(),
-        reopened.anchor(&k).unwrap().to_string()
-    );
+    assert_eq!(shown(&reopened.chunks(1), &s), want, "same after restart");
 }

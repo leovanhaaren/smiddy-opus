@@ -51,6 +51,8 @@ pub struct Turn {
     /// Bytes of this turn's texts the daemon left out of a summary that
     /// would not fit one message.
     pub cut_bytes: usize,
+    /// Earlier attempts not shown, for the same reason.
+    pub cut_attempts: usize,
     pub state: TurnState,
     /// Earlier attempts' visible text, kept for honesty about retries.
     pub superseded: Vec<(i64, String, TurnState)>,
@@ -65,11 +67,21 @@ pub enum Action {
     Quit,
     /// Ctrl+Q again after the quit warning.
     ConfirmQuit,
-    /// Fetch an Inspector trace page of a turn after a seq.
+    /// Fetch an Inspector trace page of a turn after a seq; `token` comes
+    /// back with the answer.
     Fetch {
         turn: i64,
         after: i64,
+        token: u64,
     },
+}
+
+/// The client action for an Inspector outcome that needs one.
+fn outcome(o: InspectorOutcome) -> Action {
+    match o {
+        InspectorOutcome::Fetch { turn, after, token } => Action::Fetch { turn, after, token },
+        _ => Action::None,
+    }
 }
 
 /// Why a notice is shown; notices tied to a state clear with that state.
@@ -155,8 +167,9 @@ pub struct App {
     /// key either confirms (Ctrl+Q) or only dismisses the warning.
     pub confirming_quit: bool,
     pub inspector: Option<Inspector>,
-    /// The turn shown on the bottom row of the transcript at the last draw.
-    viewed_turn: std::cell::Cell<Option<i64>>,
+    /// Width of the transcript area at the last draw, to map the anchor to
+    /// the turn it shows without waiting for the next draw.
+    view_width: std::cell::Cell<usize>,
 }
 
 impl Default for App {
@@ -255,34 +268,40 @@ impl App {
             view: std::cell::Cell::new((0, 0, 0)),
             confirming_quit: false,
             inspector: None,
-            viewed_turn: std::cell::Cell::new(None),
+            view_width: std::cell::Cell::new(80),
         }
     }
 
     /// Replace the transcript with the daemon's turn summaries, consistent
     /// with `high_water`; events after it follow through the watch.
     pub fn apply_snapshot(&mut self, high_water: i64, turns: Vec<TurnSummary>) {
-        self.turns = turns
-            .into_iter()
-            .map(|t| Turn {
-                turn: t.turn,
-                prompt: t.prompt,
-                attempt: t.attempt,
-                reply: t.reply,
-                reasoning_bytes: t.reasoning_bytes,
-                cut_bytes: t.cut_bytes,
-                state: state_of(&t.status, t.error),
-                superseded: t
-                    .superseded
-                    .into_iter()
-                    .map(|(a, text, s)| (a, text, state_of(&s, None)))
-                    .collect(),
-            })
-            .collect();
+        self.turns = turns.into_iter().map(turn_from_summary).collect();
         self.cursor_seq = high_water;
         self.sync_heads();
     }
 
+    /// Earlier turn summaries arrived (paging back from `before`). Turns are
+    /// added above what is shown; a view scrolled back keeps showing the
+    /// same rows.
+    pub fn prepend_turns(&mut self, before: i64, turns: Vec<TurnSummary>) {
+        let first = self.turns.first().map(|t| t.turn);
+        if first.is_some_and(|f| f != before) {
+            return;
+        }
+        let rows_before = self.rows_with_owners().0.len();
+        let mut earlier: Vec<Turn> = turns
+            .into_iter()
+            .filter(|t| t.turn < before)
+            .map(turn_from_summary)
+            .collect();
+        earlier.append(&mut self.turns);
+        self.turns = earlier;
+        if let Some(a) = self.anchor {
+            let added = self.rows_with_owners().0.len().saturating_sub(rows_before);
+            self.anchor = Some(a + added);
+        }
+        self.sync_heads();
+    }
     fn heads(&self) -> Vec<TurnHead> {
         self.turns
             .iter()
@@ -314,47 +333,39 @@ impl App {
             self.notify("Nothing to inspect yet.", NoticeKind::Transient);
             return Action::None;
         };
-        let (turn, latest) = match self.viewed_turn.get() {
-            Some(t) if self.anchor.is_some() => (t, false),
-            _ => (last, true),
+        let (turn, latest) = match self.anchor.and_then(|a| self.turn_at(a)) {
+            Some(t) => (t, false),
+            None => (last, true),
         };
         let mut ins = Inspector::open(session, self.heads(), turn, latest);
         let fetch = ins.wanted();
         self.inspector = Some(ins);
         match fetch {
-            Some((turn, after)) => Action::Fetch { turn, after },
+            Some((turn, after, token)) => Action::Fetch { turn, after, token },
             None => Action::None,
         }
     }
 
-    /// A trace request failed or was lost; it is asked again on reconnect.
-    pub fn trace_failed(&mut self, turn: i64) {
+    /// A trace request failed or was lost; it is asked again on the next
+    /// key or reconnect. Ignored when it answers an older request.
+    pub fn trace_failed(&mut self, turn: i64, token: u64) {
         if let Some(ins) = &mut self.inspector {
-            ins.page_failed(turn);
+            ins.page_failed(turn, token);
         }
     }
 
     /// What to fetch now for the Inspector, after a reconnect.
-    pub fn trace_retry(&mut self, failed: Option<i64>) -> Action {
-        let Some(ins) = &mut self.inspector else {
-            return Action::None;
-        };
-        if let Some(t) = failed {
-            ins.page_failed(t);
-        }
-        match ins.wanted() {
-            Some((turn, after)) => Action::Fetch { turn, after },
+    pub fn trace_retry(&mut self) -> Action {
+        match self.inspector.as_mut().and_then(|ins| ins.wanted()) {
+            Some((turn, after, token)) => Action::Fetch { turn, after, token },
             None => Action::None,
         }
     }
 
-    /// A trace page for the Inspector arrived; `more` asks for the next one.
-    pub fn trace_page(&mut self, turn: i64, events: Vec<Event>, more: bool) -> Action {
+    /// A trace page for the Inspector arrived.
+    pub fn trace_page(&mut self, turn: i64, token: u64, events: Vec<Event>) -> Action {
         match &mut self.inspector {
-            Some(ins) => match ins.page(turn, events, more) {
-                InspectorOutcome::Fetch { turn, after } => Action::Fetch { turn, after },
-                _ => Action::None,
-            },
+            Some(ins) => outcome(ins.page(turn, token, events)),
             None => Action::None,
         }
     }
@@ -405,8 +416,44 @@ impl App {
         }
     }
 
+    /// Ctrl+C, in the conversation or the Inspector: cancel the running
+    /// reply, else take back a queued prompt.
+    fn cancel_key(&mut self) -> Action {
+        if self.running() {
+            Action::Cancel
+        } else if let Some(q) = self.queued.take() {
+            // Return the unsent prompt without losing a newer draft.
+            let mut text = q;
+            if !self.composer.text.is_empty() {
+                text.push('\n');
+                text.push_str(&self.composer.text);
+            }
+            self.composer.set(text);
+            self.notify(
+                "Unsent prompt returned to the composer.",
+                NoticeKind::Transient,
+            );
+            Action::None
+        } else {
+            self.notify(
+                "Nothing is running. Ctrl+Q detaches.",
+                NoticeKind::Transient,
+            );
+            Action::None
+        }
+    }
+
     /// Insert pasted text verbatim; a newline inside a paste never sends.
+    /// While the Inspector is open the composer is hidden and a paste is
+    /// dropped with a notice rather than edit text nobody sees.
     pub fn paste(&mut self, text: &str) {
+        if self.inspector.is_some() {
+            self.notify(
+                "Paste ignored: close the Inspector (Esc) to type.",
+                NoticeKind::Transient,
+            );
+            return;
+        }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         self.composer.insert_str(&text);
         self.clear_transient();
@@ -426,24 +473,33 @@ impl App {
         self.clear_transient();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let quit_key = ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('d'));
-        if !self.confirming_quit {
-            if let Some(ins) = &mut self.inspector {
-                return match key.code {
-                    _ if quit_key => Action::Quit,
-                    KeyCode::Char('o') if ctrl => {
+        if let Some(ins) = &mut self.inspector {
+            // The Inspector owns the keyboard; the hidden composer is never
+            // edited. A pending quit warning is confirmed or dismissed here.
+            if self.confirming_quit {
+                self.confirming_quit = false;
+                self.clear_sticky();
+                return if quit_key {
+                    Action::ConfirmQuit
+                } else {
+                    Action::None
+                };
+            }
+            return match key.code {
+                _ if quit_key => Action::Quit,
+                KeyCode::Char('o') if ctrl => {
+                    self.inspector = None;
+                    Action::None
+                }
+                _ => match ins.key(key) {
+                    InspectorOutcome::Close => {
                         self.inspector = None;
                         Action::None
                     }
-                    _ => match ins.key(key) {
-                        InspectorOutcome::Close => {
-                            self.inspector = None;
-                            Action::None
-                        }
-                        InspectorOutcome::Fetch { turn, after } => Action::Fetch { turn, after },
-                        InspectorOutcome::None => Action::None,
-                    },
-                };
-            }
+                    InspectorOutcome::Cancel => self.cancel_key(),
+                    o => outcome(o),
+                },
+            };
         }
         if self.confirming_quit {
             self.confirming_quit = false;
@@ -469,30 +525,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
             KeyCode::Char('o') if ctrl => self.open_inspector(),
-            KeyCode::Char('c') if ctrl => {
-                if self.running() {
-                    Action::Cancel
-                } else if let Some(q) = self.queued.take() {
-                    // Return the unsent prompt without losing a newer draft.
-                    let mut text = q;
-                    if !self.composer.text.is_empty() {
-                        text.push('\n');
-                        text.push_str(&self.composer.text);
-                    }
-                    self.composer.set(text);
-                    self.notify(
-                        "Unsent prompt returned to the composer.",
-                        NoticeKind::Transient,
-                    );
-                    Action::None
-                } else {
-                    self.notify(
-                        "Nothing is running. Ctrl+Q detaches.",
-                        NoticeKind::Transient,
-                    );
-                    Action::None
-                }
-            }
+            KeyCode::Char('c') if ctrl => self.cancel_key(),
             KeyCode::Char('r')
                 if ctrl && matches!(self.link, Link::Stopping { .. } | Link::Stopped) =>
             {
@@ -601,16 +634,23 @@ impl App {
     }
 
     pub fn apply(&mut self, e: &Event) {
+        let _ = self.apply_event(e);
+    }
+
+    /// Apply a committed event; the Inspector may need a trace page for a
+    /// turn it now follows.
+    pub fn apply_event(&mut self, e: &Event) -> Action {
         if e.seq <= self.cursor_seq {
-            return;
+            return Action::None;
         }
         self.cursor_seq = e.seq;
         self.apply_transcript(e);
         if e.kind != "stream.frame" {
             self.sync_heads();
         }
-        if let Some(ins) = &mut self.inspector {
-            ins.live(e);
+        match &mut self.inspector {
+            Some(ins) => outcome(ins.live(e)),
+            None => Action::None,
         }
     }
 
@@ -625,6 +665,7 @@ impl App {
                 reply: String::new(),
                 reasoning_bytes: 0,
                 cut_bytes: 0,
+                cut_attempts: 0,
                 state: TurnState::Waiting,
                 superseded: Vec::new(),
             });
@@ -722,12 +763,9 @@ impl App {
             }
             owner(lines.len() - counted, None);
             counted = lines.len();
-            if t.cut_bytes > 0 {
+            if t.cut_bytes > 0 || t.cut_attempts > 0 {
                 lines.push(Line::styled(
-                    format!(
-                        "  [{} KiB of this turn are not shown; Ctrl+O inspects all of it]",
-                        t.cut_bytes.div_ceil(1024)
-                    ),
+                    "  [part of this turn is not shown; Ctrl+O inspects all of it]".to_string(),
                     dim,
                 ));
             }
@@ -815,14 +853,8 @@ impl App {
 
         // Wrap ourselves and render only the visible rows, so arbitrarily
         // long histories never overflow a 16-bit scroll offset.
-        let width = main.width.max(1) as usize;
-        let mut rows = Vec::new();
-        let mut owners = Vec::new();
-        for (line, turn) in self.transcript_owned() {
-            let wrapped = wrap_lines(vec![line], width);
-            owners.extend(std::iter::repeat_n(turn, wrapped.len()));
-            rows.extend(wrapped);
-        }
+        self.view_width.set(main.width.max(1) as usize);
+        let (rows, _) = self.rows_with_owners();
         let height = main.height as usize;
         let bottom = rows.len().saturating_sub(height);
         // While anchored the view stays put, also when the transcript has
@@ -832,15 +864,6 @@ impl App {
             None => bottom,
         };
         self.view.set((top, height, bottom));
-        // The last turn with a row on screen: what Ctrl+O inspects when
-        // scrolled back.
-        let shown_end = (top + height).min(owners.len());
-        self.viewed_turn.set(
-            owners[top.min(shown_end)..shown_end]
-                .iter()
-                .rev()
-                .find_map(|t| *t),
-        );
         let visible: Vec<Line> = rows.into_iter().skip(top).take(height).collect();
         f.render_widget(Paragraph::new(visible), main);
 
@@ -1009,6 +1032,51 @@ fn cursor_cell(c: &Composer, width: usize) -> (usize, usize) {
         }
     }
     (layout.len().saturating_sub(1), 0)
+}
+
+impl App {
+    /// The transcript wrapped to the last drawn width, with the turn each
+    /// row belongs to.
+    fn rows_with_owners(&self) -> (Vec<Line<'static>>, Vec<Option<i64>>) {
+        let width = self.view_width.get().max(1);
+        let mut rows = Vec::new();
+        let mut owners = Vec::new();
+        for (line, turn) in self.transcript_owned() {
+            let wrapped = wrap_lines(vec![line], width);
+            owners.extend(std::iter::repeat_n(turn, wrapped.len()));
+            rows.extend(wrapped);
+        }
+        (rows, owners)
+    }
+
+    /// The last turn with a row on screen when the view starts at `top`:
+    /// what Ctrl+O inspects when scrolled back.
+    fn turn_at(&self, top: usize) -> Option<i64> {
+        let (_, owners) = self.rows_with_owners();
+        let height = self.view.get().1.max(1);
+        let bottom = owners.len().saturating_sub(height);
+        let top = top.min(bottom);
+        let end = (top + height).min(owners.len());
+        owners[top..end].iter().rev().find_map(|t| *t)
+    }
+}
+
+fn turn_from_summary(t: TurnSummary) -> Turn {
+    Turn {
+        turn: t.turn,
+        prompt: t.prompt,
+        attempt: t.attempt,
+        reply: t.reply,
+        reasoning_bytes: t.reasoning_bytes,
+        cut_bytes: t.cut_bytes,
+        cut_attempts: t.cut_attempts,
+        state: state_of(&t.status, t.error),
+        superseded: t
+            .superseded
+            .into_iter()
+            .map(|(a, text, s)| (a, text, state_of(&s, None)))
+            .collect(),
+    }
 }
 
 fn state_of(status: &str, error: Option<String>) -> TurnState {

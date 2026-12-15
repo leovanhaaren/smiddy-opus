@@ -58,9 +58,12 @@ pub enum Request {
         after: i64,
         limit: u32,
     },
-    /// Turn summaries consistent with the high-water seq `H` they carry.
+    /// Turn summaries consistent with the high-water seq `H` they carry:
+    /// the newest page, or the page of turns before `before`.
     Snapshot {
         session: String,
+        #[serde(default)]
+        before: Option<i64>,
     },
     Watch {
         session: String,
@@ -111,9 +114,10 @@ pub enum Response {
         session: String,
         high_water: i64,
         turns: Vec<TurnSummary>,
-        /// Earlier turns left out to keep the message within the limit.
+        /// Earlier turns exist; ask again with `before` set to the first
+        /// turn here.
         #[serde(default)]
-        omitted: usize,
+        more: bool,
     },
     Status {
         pid: u32,
@@ -186,6 +190,9 @@ pub struct TurnSummary {
     /// Inspector still has the whole trace.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cut_bytes: usize,
+    /// Earlier attempts left out of `superseded` for the same reason.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut_attempts: usize,
 }
 
 fn is_zero(n: &usize) -> bool {

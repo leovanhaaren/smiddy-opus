@@ -10,9 +10,15 @@
 //!   - final-only: lifecycle rows and the answer, no chunks (control; it
 //!     cannot back an Inspector).
 //!
-//! Reports checkpointed database bytes, write time, the simulated delay a
-//! chunk waits for its row to commit, and first trace-page latency (read
-//! and decode the first page of a turn, as the Inspector does on open).
+//! Rows are shaped as the runner writes them: `turn.admitted` and
+//! `attempt.started` with their real fields, frames with `text_start`,
+//! `text_end` and `closed_o`, and `attempt.settled` with the answer.
+//! Reports checkpointed database bytes (after a verified full checkpoint),
+//! database plus WAL when writing ended, write time, the simulated delay a
+//! chunk waits for its row, and the warm store read of a turn's first trace
+//! page (reading and decoding up to 512 rows). That last one is the store's
+//! share of opening a turn, not the Inspector's whole open: no daemon page
+//! bounding, protocol, socket or rendering. Raw samples are in the output.
 //!
 //! Run through `bench/batching.sh`.
 
@@ -184,14 +190,17 @@ fn stats(mut v: Vec<f64>) -> Value {
 
 fn temp_home() -> std::path::PathBuf {
     use std::os::unix::fs::DirBuilderExt;
-    loop {
+    for _ in 0..20 {
         let id = smiddy::ids::new_id("b");
         let p = std::path::PathBuf::from("/tmp")
             .join(format!("smiddy-s2-bench-{}", &id[..id.len().min(20)]));
-        if std::fs::DirBuilder::new().mode(0o700).create(&p).is_ok() {
-            return p;
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => return p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create a bench directory: {e}"),
         }
     }
+    panic!("cannot create a bench directory: names keep colliding");
 }
 
 fn run(layout: Layout, turns: &[Vec<(i64, Value)>], rt: &tokio::runtime::Runtime) -> Value {
@@ -223,17 +232,50 @@ fn run(layout: Layout, turns: &[Vec<(i64, Value)>], rt: &tokio::runtime::Runtime
                 offset_ms: offset,
                 data,
             };
-            let start = ev("attempt.started", Some(0), json!({"request_digest": "x"}));
-            store
-                .write(move |tx| Ok(((), vec![append(tx, start).map_err(|e| e.to_string())?])))
-                .await
-                .unwrap();
+            // The rows a real turn starts with, fields as the runner writes them.
+            let admitted = NewEvent {
+                step: None,
+                offset_ms: None,
+                ..ev(
+                    "turn.admitted",
+                    None,
+                    json!({"command_id": format!("c-{turn}"), "digest": "0".repeat(64),
+                           "text": "Tell me about the event log in some detail please",
+                           "system_rev": "system-0123456789abcdef", "config_rev": "config-0123456789abcdef"}),
+                )
+            };
+            let start = ev(
+                "attempt.started",
+                Some(0),
+                json!({"provider": "openrouter", "model": "openrouter/auto", "dialect": "chat_completions",
+                       "adapter": "smiddy/0.1.0", "system_rev": "system-0123456789abcdef",
+                       "config_rev": "config-0123456789abcdef", "messages": 3,
+                       "request_digest": "0".repeat(64)}),
+            );
+            for e in [admitted, start] {
+                store
+                    .write(move |tx| Ok(((), vec![append(tx, e).map_err(|e| e.to_string())?])))
+                    .await
+                    .unwrap();
+            }
             let (rows, waits) = pack(chunks, layout);
             rows_total += rows.len();
             waits_all.extend(waits);
-            for (_, cs) in rows {
+            let mut text_at = 0usize;
+            for (closed, cs) in rows {
                 let off = cs[0]["o"].as_i64();
-                let e = ev("stream.frame", off, json!({"chunks": cs}));
+                let text_start = text_at;
+                text_at += cs
+                    .iter()
+                    .filter(|c| c["k"] == "text")
+                    .filter_map(|c| c["t"].as_str())
+                    .map(str::len)
+                    .sum::<usize>();
+                let e = ev(
+                    "stream.frame",
+                    off,
+                    json!({"chunks": cs, "text_start": text_start, "text_end": text_at, "closed_o": closed}),
+                );
                 store
                     .write(move |tx| Ok(((), vec![append(tx, e).map_err(|e| e.to_string())?])))
                     .await
@@ -262,7 +304,8 @@ fn run(layout: Layout, turns: &[Vec<(i64, Value)>], rt: &tokio::runtime::Runtime
         }
     });
     let write_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let peak = file_len(&db) + file_len(&db.with_extension("sqlite-wal"));
+    // Database plus WAL when writing ended, before the checkpoint.
+    let before_checkpoint = file_len(&db) + file_len(&db.with_extension("sqlite-wal"));
 
     // First trace page per turn: read up to 512 rows and decode the chunks.
     let mut page_ms = Vec::new();
@@ -290,25 +333,51 @@ fn run(layout: Layout, turns: &[Vec<(i64, Value)>], rt: &tokio::runtime::Runtime
             }
         }
     }
-    rt.block_on(store.read(|c| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))))
+    // (busy, log frames, checkpointed frames): a busy checkpoint would leave
+    // pages in the WAL and understate the database.
+    let (busy, log, done): (i64, i64, i64) = rt
+        .block_on(store.read(|c| {
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+        }))
         .unwrap();
+    assert!(
+        busy == 0 && log == done,
+        "checkpoint incomplete: {busy} {log} {done}"
+    );
     let checkpointed = file_len(&db);
+    assert_eq!(
+        file_len(&db.with_extension("sqlite-wal")),
+        0,
+        "WAL truncated"
+    );
     drop(store);
     let _ = std::fs::remove_dir_all(&home);
     json!({
         "layout": layout.name(),
         "frame_rows": rows_total,
         "checkpointed_db_bytes": checkpointed,
-        "peak_db_plus_wal_bytes": peak,
+        "db_plus_wal_bytes_before_checkpoint": before_checkpoint,
         "write_ms_total": write_ms,
-        "chunk_wait_ms": stats(waits_all),
-        "first_trace_page_ms": stats(page_ms),
-        "chunks_on_first_page": stats(page_chunks),
+        "chunk_wait_ms": stats(waits_all.clone()),
+        "first_trace_page_ms": stats(page_ms.clone()),
+        "chunks_on_first_page": stats(page_chunks.clone()),
+        "raw": {
+            "chunk_wait_ms": waits_all,
+            "first_trace_page_ms": page_ms,
+            "chunks_on_first_page": page_chunks,
+        },
     })
 }
 
+/// Size of a file; a missing WAL is empty, any other error stops the bench.
 fn file_len(p: &std::path::Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    match std::fs::metadata(p) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("cannot measure {}: {e}", p.display()),
+    }
 }
 
 fn main() {
@@ -331,6 +400,7 @@ fn main() {
             "chunks_per_turn": o.chunks,
             "chunk_bytes": "2-24 random letters",
             "store": "real smiddy store: WAL, synchronous=FULL, same schema and indexes, one commit per row",
+            "rows": "production-shaped: turn.admitted, attempt.started, frames with text_start/text_end/closed_o, attempt.settled + answer",
             "final_text": "retained in every layout",
         },
         "profiles": {},

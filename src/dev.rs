@@ -320,7 +320,9 @@ fn serve(
         return Ok(());
     }
     if let Some(n) = directive(&user, "bigcomment").and_then(|v| v.parse::<usize>().ok()) {
-        out.write_all(format!(": {}\n\n", "c".repeat(n)).as_bytes())?;
+        // Runs of spaces, so the recorder's split points land on them.
+        let body: String = (0..n).map(|i| if i % 7 < 4 { 'c' } else { ' ' }).collect();
+        out.write_all(format!(": {body}\n\n").as_bytes())?;
         out.write_all(frame(json!({"content": "after"}), json!("stop"), None).as_bytes())?;
         out.write_all(b"data: [DONE]\n\n")?;
         out.flush()?;

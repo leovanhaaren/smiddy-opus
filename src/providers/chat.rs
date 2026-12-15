@@ -394,6 +394,30 @@ mod tests {
         decode_bytes(name, &fixture(name))
     }
 
+    /// Every recorded fixture decodes exactly as recorded in
+    /// `decoded.txt`; a parser change that alters any of them shows here.
+    #[test]
+    fn fixtures_decode_as_recorded() {
+        let dir = format!("{}/tests/fixtures/openrouter", env!("CARGO_MANIFEST_DIR"));
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".sse"))
+            .collect();
+        names.sort();
+        let mut got = String::new();
+        for n in &names {
+            let (deltas, result) = decode_all(n.trim_end_matches(".sse"));
+            got.push_str(&format!("{n}\n{deltas:?}\n{result:?}\n\n"));
+        }
+        let path = format!("{dir}/decoded.txt");
+        if std::env::var_os("SMIDDY_BLESS").is_some() {
+            std::fs::write(&path, &got).unwrap();
+        }
+        let want = std::fs::read_to_string(&path).expect("decoded.txt");
+        assert_eq!(got, want);
+    }
+
     fn decode_bytes(name: &str, bytes: &[u8]) -> (Vec<Delta>, Result<Settled, DecodeError>) {
         let mut reference = None;
         for piece in (1..=17).chain([bytes.len().max(1)]) {

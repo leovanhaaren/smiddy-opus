@@ -365,6 +365,25 @@ pub fn spawn_attempt(d: Arc<Daemon>, session: String, turn: i64, attempt: i64) {
     });
 }
 
+/// Durably request the cancel of one turn's running attempt, as `cancel`
+/// does before signalling it.
+pub async fn mark_cancelled(d: &Arc<Daemon>, session: &str, turn: i64) -> Result<(), String> {
+    let session = session.to_string();
+    d.store
+        .write(move |tx| {
+            tx.execute(
+                &format!(
+                    "UPDATE turns SET cancel_requested = 1
+                     WHERE session = ?1 AND turn = ?2 AND status IN ({ACTIVE})"
+                ),
+                params![session, turn],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(((), vec![]))
+        })
+        .await
+}
+
 /// Record the cancel durably, then signal the running attempt. A daemon
 /// that dies after the acknowledgment never starts the turn again. Without
 /// a session, every running reply is cancelled. Answers with the replies it
@@ -831,6 +850,8 @@ impl<'a> FrameBuffer<'a> {
             self.opened = None;
             return Ok(());
         }
+        // Test hook: hold the stream before each frame is recorded.
+        crate::hooks::hooks().barrier("frame").await;
         let chunks = std::mem::take(&mut self.chunks);
         let offset = chunks[0]["o"].as_i64();
         // When the frame was closed, on the same clock as the chunks' `o`.

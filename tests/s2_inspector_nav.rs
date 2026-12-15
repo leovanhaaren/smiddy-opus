@@ -1,8 +1,10 @@
-//! S2.1: Ctrl+O opens the Inspector at the selection or latest activity; the
-//! tree is turn -> step -> attempt -> block -> timed chunk; Right/Enter
-//! drills, Left collapses, End follows latest, Esc returns one level; rows
-//! never reorder under the cursor and reading history never auto-follows.
-//! Rendered with ratatui's `TestBackend` at 80x24 and 120x40.
+//! S2.1 and S2.3: Ctrl+O opens the Inspector at the selection or latest
+//! activity; the tree is turn -> step -> attempt -> block -> timed chunk;
+//! Right/Enter drills, Left collapses, End follows latest, Esc returns one
+//! level; rows never move under the cursor and reading history never
+//! auto-follows; escaped event JSON on demand. Rendered with ratatui's
+//! `TestBackend` at 80x24 and 120x40, with trace pages served by hand so
+//! their interleaving with keys and live events is controlled.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
@@ -24,6 +26,18 @@ fn ev(
     offset: Option<i64>,
     data: Value,
 ) -> Event {
+    ev_a(seq, kind, turn, step, 1, offset, data)
+}
+
+fn ev_a(
+    seq: i64,
+    kind: &str,
+    turn: i64,
+    step: Option<i64>,
+    attempt: i64,
+    offset: Option<i64>,
+    data: Value,
+) -> Event {
     Event {
         seq,
         v: 1,
@@ -32,15 +46,26 @@ fn ev(
         session: S.into(),
         turn: Some(turn),
         step,
-        attempt: Some(1),
+        attempt: Some(attempt),
         offset_ms: offset,
         data,
     }
 }
 
+fn text(seq: i64, turn: i64, o: i64, t: &str) -> Event {
+    ev(
+        seq,
+        "stream.frame",
+        turn,
+        Some(1),
+        Some(o),
+        json!({"chunks": [{"o": o, "k": "text", "t": t}]}),
+    )
+}
+
 /// A finished turn 1 and a running turn 2 (no terminal yet).
 fn history() -> Vec<Event> {
-    let mut v = vec![
+    vec![
         ev(1, "turn.admitted", 1, None, None, json!({"text": "first"})),
         ev(
             2,
@@ -98,17 +123,8 @@ fn history() -> Vec<Event> {
             Some(0),
             json!({"request_digest": "cd"}),
         ),
-        ev(
-            9,
-            "stream.frame",
-            2,
-            Some(1),
-            Some(3),
-            json!({"chunks": [{"o": 3, "k": "text", "t": "Part one"}]}),
-        ),
-    ];
-    v.sort_by_key(|e| e.seq);
-    v
+        text(9, 2, 3, "Part one"),
+    ]
 }
 
 fn key(c: KeyCode) -> KeyEvent {
@@ -132,25 +148,21 @@ fn app_with(events: &[Event]) -> App {
     app
 }
 
-fn turn_events(events: &[Event], turn: i64) -> Vec<Event> {
+/// One trace page as the daemon answers it: up to `n` events of the turn
+/// after `after`.
+fn page(events: &[Event], turn: i64, after: i64, n: usize) -> Vec<Event> {
     events
         .iter()
-        .filter(|e| e.turn == Some(turn))
+        .filter(|e| e.turn == Some(turn) && e.seq > after)
+        .take(n)
         .cloned()
         .collect()
 }
 
-/// Answer every Fetch the way the daemon and client do: pages of at most
-/// three events, followed until one comes back empty.
+/// Answer every Fetch until the trace is loaded, three events a page.
 fn serve(app: &mut App, mut action: Action, events: &[Event]) {
-    while let Action::Fetch { turn, after } = action {
-        let page: Vec<Event> = turn_events(events, turn)
-            .into_iter()
-            .filter(|e| e.seq > after)
-            .take(3)
-            .collect();
-        let more = !page.is_empty();
-        action = app.trace_page(turn, page, more);
+    while let Action::Fetch { turn, after, token } = action {
+        action = app.trace_page(turn, token, page(events, turn, after, 3));
     }
 }
 
@@ -177,43 +189,72 @@ fn cursor(app: &App) -> Key {
     app.inspector.as_ref().unwrap().cursor.clone()
 }
 
+fn following(app: &App) -> bool {
+    app.inspector.as_ref().unwrap().follow
+}
+
+/// The screen row the selected tree row is drawn on.
+fn cursor_row(app: &App, w: u16, h: u16) -> usize {
+    let s = screen(app, w, h);
+    let label = match cursor(app) {
+        Key::Chunk(q, o) => format!("#{q}:{o} "),
+        Key::Event(q) => format!("#{q} "),
+        other => panic!("not a leaf: {other:?}"),
+    };
+    s.lines()
+        .position(|l| l.contains(&label))
+        .unwrap_or_else(|| panic!("{label} not shown:\n{s}"))
+}
+
+/// Walk the tree with Down until `want` is selected.
+fn down_to(app: &mut App, want: &Key, events: &[Event]) {
+    for _ in 0..40 {
+        if &cursor(app) == want {
+            return;
+        }
+        press(app, key(KeyCode::Down), events);
+    }
+    panic!("never reached {want:?}; at {:?}", cursor(app));
+}
+
 #[test]
 fn ctrl_o_opens_at_latest_activity_and_follows_a_running_turn() {
     let events = history();
     let mut app = app_with(&events);
     let a = app.key(ctrl('o'));
-    assert_eq!(
-        a,
-        Action::Fetch { turn: 2, after: 0 },
-        "fetches only the opened turn"
+    assert!(
+        matches!(
+            a,
+            Action::Fetch {
+                turn: 2,
+                after: 0,
+                ..
+            }
+        ),
+        "fetches only the opened turn: {a:?}"
     );
     serve(&mut app, a, &events);
-    // Latest activity: the newest chunk of turn 2, its path expanded.
     assert_eq!(cursor(&app), Key::Chunk(9, 0));
-    assert!(app.inspector.as_ref().unwrap().follow);
+    assert!(following(&app));
 
     for (w, h) in [(80, 24), (120, 40)] {
         let s = screen(&app, w, h);
-        assert!(s.contains("Inspector"), "{s}");
-        assert!(s.contains("turn 2"), "{s}");
-        assert!(s.contains("step 1"), "{s}");
-        assert!(s.contains("attempt 1"), "{s}");
-        assert!(s.contains("text block"), "{s}");
-        assert!(s.contains("#9:0"), "{s}");
-        assert!(s.contains("\"Part one\""), "{s}");
-        assert!(s.contains("[following]"), "{s}");
+        for want in [
+            "Inspector",
+            "turn 2",
+            "step 1",
+            "attempt 1",
+            "text  1 chunks",
+            "#9:0",
+            "\"Part one\"",
+            "[following]",
+        ] {
+            assert!(s.contains(want), "{want} at {w}x{h}:\n{s}");
+        }
     }
 
     // A new chunk arrives: following moves to it.
-    let e10 = ev(
-        10,
-        "stream.frame",
-        2,
-        Some(1),
-        Some(7),
-        json!({"chunks": [{"o": 7, "k": "text", "t": " two"}]}),
-    );
-    app.apply(&e10);
+    app.apply(&text(10, 2, 7, " two"));
     assert_eq!(cursor(&app), Key::Chunk(10, 0));
 }
 
@@ -222,27 +263,24 @@ fn drilling_collapsing_and_esc_return_one_level() {
     let events = history();
     let mut app = app_with(&events);
     press(&mut app, ctrl('o'), &events);
-    // Up through the tree to turn 1 and drill into it.
     press(&mut app, key(KeyCode::Home), &events);
     assert_eq!(cursor(&app), Key::Turn(1));
-    assert!(!app.inspector.as_ref().unwrap().follow);
+    assert!(!following(&app));
     press(&mut app, key(KeyCode::Right), &events); // expand turn 1 (fetch)
     assert!(app.inspector.as_ref().unwrap().loaded(1));
-    press(&mut app, key(KeyCode::Right), &events); // to first child
-    assert_eq!(cursor(&app), Key::Event(1), "turn.admitted leaf first");
+    press(&mut app, key(KeyCode::Right), &events);
+    assert_eq!(cursor(&app), Key::Event(1), "turn.admitted first");
     press(&mut app, key(KeyCode::Down), &events);
     assert_eq!(cursor(&app), Key::Step(1, 1));
-    press(&mut app, key(KeyCode::Enter), &events); // expand step
-    press(&mut app, key(KeyCode::Enter), &events); // to attempt
+    press(&mut app, key(KeyCode::Enter), &events);
+    press(&mut app, key(KeyCode::Enter), &events);
     assert_eq!(cursor(&app), Key::Attempt(1, 1, 1));
-    press(&mut app, key(KeyCode::Right), &events); // expand attempt
-    press(&mut app, key(KeyCode::Right), &events); // to attempt.started
-    assert_eq!(cursor(&app), Key::Event(2));
-    // Blocks in first-seen order: stream control, reasoning, text.
-    press(&mut app, key(KeyCode::Down), &events);
-    press(&mut app, key(KeyCode::Down), &events);
-    press(&mut app, key(KeyCode::Down), &events);
-    assert_eq!(cursor(&app), Key::Block(1, 1, 1, "text".into()));
+    press(&mut app, key(KeyCode::Right), &events);
+    press(&mut app, key(KeyCode::Right), &events);
+    assert_eq!(cursor(&app), Key::Event(2), "attempt.started first");
+    // Runs in stream order: stream control, reasoning, text, stream control.
+    let text_block = Key::Block(1, 1, 1, 4, 0);
+    down_to(&mut app, &text_block, &events);
     press(&mut app, key(KeyCode::Right), &events);
     press(&mut app, key(KeyCode::Right), &events);
     assert_eq!(cursor(&app), Key::Chunk(4, 0));
@@ -256,7 +294,7 @@ fn drilling_collapsing_and_esc_return_one_level() {
         "{s}"
     );
 
-    // Enter on a chunk expands it; Enter again shows its event JSON.
+    // Enter expands the chunk; Enter again shows its event JSON.
     press(&mut app, key(KeyCode::Enter), &events);
     let s = screen(&app, 80, 24);
     assert!(s.contains("expanded"), "{s}");
@@ -275,15 +313,166 @@ fn drilling_collapsing_and_esc_return_one_level() {
 
     // Left goes to the parent block, Left again collapses it.
     press(&mut app, key(KeyCode::Left), &events);
-    assert_eq!(cursor(&app), Key::Block(1, 1, 1, "text".into()));
+    assert_eq!(cursor(&app), text_block);
     press(&mut app, key(KeyCode::Left), &events);
     assert!(!screen(&app, 120, 40).contains("#4:1"));
 
     // Esc from the tree closes the Inspector back to the conversation.
     press(&mut app, key(KeyCode::Esc), &events);
     assert!(app.inspector.is_none());
-    let s = screen(&app, 80, 24);
-    assert!(s.contains("you: second"), "{s}");
+    assert!(screen(&app, 80, 24).contains("you: second"));
+}
+
+#[test]
+fn navigating_before_the_trace_loads_wins_over_landing() {
+    let events = history();
+    let mut app = app_with(&events);
+    let Action::Fetch { turn, after, token } = app.key(ctrl('o')) else {
+        panic!("no fetch")
+    };
+    // The reader moves before the first page arrives.
+    app.key(key(KeyCode::Home));
+    let next = app.trace_page(turn, token, page(&events, turn, after, 2));
+    serve(&mut app, next, &events);
+    assert_eq!(cursor(&app), Key::Turn(1), "the page did not pull it back");
+    assert!(!following(&app));
+}
+
+#[test]
+fn rows_never_move_under_the_reader() {
+    // Turn 1 streaming: a comment, then text; the reader sits on the text
+    // while later control chunks, more text and a retry arrive.
+    let mut events = vec![
+        ev(1, "turn.admitted", 1, None, None, json!({"text": "x"})),
+        ev(2, "attempt.started", 1, Some(1), Some(0), json!({})),
+        ev(
+            3,
+            "stream.frame",
+            1,
+            Some(1),
+            Some(1),
+            json!({"chunks": [{"o": 1, "k": "comment", "t": "keep-alive"}]}),
+        ),
+        text(4, 1, 2, "a"),
+        text(5, 1, 3, "b"),
+    ];
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    // Open the earlier comment block too, then read the first text chunk.
+    press(&mut app, key(KeyCode::Home), &events);
+    down_to(&mut app, &Key::Block(1, 1, 1, 3, 0), &events);
+    press(&mut app, key(KeyCode::Right), &events);
+    down_to(&mut app, &Key::Chunk(4, 0), &events);
+    let held = cursor(&app);
+    let row = cursor_row(&app, 120, 40);
+    let rows_before = app.inspector.as_ref().unwrap().rows();
+    let at = rows_before.iter().position(|(k, _)| *k == held).unwrap();
+
+    let later = vec![
+        ev(
+            6,
+            "stream.frame",
+            1,
+            Some(1),
+            Some(4),
+            json!({"chunks": [
+                {"o": 4, "k": "comment", "t": "keep-alive"},
+                {"o": 4, "k": "text", "t": "c"},
+                {"o": 5, "k": "finish", "t": "stop"},
+            ]}),
+        ),
+        ev(7, "attempt.interrupted", 1, Some(1), None, json!({})),
+        ev_a(8, "attempt.retry_admitted", 1, None, 2, None, json!({})),
+        ev_a(9, "attempt.started", 1, Some(1), 2, Some(0), json!({})),
+        ev_a(
+            10,
+            "stream.frame",
+            1,
+            Some(1),
+            2,
+            Some(1),
+            json!({"chunks": [{"o": 1, "k": "text", "t": "again"}]}),
+        ),
+    ];
+    for e in &later {
+        app.apply(e);
+        events.push(e.clone());
+        assert_eq!(cursor(&app), held, "cursor kept");
+        assert_eq!(cursor_row(&app, 120, 40), row, "row kept after #{}", e.seq);
+    }
+    let rows_after = app.inspector.as_ref().unwrap().rows();
+    assert_eq!(rows_before[..=at], rows_after[..=at]);
+    assert!(!following(&app));
+
+    // A retry attempt lists its start before its blocks.
+    press(&mut app, key(KeyCode::End), &events);
+    let rows = app.inspector.as_ref().unwrap().rows();
+    let start = rows.iter().position(|(k, _)| *k == Key::Event(9)).unwrap();
+    let block = rows
+        .iter()
+        .position(|(k, _)| *k == Key::Block(1, 1, 2, 10, 0))
+        .unwrap();
+    assert!(start < block, "attempt.started before its blocks");
+}
+
+#[test]
+fn a_trace_page_lost_with_live_events_in_between_is_fetched_again_from_the_gap() {
+    let mut events = history();
+    events.extend([text(10, 2, 5, " more"), text(11, 2, 6, " text")]);
+    let mut app = app_with(&events[..9]);
+    let Action::Fetch { turn, after, token } = app.key(ctrl('o')) else {
+        panic!("no fetch")
+    };
+    // The first page arrives (#7, #8), then live #10 and #11, then the next
+    // page request fails.
+    let Action::Fetch {
+        after: after2,
+        token: token2,
+        ..
+    } = app.trace_page(turn, token, page(&events, turn, after, 2))
+    else {
+        panic!("no continuation")
+    };
+    assert_eq!(after2, 8);
+    app.apply(&events[9]);
+    app.apply(&events[10]);
+    app.trace_failed(turn, token2);
+    assert!(screen(&app, 80, 24).contains("trace not loaded"));
+    // Any key retries, from after #8, not after the live events.
+    let a = app.key(key(KeyCode::Down));
+    let Action::Fetch { after, .. } = a else {
+        panic!("no retry")
+    };
+    assert_eq!(
+        after, 8,
+        "retry resumes after the last page, not live events"
+    );
+    serve(&mut app, a, &events);
+    let chunks = app.inspector.as_ref().unwrap().chunks(2);
+    let seqs: Vec<i64> = chunks.iter().map(|c| c.anchor.seq).collect();
+    assert_eq!(seqs, vec![9, 10, 11], "nothing skipped");
+}
+
+#[test]
+fn stale_answers_from_an_earlier_inspector_are_ignored() {
+    let events = history();
+    let mut app = app_with(&events);
+    let Action::Fetch { turn, token, .. } = app.key(ctrl('o')) else {
+        panic!("no fetch")
+    };
+    // Close and reopen before the answer arrives.
+    app.key(key(KeyCode::Esc));
+    let reopened = app.key(ctrl('o'));
+    // The old answer, empty (end of trace), arrives first.
+    assert_eq!(app.trace_page(turn, token, vec![]), Action::None);
+    assert!(
+        !app.inspector.as_ref().unwrap().loaded(2),
+        "not marked loaded"
+    );
+    app.trace_failed(turn, token);
+    assert!(!screen(&app, 80, 24).contains("trace not loaded"));
+    serve(&mut app, reopened, &events);
+    assert_eq!(cursor(&app), Key::Chunk(9, 0));
 }
 
 #[test]
@@ -293,20 +482,9 @@ fn reading_history_never_moves_or_follows() {
     press(&mut app, ctrl('o'), &events);
     press(&mut app, key(KeyCode::Up), &events);
     let held = cursor(&app);
-    assert!(!app.inspector.as_ref().unwrap().follow);
-    let rows_before = app.inspector.as_ref().unwrap().rows();
-    let at = rows_before.iter().position(|(k, _)| *k == held).unwrap();
-
-    // Live chunks and a new lifecycle event arrive while reading.
+    assert!(!following(&app));
     for (seq, t) in [(10, " two"), (11, " three")] {
-        app.apply(&ev(
-            seq,
-            "stream.frame",
-            2,
-            Some(1),
-            Some(seq),
-            json!({"chunks": [{"o": seq, "k": "text", "t": t}]}),
-        ));
+        app.apply(&text(seq, 2, seq, t));
     }
     app.apply(&ev(
         12,
@@ -316,127 +494,100 @@ fn reading_history_never_moves_or_follows() {
         Some(20),
         json!({"finish": "stop"}),
     ));
-    assert_eq!(
-        cursor(&app),
-        held,
-        "the cursor stays where the reader put it"
-    );
-    // Rows up to and at the cursor keep their place; new rows only follow.
-    let rows_after = app.inspector.as_ref().unwrap().rows();
-    assert_eq!(rows_before[..=at], rows_after[..=at]);
-    assert!(rows_after.len() > rows_before.len());
+    assert_eq!(cursor(&app), held);
 
     // End follows the latest again.
     press(&mut app, key(KeyCode::End), &events);
-    assert!(app.inspector.as_ref().unwrap().follow);
+    assert!(following(&app));
     assert_eq!(cursor(&app), Key::Event(12));
 }
 
 #[test]
-fn ctrl_o_opens_at_the_turn_scrolled_to() {
-    let mut events = history();
-    // A long reply for turn 1 so turn 1 fills the view when scrolled back.
-    let long: String = (0..40).map(|i| format!("line {i}\n")).collect();
-    events.insert(
-        4,
-        ev(
-            5,
-            "stream.frame",
-            1,
-            Some(1),
-            Some(14),
-            json!({"chunks": [{"o": 14, "k": "text", "t": long}]}),
-        ),
-    );
-    events.retain(|e| !(e.seq == 5 && e.data["chunks"][0]["k"] == "done"));
-    let mut app = app_with(&events);
-    screen(&app, 40, 12);
-    app.key(key(KeyCode::PageUp));
-    app.key(key(KeyCode::PageUp));
-    let s = screen(&app, 40, 12);
-    assert!(!s.contains("you: second"), "{s}");
-    let a = app.key(ctrl('o'));
-    assert_eq!(a, Action::Fetch { turn: 1, after: 0 });
-    serve(&mut app, a, &events);
-    assert_eq!(
-        cursor(&app),
-        Key::Turn(1),
-        "opens at the selection, not latest"
-    );
-    assert!(!app.inspector.as_ref().unwrap().follow);
-}
-
-#[test]
-fn control_bytes_are_escaped_in_every_view() {
-    let mut events = history();
-    events.push(ev(
-        10,
-        "stream.frame",
-        2,
-        Some(1),
-        Some(8),
-        json!({"chunks": [{"o": 8, "k": "text", "t": "bad\u{1b}[2J\u{7}\u{9b}31m\rend"}]}),
-    ));
-    let mut app = app_with(&events);
-    press(&mut app, ctrl('o'), &events);
-    assert_eq!(cursor(&app), Key::Chunk(10, 0));
-    let views = [
-        screen(&app, 120, 40),
-        {
-            press(&mut app, key(KeyCode::Enter), &events);
-            screen(&app, 120, 40)
-        },
-        {
-            press(&mut app, key(KeyCode::Enter), &events);
-            screen(&app, 120, 40)
-        },
-    ];
-    for s in &views {
-        for bad in ['\u{1b}', '\u{7}', '\u{9b}', '\r'] {
-            assert!(
-                !s.contains(bad),
-                "raw control {:?} reached the screen:\n{s}",
-                bad
-            );
-        }
-    }
-    assert!(
-        views[0].contains("bad\\u{1b}[2J\\u{7}\\u{9b}31m\\rend"),
-        "{}",
-        views[0]
-    );
-    assert!(views[1].contains("bad\\u{1b}[2J"), "{}", views[1]);
-    // JSON view escapes as JSON does, then sanitizes what is left.
-    assert!(views[2].contains("\\u001b[2J"), "{}", views[2]);
-    // The conversation view escapes too.
-    press(&mut app, key(KeyCode::Esc), &events);
-    press(&mut app, key(KeyCode::Esc), &events);
-    press(&mut app, key(KeyCode::Esc), &events);
-    let s = screen(&app, 120, 40);
-    assert!(!s.contains('\u{1b}'));
-    assert!(s.contains("\\u{1b}[2J"), "{s}");
-}
-
-#[test]
-fn a_failed_trace_fetch_says_so_and_retries_on_the_next_key() {
+fn end_follows_a_turn_started_by_another_client() {
     let events = history();
     let mut app = app_with(&events);
-    let a = app.key(ctrl('o'));
-    assert_eq!(a, Action::Fetch { turn: 2, after: 0 });
-    app.trace_failed(2);
-    let s = screen(&app, 80, 24);
-    assert!(s.contains("trace not loaded"), "{s}");
-    // Any key asks again; the answer fills the tree.
-    let a = app.key(key(KeyCode::Down));
-    assert_eq!(a, Action::Fetch { turn: 2, after: 0 });
-    serve(&mut app, a, &events);
-    let s = screen(&app, 80, 24);
-    assert!(!s.contains("trace not loaded"), "{s}");
-    assert!(s.contains("attempt 1"), "{s}");
+    press(&mut app, ctrl('o'), &events);
+    press(&mut app, key(KeyCode::Up), &events);
+    press(&mut app, key(KeyCode::End), &events);
+    assert!(following(&app));
+    let more = [
+        ev(
+            10,
+            "attempt.settled",
+            2,
+            Some(1),
+            Some(9),
+            json!({"finish": "stop"}),
+        ),
+        ev(11, "turn.admitted", 3, None, None, json!({"text": "third"})),
+        ev(12, "attempt.started", 3, Some(1), Some(0), json!({})),
+    ];
+    let mut all = events.clone();
+    all.extend(more.iter().cloned());
+    for e in &more {
+        let a = app.apply_event(e);
+        serve(&mut app, a, &all);
+    }
+    assert_eq!(cursor(&app), Key::Event(12), "moved on to turn 3");
+    app.apply(&text(13, 3, 1, "new"));
+    assert_eq!(cursor(&app), Key::Chunk(13, 0));
+    assert!(following(&app));
 }
 
 #[test]
-fn a_very_long_chunk_scrolls_to_its_end_and_tabs_stay_visible() {
+fn ctrl_o_opens_at_the_turn_scrolled_to_in_the_same_batch() {
+    let mut events = history();
+    let long: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    events[4] = text(5, 1, 14, &long);
+    let mut app = app_with(&events);
+    screen(&app, 40, 12);
+    // PageUp twice and Ctrl+O, with no draw in between.
+    app.key(key(KeyCode::PageUp));
+    app.key(key(KeyCode::PageUp));
+    let a = app.key(ctrl('o'));
+    assert!(matches!(a, Action::Fetch { turn: 1, .. }), "{a:?}");
+    serve(&mut app, a, &events);
+    assert_eq!(cursor(&app), Key::Turn(1), "opens at the selection");
+    assert!(!following(&app));
+}
+
+#[test]
+fn j_reads_one_event_and_esc_returns_to_it() {
+    let events = history();
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    assert!(following(&app));
+    press(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        &events,
+    );
+    assert!(!following(&app), "reading JSON stops following");
+    app.apply(&text(10, 2, 7, " two"));
+    let s = screen(&app, 80, 24);
+    assert!(s.contains("\"seq\": 9"), "{s}");
+    press(&mut app, key(KeyCode::Esc), &events);
+    assert_eq!(cursor(&app), Key::Chunk(9, 0));
+}
+
+#[test]
+fn ctrl_c_in_the_inspector_cancels_and_paste_never_edits_the_hidden_draft() {
+    let events = history();
+    let mut app = app_with(&events);
+    app.composer.set("draft".into());
+    press(&mut app, ctrl('o'), &events);
+    assert_eq!(app.key(ctrl('c')), Action::Cancel);
+    app.paste("pasted");
+    assert_eq!(app.composer.text, "draft");
+    // A quit warning is dismissed by another key without editing either.
+    app.confirming_quit = true;
+    app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(app.composer.text, "draft");
+    assert!(app.inspector.is_some());
+}
+
+#[test]
+fn a_very_long_chunk_scrolls_to_its_end_and_back() {
     let mut events = history();
     // About 70,000 wrapped rows: past a 16-bit scroll offset.
     let long: String = (0..70_000).map(|i| format!("\trow {i}\n")).collect();
@@ -446,16 +597,117 @@ fn a_very_long_chunk_scrolls_to_its_end_and_tabs_stay_visible() {
         2,
         Some(1),
         Some(8),
-        json!({"chunks": [{"o": 8, "k": "text", "t": format!("{long}THE END")}]}),
+        json!({"chunks": [{"o": 8, "k": "reasoning", "t": format!("{long}THE END")}]}),
     ));
     let mut app = app_with(&events);
     press(&mut app, ctrl('o'), &events);
     assert_eq!(cursor(&app), Key::Chunk(10, 0));
-    let s = screen(&app, 80, 24);
-    assert!(s.contains("\\trow 0"), "tabs show escaped: {s}");
+    assert!(screen(&app, 80, 24).contains("\\trow 0"), "tabs escaped");
     press(&mut app, key(KeyCode::Enter), &events);
     press(&mut app, key(KeyCode::End), &events);
     let s = screen(&app, 80, 24);
-    assert!(s.contains("THE END"), "{s}");
-    assert!(s.contains("row 69999"), "{s}");
+    assert!(s.contains("THE END") && s.contains("row 69999"), "{s}");
+    // Up and PageUp move back from the end at once.
+    press(&mut app, key(KeyCode::Up), &events);
+    let s = screen(&app, 80, 24);
+    assert!(!s.contains("THE END") && s.contains("row 69998"), "{s}");
+    press(&mut app, key(KeyCode::PageUp), &events);
+    assert!(!screen(&app, 80, 24).contains("row 69998"));
+    // The JSON view keeps its own position; back in detail it is unchanged.
+    let detail = screen(&app, 80, 24);
+    press(&mut app, key(KeyCode::Enter), &events);
+    press(&mut app, key(KeyCode::Down), &events);
+    press(&mut app, key(KeyCode::Esc), &events);
+    assert_eq!(screen(&app, 80, 24), detail);
+}
+
+#[test]
+fn control_bytes_are_escaped_in_every_view_and_json_stays_valid() {
+    let mut events = history();
+    let bad = "bad\u{1b}[2J\u{7}\u{7f}\u{9b}31m\rend\nnext";
+    events.push(ev(
+        10,
+        "stream.frame",
+        2,
+        Some(1),
+        Some(8),
+        json!({"chunks": [{"o": 8, "k": "reasoning", "t": bad}]}),
+    ));
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    assert_eq!(cursor(&app), Key::Chunk(10, 0));
+    let tree = screen(&app, 120, 40);
+    press(&mut app, key(KeyCode::Enter), &events);
+    let detail = screen(&app, 120, 40);
+    press(&mut app, key(KeyCode::Enter), &events);
+    let json = screen(&app, 120, 40);
+    for s in [&tree, &detail, &json] {
+        for c in ['\u{1b}', '\u{7}', '\u{7f}', '\u{9b}', '\r'] {
+            assert!(!s.contains(c), "raw {c:?} on screen:\n{s}");
+        }
+    }
+    assert!(
+        tree.contains("bad\\u{1b}[2J\\u{7}\\u{7f}\\u{9b}31m\\rend\\nnext"),
+        "{tree}"
+    );
+    assert!(detail.contains("bad\\u{1b}[2J"), "{detail}");
+    assert!(
+        detail.lines().any(|l| l.trim_start().starts_with("next")),
+        "{detail}"
+    );
+
+    // The JSON text is valid JSON and decodes to the recorded event.
+    let e = events.last().unwrap();
+    let text = smiddy::client::inspector::json_text(e);
+    assert!(!text.chars().any(|c| c != '\n' && c.is_control()));
+    let back: Event = serde_json::from_str(&text).unwrap();
+    assert_eq!(&back, e);
+    assert!(
+        json.contains("\\u001b[2J") && json.contains("\\u009b"),
+        "{json}"
+    );
+}
+
+#[test]
+fn event_details_show_multiline_values_exactly() {
+    let events = vec![
+        ev(
+            1,
+            "turn.admitted",
+            1,
+            None,
+            None,
+            json!({"text": "return\nvalue"}),
+        ),
+        ev(2, "attempt.started", 1, Some(1), Some(0), json!({})),
+    ];
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    press(&mut app, key(KeyCode::Home), &events);
+    press(&mut app, key(KeyCode::Right), &events);
+    assert_eq!(cursor(&app), Key::Event(1));
+    press(&mut app, key(KeyCode::Enter), &events);
+    let s = screen(&app, 80, 24);
+    assert!(!s.contains("returnvalue"), "{s}");
+    let lines: Vec<&str> = s.lines().collect();
+    let i = lines
+        .iter()
+        .position(|l| l.contains("text: return"))
+        .unwrap();
+    assert!(lines[i + 1].trim_start().starts_with("value"), "{s}");
+}
+
+#[test]
+fn inspector_keys_stay_visible_at_80_columns() {
+    let events = history();
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    let footer = |app: &App| screen(app, 80, 24).lines().nth(23).unwrap().to_string();
+    for want in ["open", "close", "End follow", "j JSON", "Esc back"] {
+        assert!(footer(&app).contains(want), "{}", footer(&app));
+    }
+    press(&mut app, key(KeyCode::Enter), &events);
+    for want in ["scroll", "Enter JSON", "Esc back"] {
+        assert!(footer(&app).contains(want), "{}", footer(&app));
+    }
 }
