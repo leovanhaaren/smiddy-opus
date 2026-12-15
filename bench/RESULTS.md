@@ -133,12 +133,87 @@ Values in milliseconds: median / p95 / worst over all runs of a point. RSS in Ki
 | 100 | 32 | 0.35 / 0.40 / 1.2 | 0.35 / 0.40 / 0.7 | 0 | 13,120 | 5,600 | 8,392,856 B | pass |
 | 100 | 64 | 0.42 / 0.47 / 14.0 | 0.41 / 0.71 / 0.9 | 0 | 14,272 | 5,424 | 11,746,216 B | pass |
 | 1000 | 1 | 0.42 / 0.47 / 0.9 | 0.41 / 0.46 / 0.9 | 0 | 11,744 | 6,496 | 7,528,264 B | FAIL: run 3: switch to quiet not shown within 5s |
+| 1000 (row re-run) | 1 | 0.36 / 0.73 / 8.4 | 0.36 / 0.72 / 1.0 | 0 | 9,520 | 5,136 | 7,487,208 B | pass |
+| 1000 (row re-run) | 2 | 0.36 / 0.42 / 2.2 | 0.36 / 0.73 / 0.7 | 0 | 11,664 | 6,528 | 7,622,400 B | pass |
+| 1000 (row re-run) | 4 | 0.35 / 0.41 / 5.6 | 0.35 / 0.71 / 1.0 | 0 | 11,904 | 6,560 | 7,876,352 B | pass |
+| 1000 (row re-run) | 8 | 0.35 / 0.43 / 12.9 | 0.36 / 0.74 / 1.0 | 0 | 10,576 | 5,632 | 8,533,008 B | pass |
+| 1000 (row re-run) | 16 | 0.35 / 0.41 / 1.0 | 0.35 / 0.67 / 0.8 | 0 | 12,704 | 6,480 | 9,293,664 B | pass |
+| 1000 (row re-run) | 32 | 0.35 / 0.42 / 1.3 | 0.36 / 0.73 / 3.4 | 0 | 13,760 | 6,528 | 11,824,256 B | pass |
+| 1000 (row re-run) | 64 | 0.36 / 0.42 / 7.2 | 0.36 / 0.71 / 2.5 | 0 | 16,208 | 6,672 | 15,550,416 B | pass |
 
 | Dormant | Highest passing active | First failure |
 |---:|---:|---|
 | 0 | 64 (lower bound, still passing at the cap) | none |
 | 100 | 64 (lower bound, still passing at the cap) | none |
-| 1000 | not established | A=1: in 1 of 3 runs one switch to Q did not show within the 5 s switch deadline |
+| 1000 | 64 in the row re-run (lower bound, still passing at the cap) | A=1 in the first sweep: in 1 of 3 runs one switch to Q did not show within the 5 s switch deadline (open, see below) |
+
+**Open: intermittent switch timeout at 1,000 dormant sessions (under investigation).**
+At D=1000, A=1, one switch out of about 75 timed out in run 3 of the first sweep; no screen was captured, since the bench did not dump it then.
+Since then, 26 more runs at D=1000 passed every switch: 5 re-runs of A=1 (about 130 switches) and the full row re-run, A = 1 ... 64, 3 runs each (about 550 switches, switch p95 at most 0.74 ms), with the bench now dumping the screen on a switch timeout.
+So far 1 of 29 runs at D=1000 failed, all at A=1, and the failure has not recurred with the dump in place.
+The cause is not known: it may be a client or daemon fault or a bench timing artifact, and it is not counted as resolved.
+
+### Reading
+
+- **Trace page read:** in every layout the store returns and decodes a 500-chunk turn's first page in under 1 ms (p95), far inside the 100 ms first-page target. This covers the store only; the full Inspector open (daemon, socket, client) is not measured here.
+- **Disk:** at slow arrival, 16 ms groups barely pack (most windows hold one chunk) and cost 84 % of per-chunk rows; at bursts they cost less than half.
+  40 ms saves a further 21-27 %, 100 ms 28-46 %, at the price of chunks waiting up to 40 or 100 ms before they can be shown.
+- **Decision:** keep 16 ms groups. Wider windows trade disk for a visible delay that uses most or all of the 50 ms fragment-to-visible target; per-chunk rows cost more disk and writes for no read benefit.
+  Revisit with real provider timing if disk growth becomes the binding budget.
+- **Not measured:** the full Inspector open through daemon and client, fragment-to-visible through the PTY, CPU per 1,000 frames, and sessions sharing transactions (S3 capacity sweep).
+
+## S3 - capacity sweep
+
+- **Machine:** the builder machine above (Apple M4, 10 cores, 16 GiB, macOS 27.0.1, APFS on internal SSD, Low Power Mode off, on AC power), not the reference machine.
+- **Build:** release, as above, revision of the S3 PR.
+- **Method:** `bench/capacity.sh --runs 3 --duration-secs 10 --dormant 0,100,1000 --max-active 64 --out <file>`.
+  The research contract asks for 5 minutes x 3 runs per point; this first sweep runs 10 s x 3 per point and is a first reading, not the contract measurement.
+  Each run uses a fresh `SMIDDY_HOME` under `/tmp` and the local fixture provider.
+  Setup over the protocol: D dormant sessions (`open` with `new`, one settled 3-word turn each), a quiet session Q with one short turn, then A stream sessions.
+  The real `smiddy` client runs in a 24x80 pseudo terminal on the first stream session; each stream session then gets a long fixture reply (one word every 20 ms) from its own protocol client, outlasting the run.
+  While the streams run, the bench repeats blocks of 20 single letters typed into the composer (30 ms pause after each echo), a lost-key check, Ctrl+U, two switches (Ctrl+P, Up or Down, Enter, Enter: to Q and back) and RSS samples (`ps -o rss=`).
+  - **Key echo:** from writing the key to the PTY until the parsed screen's composer row equals everything typed in the block.
+  - **Switch:** from writing the key sequence until the Workspace is gone and the other session's content shows (Q's prompt, or the stream's `[streaming...]` without Q).
+    Only the first switch to Q loads its history from the daemon; later switches reuse the client's parked session state.
+  - **Memory and disk:** daemon and client RSS per block; database and WAL while streams run, and after cancel and stop.
+  Times come from the vt100 parse of the client output, polled every 250 us; the parse is not physical paint.
+- **Gates (provisional), per point over all its runs:** key echo p95 <= 32 ms, switch p95 <= 100 ms, no lost keys, no timeouts, and all A streams still running at the end of measurement (otherwise the point is invalid and counts as a failure).
+  Per D the sweep raises A through 1, 2, 4, ... and stops at the first failing point or the cap.
+
+Raw samples (every echo, switch and RSS sample per run) and the summary are kept outside the repository.
+
+Values in milliseconds: median / p95 / worst over all runs of a point. RSS in KiB, median.
+
+| Dormant | Active | Key echo | Switch | Lost keys | Daemon RSS | Client RSS | DB+WAL live (max) | Result |
+|---:|---:|---|---|---:|---:|---:|---:|---|
+| 0 | 1 | 0.42 / 0.47 / 4.1 | 0.41 / 0.44 / 0.8 | 0 | 7,648 | 4,944 | 4,308,544 B | pass |
+| 0 | 2 | 0.40 / 2.54 / 268.8 | 0.39 / 0.79 / 12.1 | 0 | 7,024 | 4,464 | 4,410,992 B | pass |
+| 0 | 4 | 0.36 / 0.86 / 326.9 | 0.35 / 1.25 / 7.1 | 0 | 7,952 | 4,736 | 4,611,720 B | pass |
+| 0 | 8 | 0.35 / 0.40 / 9.3 | 0.35 / 0.66 / 0.7 | 0 | 8,848 | 5,024 | 5,127,792 B | pass |
+| 0 | 16 | 0.35 / 0.40 / 3.8 | 0.35 / 0.67 / 0.8 | 0 | 10,128 | 5,232 | 6,070,280 B | pass |
+| 0 | 32 | 0.35 / 0.41 / 2.4 | 0.35 / 0.67 / 0.7 | 0 | 12,512 | 5,104 | 7,974,848 B | pass |
+| 0 | 64 | 0.37 / 0.78 / 11.0 | 0.36 / 0.75 / 1.4 | 0 | 15,200 | 5,328 | 12,088,792 B | pass |
+| 100 | 1 | 0.36 / 0.43 / 16.6 | 0.36 / 0.74 / 0.9 | 0 | 8,048 | 5,216 | 4,644,488 B | pass |
+| 100 | 2 | 0.35 / 0.41 / 1.5 | 0.35 / 0.67 / 0.7 | 0 | 8,640 | 5,328 | 4,763,320 B | pass |
+| 100 | 4 | 0.35 / 0.40 / 18.4 | 0.35 / 0.41 / 0.7 | 0 | 8,960 | 5,360 | 4,984,552 B | pass |
+| 100 | 8 | 0.35 / 0.77 / 10.6 | 0.36 / 0.71 / 0.8 | 0 | 9,280 | 5,344 | 5,414,632 B | pass |
+| 100 | 16 | 0.35 / 0.42 / 10.9 | 0.35 / 0.71 / 9.9 | 0 | 10,800 | 5,456 | 6,357,024 B | pass |
+| 100 | 32 | 0.35 / 0.40 / 1.2 | 0.35 / 0.40 / 0.7 | 0 | 13,120 | 5,600 | 8,392,856 B | pass |
+| 100 | 64 | 0.42 / 0.47 / 14.0 | 0.41 / 0.71 / 0.9 | 0 | 14,272 | 5,424 | 11,746,216 B | pass |
+| 1000 | 1 | 0.42 / 0.47 / 0.9 | 0.41 / 0.46 / 0.9 | 0 | 11,744 | 6,496 | 7,528,264 B | FAIL: run 3: switch to quiet not shown within 5s |
+| 1000 (row re-run) | 1 | 0.36 / 0.73 / 8.4 | 0.36 / 0.72 / 1.0 | 0 | 9,520 | 5,136 | 7,487,208 B | pass |
+| 1000 (row re-run) | 2 | 0.36 / 0.42 / 2.2 | 0.36 / 0.73 / 0.7 | 0 | 11,664 | 6,528 | 7,622,400 B | pass |
+| 1000 (row re-run) | 4 | 0.35 / 0.41 / 5.6 | 0.35 / 0.71 / 1.0 | 0 | 11,904 | 6,560 | 7,876,352 B | pass |
+| 1000 (row re-run) | 8 | 0.35 / 0.43 / 12.9 | 0.36 / 0.74 / 1.0 | 0 | 10,576 | 5,632 | 8,533,008 B | pass |
+| 1000 (row re-run) | 16 | 0.35 / 0.41 / 1.0 | 0.35 / 0.67 / 0.8 | 0 | 12,704 | 6,480 | 9,293,664 B | pass |
+| 1000 (row re-run) | 32 | 0.35 / 0.42 / 1.3 | 0.36 / 0.73 / 3.4 | 0 | 13,760 | 6,528 | 11,824,256 B | pass |
+| 1000 (row re-run) | 64 | 0.36 / 0.42 / 7.2 | 0.36 / 0.71 / 2.5 | 0 | 16,208 | 6,672 | 15,550,416 B | pass |
+
+| Dormant | Highest passing active | First failure |
+|---:|---:|---|
+| 0 | 64 (lower bound, still passing at the cap) | none |
+| 100 | 64 (lower bound, still passing at the cap) | none |
+| 1000 | 64 in the row re-run (lower bound, still passing at the cap) | A=1 in the first sweep: in 1 of 3 runs one switch to Q did not show within the 5 s switch deadline (open, see below) |
 
 **Open: intermittent switch timeout at 1,000 dormant sessions (under investigation).**
 At D=1000, A=1, one switch out of about 75 timed out in run 3 of the sweep (no screen was captured: the bench did not dump it then).
