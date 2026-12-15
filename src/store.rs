@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::ids::now_ms;
-use crate::protocol::{TurnSummary, WatchFilter};
+use crate::protocol::{SessionSummary, TurnSummary, WatchFilter};
 
 /// The first release layout. Versions 1 and 2 were written by pre-release
 /// builds and are refused, never migrated.
@@ -330,6 +330,22 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              PRIMARY KEY (session, turn, attempt)
          );",
     )?;
+    // Added to the first release layout without changing its version, since
+    // builds without it ignore it. It projects each session's latest
+    // `session.seen` event for cheap summaries. In a log written before it
+    // existed, every answer counts as seen.
+    let had_seen: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seen')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !had_seen {
+        tx.execute_batch(
+            "CREATE TABLE seen (session TEXT PRIMARY KEY, through INTEGER NOT NULL);
+             INSERT INTO seen(session, through)
+                 SELECT session, MAX(seq) FROM answers GROUP BY session;",
+        )?;
+    }
     tx.execute(
         "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
         [SCHEMA_VERSION.to_string()],
@@ -602,6 +618,25 @@ impl Store {
         .await
     }
 
+    /// A page of session summaries after creation order `after`: the
+    /// high-water seq they are consistent with, the summaries, and whether
+    /// more follow.
+    pub async fn sessions(
+        &self,
+        after: i64,
+        budget: usize,
+    ) -> Result<(i64, Vec<SessionSummary>, bool), String> {
+        self.read(move |c| in_read_tx(c, |c| sessions_in(c, after, budget)))
+            .await
+    }
+
+    /// Summaries of the sessions changed after `after`, with the high-water
+    /// seq they are consistent with.
+    pub async fn changed_sessions(&self, after: i64) -> Result<(i64, Vec<SessionSummary>), String> {
+        self.read(move |c| in_read_tx(c, |c| changed_sessions_in(c, after)))
+            .await
+    }
+
     pub async fn high_water(&self) -> Result<i64, String> {
         self.read(|c| c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0)))
             .await
@@ -746,6 +781,220 @@ fn snapshot_in(
         turns,
         more,
     })
+}
+
+/// Run `f` in one read transaction, so all it reads is from one snapshot,
+/// ending it on every path (the connection goes back to the pool).
+fn in_read_tx<T>(
+    c: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    c.execute_batch("BEGIN")?;
+    let out = f(c);
+    let end = c.execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" });
+    let out = out?;
+    end?;
+    Ok(out)
+}
+
+/// Record that the user saw a session's answers through seq `through`:
+/// a `session.seen` event, only when it moves the marker forward. Returns
+/// the marker now in force, or `None` for an unknown session.
+pub fn mark_seen(
+    tx: &Transaction,
+    session: &str,
+    through: i64,
+) -> Result<(Option<i64>, Vec<Event>), String> {
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            [session],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Ok((None, vec![]));
+    }
+    let current: i64 = tx
+        .query_row(
+            "SELECT COALESCE((SELECT through FROM seen WHERE session = ?1), 0)",
+            [session],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    // Never past what is committed: a marker ahead of the log would hide
+    // answers that settle later.
+    let high_water: i64 = tx
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let through = through.min(high_water);
+    if through <= current {
+        return Ok((Some(current), vec![]));
+    }
+    let ev = append(
+        tx,
+        NewEvent {
+            kind: "session.seen",
+            session: session.to_string(),
+            data: serde_json::json!({ "through": through }),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO seen(session, through) VALUES (?1, ?2)
+         ON CONFLICT(session) DO UPDATE SET through = excluded.through",
+        params![session, through],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((Some(through), vec![ev]))
+}
+
+/// Bounds of the texts a session summary carries, in bytes.
+const TITLE_MAX: usize = 160;
+const PROMPT_MAX: usize = 240;
+const REPLY_MAX: usize = 480;
+const NEEDS_MAX: usize = 320;
+/// Sessions per `sessions` page.
+pub const SESSIONS_PAGE: usize = 256;
+
+/// The first `max` bytes of `s`, on a char boundary.
+fn keep_head(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut cut = max;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    s
+}
+
+/// The summary of one session, read inside the caller's transaction.
+fn session_summary(
+    c: &Connection,
+    order: i64,
+    session: String,
+    created_ms: i64,
+    seen_through: i64,
+) -> rusqlite::Result<SessionSummary> {
+    let latest: Option<(i64, String, String, i64)> = c
+        .query_row(
+            "SELECT turn, substr(text, 1, ?2), status, attempts FROM turns
+             WHERE session = ?1 ORDER BY turn DESC LIMIT 1",
+            params![session, PROMPT_MAX as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let title: String = c
+        .query_row(
+            "SELECT substr(text, 1, ?2) FROM turns WHERE session = ?1 ORDER BY turn LIMIT 1",
+            params![session, TITLE_MAX as i64],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let answer: Option<(i64, String)> = c
+        .query_row(
+            "SELECT seq, substr(text, -?2) FROM answers WHERE session = ?1
+             ORDER BY seq DESC LIMIT 1",
+            params![session, REPLY_MAX as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (answer_seq, mut last_reply) = answer.unwrap_or((0, String::new()));
+    keep_tail(&mut last_reply, REPLY_MAX);
+    let (turns, status, last_prompt, needs_you) = match latest {
+        None => (0, "new".to_string(), String::new(), None),
+        Some((turn, prompt, status, attempts)) => {
+            let needs = match status.as_str() {
+                "failed" => {
+                    let error = attempt_end(c, &session, turn, attempts)?
+                        .1
+                        .unwrap_or_else(|| "unknown error".into());
+                    Some(format!("the reply failed: {error}"))
+                }
+                "interrupted" => Some("the daemon stopped before the reply finished".to_string()),
+                _ => None,
+            };
+            (turn, status, prompt, needs)
+        }
+    };
+    Ok(SessionSummary {
+        session,
+        order,
+        created_ms,
+        title: keep_head(title, TITLE_MAX),
+        turns,
+        status,
+        last_prompt: keep_head(last_prompt, PROMPT_MAX),
+        last_reply,
+        answer_seq,
+        seen_through,
+        needs_you: needs_you.map(|n| keep_head(n, NEEDS_MAX)),
+    })
+}
+
+const SESSION_COLUMNS: &str = "s.rowid, s.id, s.created_ms, COALESCE(se.through, 0)";
+
+type SessionRow = (i64, String, i64, i64);
+
+fn session_row(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+/// A page of session summaries in creation order after `after`, within
+/// `budget` serialized bytes, with the high-water seq of the same read.
+fn sessions_in(
+    c: &Connection,
+    after: i64,
+    budget: usize,
+) -> rusqlite::Result<(i64, Vec<SessionSummary>, bool)> {
+    let high_water: i64 =
+        c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {SESSION_COLUMNS} FROM sessions s LEFT JOIN seen se ON se.session = s.id
+         WHERE s.rowid > ?1 ORDER BY s.rowid LIMIT ?2"
+    ))?;
+    let rows: Vec<SessionRow> = stmt
+        .query_map(params![after, SESSIONS_PAGE as i64 + 1], session_row)?
+        .collect::<Result<_, _>>()?;
+    let mut more = rows.len() > SESSIONS_PAGE;
+    let mut out = Vec::new();
+    let mut size = 0;
+    for (order, id, created, seen) in rows.into_iter().take(SESSIONS_PAGE) {
+        let s = session_summary(c, order, id, created, seen)?;
+        size += serde_json::to_string(&s)
+            .map(|j| j.len())
+            .unwrap_or(usize::MAX);
+        if !out.is_empty() && size > budget {
+            more = true;
+            break;
+        }
+        out.push(s);
+    }
+    Ok((high_water, out, more))
+}
+
+/// Summaries of the sessions with lifecycle or attention events after
+/// `after`, up to the high-water seq returned with them.
+fn changed_sessions_in(c: &Connection, after: i64) -> rusqlite::Result<(i64, Vec<SessionSummary>)> {
+    let high_water: i64 =
+        c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {SESSION_COLUMNS} FROM sessions s LEFT JOIN seen se ON se.session = s.id
+         WHERE s.id IN (SELECT DISTINCT session FROM events
+                        WHERE seq > ?1 AND seq <= ?2 AND kind <> 'stream.frame')
+         ORDER BY s.rowid"
+    ))?;
+    let rows: Vec<SessionRow> = stmt
+        .query_map(params![after, high_water], session_row)?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (order, id, created, seen) in rows {
+        out.push(session_summary(c, order, id, created, seen)?);
+    }
+    Ok((high_water, out))
 }
 
 /// A page of turn summaries consistent with `high_water`.

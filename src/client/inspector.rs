@@ -316,6 +316,16 @@ impl Inspector {
         ins
     }
 
+    /// Requests in flight belong to a connection or watch this Inspector
+    /// was parked away from; ask them again when it is shown next.
+    pub fn forget_pending(&mut self) {
+        for node in self.turns.values_mut() {
+            if matches!(node.load, Load::Fetching(_)) {
+                node.load = Load::Failed;
+            }
+        }
+    }
+
     pub fn set_heads(&mut self, heads: Vec<TurnHead>) {
         self.heads = heads;
     }

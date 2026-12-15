@@ -60,7 +60,7 @@ fn client_starts_detached_daemon_and_keeps_early_keys() {
     // Versioned hello names protocol and build.
     let mut c = Client::try_connect(&home).unwrap();
     let hello = c.hello().unwrap();
-    assert_eq!(hello["protocol"], 3);
+    assert_eq!(hello["protocol"], 4);
     assert_eq!(hello["build"], smiddy::ids::BUILD);
     assert_eq!(hello["pid"], daemon);
 

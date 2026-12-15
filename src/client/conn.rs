@@ -180,30 +180,48 @@ impl Conn {
             .map_err(|_| RequestError::Uncertain("the daemon connection closed".into()))
     }
 
-    /// Subscribe to committed events of a session after `after`.
+    /// Subscribe to committed events of a session after `after`. Returns
+    /// the watch's id (for `unwatch`) and its messages.
     pub async fn watch(
         &self,
         session: String,
         after: i64,
-    ) -> Result<mpsc::UnboundedReceiver<Response>, String> {
+    ) -> Result<(u64, mpsc::UnboundedReceiver<Response>), String> {
+        self.start_watch(Request::Watch {
+            session,
+            after,
+            filter: crate::protocol::WatchFilter::All,
+        })
+        .await
+    }
+
+    /// Subscribe to session summaries that change after seq `after`.
+    pub async fn watch_sessions(
+        &self,
+        after: i64,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<Response>), String> {
+        self.start_watch(Request::WatchSessions { after }).await
+    }
+
+    async fn start_watch(
+        &self,
+        req: Request,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<Response>), String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         self.watches.lock().unwrap().insert(id, tx);
-        if let Err(e) = self
-            .send(
-                id,
-                Request::Watch {
-                    session,
-                    after,
-                    filter: crate::protocol::WatchFilter::All,
-                },
-            )
-            .await
-        {
+        if let Err(e) = self.send(id, req).await {
             self.watches.lock().unwrap().remove(&id);
             return Err(e.to_string());
         }
-        Ok(rx)
+        Ok((id, rx))
+    }
+
+    /// End a watch: the daemon stops it, and its receiver closes here at
+    /// once, also for messages the daemon sent before it stopped.
+    pub async fn unwatch(&self, id: u64) {
+        self.watches.lock().unwrap().remove(&id);
+        let _ = self.request(Request::Unwatch { watch: id }).await;
     }
 
     async fn send(&self, id: u64, body: Request) -> Result<(), RequestError> {

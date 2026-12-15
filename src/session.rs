@@ -1159,12 +1159,17 @@ pub async fn recover(d: &Arc<Daemon>) -> Result<(), String> {
 }
 
 /// Open a session by id, or the most recent one, creating one if none
-/// exists and `create` allows it (not while the daemon drains).
-pub async fn open(d: &Arc<Daemon>, session: Option<String>, create: bool) -> Response {
+/// exists (or always, with `new`) and `create` allows it (not while the
+/// daemon drains).
+pub async fn open(d: &Arc<Daemon>, session: Option<String>, new: bool, create: bool) -> Response {
+    if new && session.is_some() {
+        return Response::error("invalid", "a new session has no id yet");
+    }
     let result = d
         .store
         .write(move |tx| {
             let found: Option<String> = match &session {
+                None if new => Ok(None),
                 Some(id) => tx
                     .query_row("SELECT id FROM sessions WHERE id = ?1", [id], |r| r.get(0))
                     .optional(),

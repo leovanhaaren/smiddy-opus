@@ -333,7 +333,9 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     // connection may watch while the daemon drains.
     let mut attached_before_stop = false;
     let mut greeted = false;
-    let mut watches: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Live watches by the id of the request that started them, so `unwatch`
+    // can end one. Bounded: a client switching sessions ends the old watch.
+    let mut watches: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
     // Set once a watch found this client too slow. Every wait on the
     // client below, reads and sends alike, ends on it; a request already
     // read is still handled to the end, so an accepted mutation is never
@@ -426,6 +428,48 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                 crate::ids::log_line(&format!("request {what}"));
                 crate::ids::log_line(&format!("conn {conn_no} request {what}"));
             }
+            watches.retain(|_, w| !w.is_finished());
+            if let Request::Unwatch { watch } = env.body {
+                let body = match watches.remove(&watch) {
+                    Some(w) => {
+                        w.abort();
+                        Response::Ok
+                    }
+                    None => Response::error("not_found", "no such watch"),
+                };
+                if !send_or_lag(&tx, &laggard, ResponseEnvelope { re: id, body }).await {
+                    break;
+                }
+                continue;
+            }
+            let watching = matches!(
+                env.body,
+                Request::Watch { .. } | Request::WatchSessions { .. }
+            );
+            if watching && watches.len() >= MAX_WATCHES {
+                let body = Response::error("too_many", "too many watches on one connection");
+                if !send_or_lag(&tx, &laggard, ResponseEnvelope { re: id, body }).await {
+                    break;
+                }
+                continue;
+            }
+            if let Request::WatchSessions { after } = env.body {
+                if d.stopping.load(Ordering::SeqCst) && !attached_before_stop {
+                    let body = stopping_refusal(&d);
+                    if !send_or_lag(&tx, &laggard, ResponseEnvelope { re: id, body }).await {
+                        break;
+                    }
+                    continue;
+                }
+                let w = SessionsWatcher {
+                    d: d.clone(),
+                    tx: tx.clone(),
+                    id,
+                    laggard: laggard.clone(),
+                };
+                watches.insert(id, tokio::spawn(async move { w.run(after).await }));
+                continue;
+            }
             if let Request::Watch {
                 session,
                 after,
@@ -447,7 +491,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                     filter,
                     laggard: laggard.clone(),
                 };
-                watches.push(tokio::spawn(async move { w.run(after).await }));
+                watches.insert(id, tokio::spawn(async move { w.run(after).await }));
                 continue;
             }
             let opening = matches!(env.body, Request::Open { .. });
@@ -462,7 +506,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     };
     serve.await;
     let lagged = *lag.borrow();
-    for w in watches {
+    for (_, w) in watches {
         w.abort();
     }
     drop(tx);
@@ -518,6 +562,9 @@ async fn send_or_lag(
 
 /// Messages queued per connection before its producers wait.
 const CONN_QUEUE: usize = 256;
+
+/// Live watches one connection may hold.
+const MAX_WATCHES: usize = 64;
 
 /// How long a drained daemon waits for stop notices to be written.
 const NOTICE_GRACE: Duration = Duration::from_secs(2);
@@ -583,7 +630,40 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
         // While stopping, nothing new attaches; `smiddy cancel` (or a client
         // attached before the stop) can still cancel what runs.
         Request::Open { .. } if d.stopping.load(Ordering::SeqCst) => stopping_refusal(d),
-        Request::Open { session } => session::open(d, session, !refuse_new).await,
+        Request::Open { new: true, .. } if refuse_new => unavailable(d),
+        Request::Open { session, new } => session::open(d, session, new, !refuse_new).await,
+        Request::Unwatch { .. } | Request::WatchSessions { .. } => {
+            Response::error("invalid", "watches are handled per connection")
+        }
+        Request::Sessions { after } => {
+            match d.store.sessions(after.unwrap_or(0), PAGE_BYTES).await {
+                Ok((high_water, sessions, more)) => Response::Sessions {
+                    high_water,
+                    sessions,
+                    more,
+                },
+                Err(e) => Response::error("storage", e),
+            }
+        }
+        Request::Seen { session, through } => {
+            if !valid_session_id(&session) {
+                return Response::error("invalid", "not a session id");
+            }
+            // Reading is not new work: it is recorded while the daemon
+            // drains, but not once the log stopped accepting writes.
+            if d.store.faulted() {
+                return unavailable(d);
+            }
+            match d
+                .store
+                .write(move |tx| crate::store::mark_seen(tx, &session, through))
+                .await
+            {
+                Ok(Some(_)) => Response::Ok,
+                Ok(None) => Response::error("not_found", "no such session"),
+                Err(e) => Response::error("storage", e),
+            }
+        }
         Request::Submit {
             command_id,
             session,
@@ -707,6 +787,95 @@ fn slow_client_limit() -> Duration {
         .slow_client_ms
         .map(Duration::from_millis)
         .unwrap_or(SLOW_CLIENT)
+}
+
+/// A sessions watch: summaries of every session whose lifecycle or
+/// attention changed after its cursor. Like a session watch it rescans on
+/// hints and heartbeats, and its cursor only advances through what it read,
+/// so a dropped hint never loses a change. Stream frames never wake it.
+struct SessionsWatcher {
+    d: Arc<Daemon>,
+    tx: mpsc::Sender<ResponseEnvelope>,
+    id: u64,
+    laggard: Arc<watch::Sender<bool>>,
+}
+
+impl SessionsWatcher {
+    async fn send(&self, body: Response) -> bool {
+        let msg = ResponseEnvelope { re: self.id, body };
+        match tokio::time::timeout(slow_client_limit(), self.tx.send(msg)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                if !self.laggard.send_replace(true) {
+                    crate::ids::log_line("disconnecting a client that stopped reading its watch");
+                }
+                false
+            }
+        }
+    }
+
+    async fn run(self, mut cursor: i64) {
+        let d = self.d.clone();
+        let mut hints = d.store.subscribe();
+        loop {
+            let (high_water, changed) = match d.store.changed_sessions(cursor).await {
+                Ok(r) => r,
+                Err(e) => {
+                    crate::ids::log_line(&format!("sessions watch ended: {e}"));
+                    let _ = self
+                        .send(Response::WatchEnded {
+                            reason: "the daemon could not read the event log".into(),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            // Every summary is bounded, so pages cut by bytes always fit one
+            // message.
+            let mut page = Vec::new();
+            let mut size = 0;
+            for s in changed {
+                let n = serde_json::to_string(&s).map(|j| j.len()).unwrap_or(0);
+                if !page.is_empty() && size + n > PAGE_BYTES {
+                    let body = Response::Sessions {
+                        high_water,
+                        sessions: std::mem::take(&mut page),
+                        more: true,
+                    };
+                    if !self.send(body).await {
+                        return;
+                    }
+                    size = 0;
+                }
+                size += n;
+                page.push(s);
+            }
+            if !page.is_empty() {
+                let body = Response::Sessions {
+                    high_water,
+                    sessions: page,
+                    more: false,
+                };
+                if !self.send(body).await {
+                    return;
+                }
+            }
+            cursor = cursor.max(high_water);
+            let heartbeat = tokio::time::Instant::now() + HEARTBEAT;
+            crate::hooks::hooks().mark("sessions_idle");
+            loop {
+                tokio::select! {
+                    hint = hints.recv() => match hint {
+                        Ok(e) if e.seq <= cursor || e.kind == "stream.frame" => continue,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                        _ => break,
+                    },
+                    _ = tokio::time::sleep_until(heartbeat) => break,
+                }
+            }
+        }
+    }
 }
 
 /// One watch: committed events of a session after its own cursor, through

@@ -4,6 +4,7 @@
 pub mod app;
 pub mod conn;
 pub mod inspector;
+pub mod workspace;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,9 +43,24 @@ enum Msg {
         unreachable: bool,
         stopping: bool,
     },
-    Event(crate::store::Event),
+    /// A session watch event; `gen` names the watch it came from.
+    Event(u64, crate::store::Event),
     Stopping(usize),
-    WatchEnded(String),
+    WatchEnded(u64, String),
+    /// The session watch of generation `gen` has this daemon-side id.
+    WatchId(u64, Arc<Conn>, u64),
+    /// A page of session summaries for the Workspace.
+    Sessions {
+        conn: Arc<Conn>,
+        after: Option<i64>,
+        result: Result<Response, String>,
+    },
+    /// Summaries of sessions that changed, from the sessions watch.
+    SessionsChanged(Arc<Conn>, i64, Vec<crate::protocol::SessionSummary>),
+    /// A new session was opened for this client.
+    NewSession(Result<Response, String>),
+    /// A seen marker could not be recorded.
+    SeenFailed(String, i64),
     Submitted {
         command_id: String,
         result: Result<Response, RequestError>,
@@ -183,7 +199,13 @@ fn spawn_connect(
                 return;
             }
         };
-        let msg = match conn.request(Request::Open { session }).await {
+        let msg = match conn
+            .request(Request::Open {
+                session,
+                new: false,
+            })
+            .await
+        {
             Ok(Response::Session { session, .. }) => Msg::Connected(conn, session),
             Ok(Response::Error { code, message }) => Msg::ConnectFailed {
                 stopping: code == "stopping",
@@ -205,12 +227,21 @@ fn spawn_connect(
     });
 }
 
-fn spawn_watch(conn: Arc<Conn>, session: String, after: i64, tx: mpsc::UnboundedSender<Msg>) {
+fn spawn_watch(
+    conn: Arc<Conn>,
+    session: String,
+    after: i64,
+    gen: u64,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
     tokio::spawn(async move {
         let mut rx = match conn.watch(session, after).await {
-            Ok(rx) => rx,
+            Ok((id, rx)) => {
+                let _ = tx.send(Msg::WatchId(gen, conn.clone(), id));
+                rx
+            }
             Err(e) => {
-                let _ = tx.send(Msg::WatchEnded(e));
+                let _ = tx.send(Msg::WatchEnded(gen, e));
                 return;
             }
         };
@@ -220,7 +251,7 @@ fn spawn_watch(conn: Arc<Conn>, session: String, after: i64, tx: mpsc::Unbounded
         let reason = loop {
             match rx.recv().await {
                 Some(Response::Event { event }) => {
-                    if tx.send(Msg::Event(event)).is_err() {
+                    if tx.send(Msg::Event(gen, event)).is_err() {
                         return;
                     }
                 }
@@ -233,7 +264,71 @@ fn spawn_watch(conn: Arc<Conn>, session: String, after: i64, tx: mpsc::Unbounded
                 None => break "the daemon connection closed".to_string(),
             }
         };
-        let _ = tx.send(Msg::WatchEnded(reason));
+        let _ = tx.send(Msg::WatchEnded(gen, reason));
+    });
+}
+
+/// Ask for a page of session summaries after creation order `after`.
+fn spawn_sessions(conn: Arc<Conn>, after: Option<i64>, tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let result = conn.request(Request::Sessions { after }).await;
+        let _ = tx.send(Msg::Sessions {
+            conn,
+            after,
+            result,
+        });
+    });
+}
+
+/// Follow session summaries after `after` for the Workspace. Its end needs
+/// nothing: the session watch on the same connection notices a lost
+/// connection and reconnecting starts a new one.
+fn spawn_sessions_watch(conn: Arc<Conn>, after: i64, tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let Ok((_, mut rx)) = conn.watch_sessions(after).await else {
+            return;
+        };
+        while let Some(r) = rx.recv().await {
+            if let Response::Sessions {
+                high_water,
+                sessions,
+                ..
+            } = r
+            {
+                if tx
+                    .send(Msg::SessionsChanged(conn.clone(), high_water, sessions))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_seen(conn: Arc<Conn>, session: String, through: i64, tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let r = conn
+            .request(Request::Seen {
+                session: session.clone(),
+                through,
+            })
+            .await;
+        if !matches!(r, Ok(Response::Ok)) {
+            let _ = tx.send(Msg::SeenFailed(session, through));
+        }
+    });
+}
+
+fn spawn_new_session(conn: Arc<Conn>, tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let r = conn
+            .request(Request::Open {
+                session: None,
+                new: true,
+            })
+            .await;
+        let _ = tx.send(Msg::NewSession(r));
     });
 }
 
@@ -319,6 +414,8 @@ fn query(conn: Arc<Conn>, command_id: String, tx: mpsc::UnboundedSender<Msg>) {
 #[derive(Clone)]
 struct Unacked {
     command_id: String,
+    /// The session it was sent to; a refused prompt goes back there.
+    session: String,
     text: String,
 }
 
@@ -366,6 +463,13 @@ struct Client {
     /// Outcomes the user may not have seen (failed or unsent commands),
     /// repeated in the shell after detaching.
     outcomes: Vec<String>,
+    /// Generation of the shown session's watch; events of older ones are
+    /// dropped (the session they belong to resumes from its own cursor).
+    watch_gen: u64,
+    /// The daemon's id of the current watch, once known, for `unwatch`.
+    watch_id: Option<u64>,
+    /// A new session was asked for and not answered yet.
+    opening_new: bool,
 }
 
 impl Client {
@@ -401,7 +505,11 @@ impl Client {
                 text.clone(),
                 self.tx.clone(),
             );
-            self.unacked = Some(Unacked { command_id, text });
+            self.unacked = Some(Unacked {
+                command_id,
+                session: s.clone(),
+                text,
+            });
         }
     }
 
@@ -462,23 +570,82 @@ impl Client {
     /// The daemon refused or never received a prompt: give it back without
     /// overwriting what the user typed since. A prompt returned while
     /// finishing stops the detach, so it is never dropped silently.
-    fn give_back(&mut self, app: &mut App, text: String, message: String, kind: NoticeKind) {
+    fn give_back(
+        &mut self,
+        app: &mut App,
+        session: &str,
+        text: String,
+        message: String,
+        kind: NoticeKind,
+    ) {
+        let shown = app.give_back_to(session, text);
+        let message = if shown {
+            message
+        } else {
+            format!("{message} The prompt is back in that session's composer (Ctrl+P).")
+        };
         if self.quit == Quit::Finishing {
             self.quit = Quit::No;
             app.notify(
                 format!("{message} Your prompt is back in the composer; detaching stopped."),
                 NoticeKind::Sticky,
             );
-            app.give_back(text);
             return;
         }
-        app.give_back(text);
         app.notify(message, kind);
+    }
+
+    /// Start watching the shown session after `after`, ending the watch
+    /// of the session shown before.
+    fn watch_shown(&mut self, c: &Arc<Conn>, session: String, after: i64) {
+        self.end_watch();
+        spawn_watch(c.clone(), session, after, self.watch_gen, self.tx.clone());
+    }
+
+    /// End the current session watch: its later messages are dropped and
+    /// the daemon is told to stop it.
+    fn end_watch(&mut self) {
+        self.watch_gen += 1;
+        if let (Some(id), Some(c)) = (self.watch_id.take(), self.conn.clone()) {
+            tokio::spawn(async move { c.unwatch(id).await });
+        }
+    }
+
+    /// Load the shown session: its newest turn summaries then a watch, or
+    /// only a watch after what it already has.
+    fn attach_shown(&mut self, app: &mut App) {
+        let (Some(c), Some(session)) = (self.conn.clone(), app.session.clone()) else {
+            return;
+        };
+        if app.cursor_seq == 0 {
+            // A snapshot answer starts the watch.
+            self.end_watch();
+            spawn_snapshot(c, session, None, self.tx.clone());
+        } else {
+            self.watch_shown(&c, session.clone(), app.cursor_seq);
+            if let Some(before) = app.backfill_before {
+                spawn_snapshot(c, session, Some(before), self.tx.clone());
+            }
+        }
+    }
+
+    /// Show another session, keeping this one's view.
+    fn switch(&mut self, app: &mut App, session: &str, inspect: bool) {
+        app.switch_to(session);
+        self.attach_shown(app);
+        let action = if inspect {
+            app.inspect_after_switch()
+        } else {
+            app.trace_retry()
+        };
+        if let Action::Fetch { turn, after, token } = action {
+            self.fetch(app, (turn, after, token));
+        }
     }
 
     /// What leaving now would lose, if anything.
     fn would_lose(&self, app: &App) -> Option<&'static str> {
-        if !app.composer.text.trim().is_empty() {
+        if app.unsent_drafts() > 0 {
             Some("Unsent text is not kept.")
         } else if self.busy_with_commands(app) && !self.can_progress() {
             Some("Not sent and cannot be now.")
@@ -534,6 +701,9 @@ async fn run_loop(
         last: Last::None,
         input_closed: false,
         outcomes: Vec::new(),
+        watch_gen: 0,
+        watch_id: None,
+        opening_new: false,
     };
     let mut quit_deadline: Option<tokio::time::Instant> = None;
 
@@ -566,6 +736,10 @@ async fn run_loop(
         }
         for msg in batch.drain(..) {
             handle(msg, app, &mut cl);
+        }
+        // The shown answer is on screen: record it as seen.
+        if let (Some((session, through)), Some(c)) = (app.seen_due(), cl.conn.clone()) {
+            spawn_seen(c, session, through, cl.tx.clone());
         }
         if cl.quit == Quit::Now {
             break;
@@ -646,8 +820,12 @@ async fn run_loop(
             _ => {}
         }
     }
-    if !app.composer.text.trim().is_empty() {
-        exit.lines.push("Your unsent draft was discarded.".into());
+    match app.unsent_drafts() {
+        0 => {}
+        1 => exit.lines.push("Your unsent draft was discarded.".into()),
+        n => exit
+            .lines
+            .push(format!("Your {n} unsent drafts were discarded.")),
     }
     // Everything printed after leaving the alternate screen is shown
     // escaped: pasted text can carry terminal control sequences.
@@ -697,8 +875,10 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 Action::ConfirmQuit => cl.quit = Quit::Now,
                 Action::Submit(text) => {
                     if text.len() > MAX_PROMPT_BYTES {
+                        let session = app.session.clone().unwrap_or_default();
                         cl.give_back(
                             app,
+                            &session,
                             text,
                             format!(
                                 "This prompt is over the {} KiB limit; shorten it and send again.",
@@ -730,6 +910,18 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     }
                 }
                 Action::Fetch { turn, after, token } => cl.fetch(app, (turn, after, token)),
+                Action::Open { session, inspect } => cl.switch(app, &session, inspect),
+                Action::NewSession => match cl.conn.clone() {
+                    Some(c) if !cl.opening_new => {
+                        cl.opening_new = true;
+                        spawn_new_session(c, cl.tx.clone());
+                    }
+                    Some(_) => {}
+                    None => app.notify(
+                        "Not connected to the daemon; no new session.",
+                        NoticeKind::Transient,
+                    ),
+                },
                 Action::None => {}
             }
         }
@@ -758,19 +950,18 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     pid: c.daemon_pid,
                 };
             }
-            app.session = Some(session.clone());
-            if app.cursor_seq == 0 {
-                // First attach: summaries at a consistent H, then only
-                // events after H, instead of replaying the whole history.
-                spawn_snapshot(c.clone(), session.clone(), None, cl.tx.clone());
-            } else {
-                spawn_watch(c.clone(), session.clone(), app.cursor_seq, cl.tx.clone());
-                // Earlier turns that were still being paged in when the
-                // connection went.
-                if let Some(before) = app.backfill_before {
-                    spawn_snapshot(c.clone(), session.clone(), Some(before), cl.tx.clone());
-                }
+            if app.session.is_none() {
+                app.session = Some(session.clone());
             }
+            // First attach: summaries at a consistent H, then only events
+            // after H, instead of replaying the whole history. Later: only a
+            // watch after what this view has, plus earlier turns that were
+            // still being paged in when the connection went.
+            cl.watch_id = None;
+            cl.conn = Some(c.clone());
+            cl.attach_shown(app);
+            // Every session, for the Workspace and the attention count.
+            spawn_sessions(c.clone(), None, cl.tx.clone());
             // Resolve an uncertain submit by asking, never by resending.
             if let Some(u) = &cl.unacked {
                 query(c.clone(), u.command_id.clone(), cl.tx.clone());
@@ -788,9 +979,12 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
             before,
             result,
         } => {
-            // An answer from a connection that has since been replaced is
-            // stale: the current connection asks again itself.
-            if !cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
+            // An answer from a connection that has since been replaced, or
+            // for a session no longer shown, is stale: whoever shows it next
+            // asks again.
+            if !cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c))
+                || app.session.as_deref() != Some(session.as_str())
+            {
                 return;
             }
             let Some(before) = before else {
@@ -815,9 +1009,12 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 }
                 // The watch first: the daemon answers one connection's
                 // requests in order, so earlier pages must not delay it.
-                spawn_watch(c.clone(), session.clone(), app.cursor_seq, cl.tx.clone());
+                cl.watch_shown(&c, session.clone(), app.cursor_seq);
                 if let Some(first) = app.backfill_before {
                     spawn_snapshot(c, session, Some(first), cl.tx.clone());
+                }
+                if let Action::Fetch { turn, after, token } = app.history_loaded() {
+                    cl.fetch(app, (turn, after, token));
                 }
                 return;
             };
@@ -887,16 +1084,79 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 app.link = Link::Failed(error);
             }
         }
-        Msg::Event(e) => {
+        Msg::Event(gen, e) => {
+            if gen != cl.watch_gen {
+                return;
+            }
             if let Action::Fetch { turn, after, token } = app.apply_event(&e) {
                 cl.fetch(app, (turn, after, token));
             }
         }
+        // A stop concerns the daemon, whichever watch told it.
         Msg::Stopping(n) => {
             cl.stop_seen = true;
             app.link = Link::Stopping { running: n };
         }
-        Msg::WatchEnded(reason) => {
+        Msg::WatchId(gen, c, id) => {
+            let current = cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c));
+            if gen == cl.watch_gen && current {
+                cl.watch_id = Some(id);
+            } else if current {
+                // Ended before its id was known.
+                tokio::spawn(async move { c.unwatch(id).await });
+            }
+        }
+        Msg::WatchEnded(gen, _) if gen != cl.watch_gen => {}
+        Msg::Sessions {
+            conn: c,
+            after,
+            result,
+        } => {
+            if !cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
+                return;
+            }
+            match result {
+                Ok(Response::Sessions {
+                    high_water,
+                    sessions,
+                    more,
+                }) => {
+                    let last = sessions.last().map(|s| s.order);
+                    app.workspace.update(high_water, sessions);
+                    if after.is_none() {
+                        // Changes after the first page's read follow live.
+                        spawn_sessions_watch(c.clone(), high_water, cl.tx.clone());
+                    }
+                    match last.filter(|_| more) {
+                        Some(last) => spawn_sessions(c, Some(last), cl.tx.clone()),
+                        None => app.workspace.loaded = true,
+                    }
+                }
+                Ok(Response::Error { message, .. }) => app.notify(
+                    format!("The session list could not be loaded: {message}"),
+                    NoticeKind::Transient,
+                ),
+                _ => {}
+            }
+        }
+        Msg::SessionsChanged(c, high_water, sessions) => {
+            if cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
+                app.workspace.update(high_water, sessions);
+            }
+        }
+        Msg::NewSession(result) => {
+            cl.opening_new = false;
+            match result {
+                Ok(Response::Session { session, .. }) => cl.switch(app, &session, false),
+                Ok(Response::Error { message, .. }) => {
+                    app.notify(format!("No new session: {message}"), NoticeKind::Transient)
+                }
+                Err(e) => app.notify(format!("No new session: {e}"), NoticeKind::Transient),
+                Ok(_) => {}
+            }
+        }
+        Msg::SeenFailed(session, through) => app.seen_failed(&session, through),
+        Msg::WatchEnded(_, reason) => {
             cl.conn = None;
             if cl.stop_seen {
                 // The daemon finished draining; do not start a new one.
@@ -921,12 +1181,12 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 // (busy, too large, invalid inputs): give it back.
                 Ok(Response::Error { code, message }) if code != "storage" => {
                     cl.unacked = None;
-                    cl.give_back(app, u.text, message, NoticeKind::Transient);
+                    cl.give_back(app, &u.session, u.text, message, NoticeKind::Transient);
                 }
                 // Never left this process: give it back as well.
                 Err(RequestError::NotSent(message)) => {
                     cl.unacked = None;
-                    cl.give_back(app, u.text, message, NoticeKind::Sticky);
+                    cl.give_back(app, &u.session, u.text, message, NoticeKind::Sticky);
                 }
                 // Storage trouble or a lost answer: the outcome is unknown.
                 // Ask on this connection soon; reconnecting asks too.
@@ -960,6 +1220,7 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     cl.unacked = None;
                     cl.give_back(
                         app,
+                        &u.session,
                         u.text,
                         "the daemon never received your prompt; press Enter to send it again"
                             .into(),

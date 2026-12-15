@@ -11,7 +11,9 @@ use crate::store::Event;
 /// 2: running replies are identified as {session, turn, attempt}; stop
 /// refuses new attachments; `cancel` without a session cancels everything.
 /// 3: `snapshot` and `trace` requests and watch filters (Inspector).
-pub const PROTOCOL: u32 = 3;
+/// 4: `sessions`, `watch_sessions`, `seen` and `unwatch` requests, `open`
+/// of a new session (Workspace and attention).
+pub const PROTOCOL: u32 = 4;
 /// Upper bound for one message; larger values are paged by later stories.
 pub const MAX_LINE: u64 = 4 << 20;
 
@@ -22,10 +24,13 @@ pub enum Request {
         protocol: u32,
         build: String,
     },
-    /// Open a session; without an id, the most recent one (created if none).
+    /// Open a session; without an id, the most recent one (created if none);
+    /// with `new`, always a new one.
     Open {
         #[serde(default)]
         session: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        new: bool,
     },
     Submit {
         command_id: String,
@@ -70,6 +75,28 @@ pub enum Request {
         after: i64,
         #[serde(default)]
         filter: WatchFilter,
+    },
+    /// End a watch this connection started, named by the id of the request
+    /// that started it.
+    Unwatch {
+        watch: u64,
+    },
+    /// A page of session summaries in creation order, after the session with
+    /// `order` `after` (exclusive), consistent with the high-water seq it
+    /// carries.
+    Sessions {
+        #[serde(default)]
+        after: Option<i64>,
+    },
+    /// Summaries of the sessions that change after seq `after`, as their
+    /// changes commit.
+    WatchSessions {
+        after: i64,
+    },
+    /// The user has seen the session's answers through seq `through`.
+    Seen {
+        session: String,
+        through: i64,
     },
     Status,
     Stop,
@@ -133,6 +160,14 @@ pub enum Response {
     Stopping {
         running: Vec<RunningTurn>,
     },
+    /// A page of session summaries; when `more`, ask again after the last
+    /// `order` here. On a sessions watch: the sessions that changed.
+    Sessions {
+        high_water: i64,
+        sessions: Vec<SessionSummary>,
+        #[serde(default)]
+        more: bool,
+    },
     /// Sent on a watch that ended; the client should reconnect.
     WatchEnded {
         reason: String,
@@ -193,6 +228,49 @@ pub struct TurnSummary {
     /// Earlier attempts left out of `superseded` for the same reason.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cut_attempts: usize,
+}
+
+/// What the Workspace shows of one session, and its attention state. Texts
+/// are bounded excerpts, unescaped: clients escape them for the terminal.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SessionSummary {
+    pub session: String,
+    /// Creation order, stable for the life of the session.
+    pub order: i64,
+    pub created_ms: i64,
+    /// The start of the first prompt.
+    pub title: String,
+    pub turns: i64,
+    /// The latest turn's status: admitted, running, done, failed, cancelled
+    /// or interrupted; `new` before the first turn.
+    pub status: String,
+    /// The start of the latest prompt and the end of the latest answer.
+    #[serde(default)]
+    pub last_prompt: String,
+    #[serde(default)]
+    pub last_reply: String,
+    /// Seq of the newest settled answer, and how far the user has seen.
+    pub answer_seq: i64,
+    pub seen_through: i64,
+    /// Why the session waits for the user (its latest turn failed or was
+    /// interrupted). Reading alone never clears it; a new attempt does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_you: Option<String>,
+}
+
+impl SessionSummary {
+    /// An answer settled that the user has not seen.
+    pub fn unread(&self) -> bool {
+        self.answer_seq > self.seen_through
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.status.as_str(), "admitted" | "running")
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &usize) -> bool {
