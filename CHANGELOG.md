@@ -18,6 +18,7 @@ You can now try:
 
 The client now attaches with turn summaries and loads a turn's full trace only when you open it in the Inspector.
 A client that stops reading is disconnected instead of buffered without bound; on reconnect it continues after the last event it received.
+The protocol is now version 3; a daemon from S1 refuses an S2 client with a message to stop it first, and the reverse.
 
 ### S1 - Leave a reply running
 
@@ -28,6 +29,9 @@ You can now try:
 - Quit with Ctrl+Q halfway through a reply, run `smiddy` again and find the reply still streaming or finished. The daemon keeps working without a client.
 - Cancel a running reply with Ctrl+C. If the daemon dies mid-reply, the reply shows as interrupted with its text so far; Ctrl+R retries it as one new attempt.
 - Edit `$SMIDDY_HOME/prompts/system.md` or `config.json`; the next reply uses the change, a running one does not.
-- `smiddy status` and `smiddy stop` to see or stop the daemon.
+- Paste multi-line text without it sending. Quitting with unsent text asks for a second Ctrl+Q, since drafts are not kept.
+- `smiddy status`, `smiddy stop` and `smiddy cancel` to see, stop or cancel the daemon's work; stop lets running replies finish, shows that in attached clients, and turns new clients away until it has stopped.
+
+Not in S1: drafts kept across quitting, and migrating event logs from pre-release builds (they are refused unchanged).
 
 Every streamed chunk is recorded in an append-only SQLite event log at `$SMIDDY_HOME/data/events.sqlite`.

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 const T: Duration = Duration::from_secs(20);
 
 fn run_turns(home: &Home, prompts: &[&str]) -> String {
-    let _d = home.start_daemon();
+    let mut d = home.start_daemon();
     let mut c = Client::connect(home);
     let s = c.open();
     for (i, p) in prompts.iter().enumerate() {
@@ -23,10 +23,11 @@ fn run_turns(home: &Home, prompts: &[&str]) -> String {
         c.watch_until(&s, seq, T, is_terminal);
         c = Client::connect(home);
     }
-    let pid = home.daemon_pid().unwrap();
-    home.command().arg("stop").output().unwrap();
+    let out = home.output_within(home.command_with("stop"), T);
+    assert!(out.status.success());
     let deadline = Instant::now() + T;
-    while alive(pid) && Instant::now() < deadline {
+    while d.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
         std::thread::sleep(Duration::from_millis(10));
     }
     s
@@ -186,4 +187,29 @@ fn unsupported_versions_and_redaction_gaps_fail_exact_replay() {
     let (out, text) = replay(&home, &["--speed", "10"]);
     assert_eq!(out.status.code(), Some(2), "{text}");
     assert!(text.contains("redaction gap"), "{text}");
+}
+
+#[test]
+fn split_oversized_deltas_and_provider_errors_replay_exactly() {
+    let fixture = FixtureProvider::start().unwrap();
+    // A 200 KiB delta and many control characters are split into bounded
+    // chunks when recorded; replay re-sends them chunk by chunk.
+    for prompt in ["big #big=204800", "controls #ctl=20000"] {
+        let home = Home::with_fixture(&fixture);
+        run_turns(&home, &[prompt]);
+        let (out, text) = replay(&home, &["--speed", "10"]);
+        assert!(out.status.success(), "{prompt}: {text}");
+        assert!(text.contains("terminal: attempt.settled"), "{text}");
+    }
+    // An in-stream provider error ends the attempt failed with its prefix
+    // kept and no error text recorded; replay ends at the prefix.
+    let home = Home::with_fixture(&fixture);
+    run_turns(&home, &["err #autherror"]);
+    let (out, text) = replay(&home, &["--speed", "10"]);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("recorded attempt.failed, expected attempt.interrupted"),
+        "{text}"
+    );
+    assert!(!text.contains(SENTINEL), "{text}");
 }

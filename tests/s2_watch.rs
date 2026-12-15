@@ -209,7 +209,7 @@ fn a_slow_client_is_disconnected_and_loses_no_committed_event() {
     let home = Home::with_fixture(&fixture);
     let mut cmd = home.command();
     cmd.arg("daemon")
-        .env("SMIDDY_TEST_SLOW_CLIENT_MS", "300")
+        .env("SMIDDY_TEST_HOOKS", "slow_client_ms=300")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(home.path.join("dlog")).unwrap());
@@ -222,7 +222,7 @@ fn a_slow_client_is_disconnected_and_loses_no_committed_event() {
     writeln!(
         slow,
         "{}",
-        json!({"id": 1, "type": "hello", "protocol": 1, "build": "t"})
+        json!({"id": 1, "type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "t"})
     )
     .unwrap();
     writeln!(
@@ -301,4 +301,26 @@ fn trace_pages_are_fetched_per_turn_and_bounded() {
         json!({"type": "trace", "session": s, "turn": 2, "after": small[2]["seq"], "limit": 3}),
     );
     assert_eq!(next["events"][0]["seq"], evs[3]["seq"]);
+}
+
+#[test]
+fn a_failed_scan_ends_a_filtered_watch_explicitly() {
+    let home = Home::new();
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "watch_error_at=2")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    let id = c.send(json!({"type": "watch", "session": s, "after": 0, "filter": "summary"}));
+    let deadline = Instant::now() + T;
+    loop {
+        assert!(Instant::now() < deadline, "the watch never ended");
+        let r = c.read();
+        if r["re"] == json!(id) && r["type"] == "watch_ended" {
+            assert!(r["reason"].as_str().unwrap().contains("event log"), "{r}");
+            break;
+        }
+    }
+    // The client reconnects from its cursor; a new watch works.
+    let mut again = Client::connect(&home);
+    let snap = again.call(json!({"type": "snapshot", "session": s}));
+    assert_eq!(snap["type"], "snapshot", "{snap}");
 }

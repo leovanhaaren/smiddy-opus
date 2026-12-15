@@ -68,6 +68,20 @@ impl Paths {
         }
     }
 
+    /// Check an existing layout without creating anything, before a client
+    /// trusts a socket it finds. `Ok(false)` when the run directory is absent.
+    pub fn check_existing(&self) -> Result<bool, String> {
+        check_socket_len(&self.socket)?;
+        match fs::symlink_metadata(&self.run) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("cannot inspect {}: {e}", self.run.display())),
+            Ok(_) => {}
+        }
+        check_dir(&self.home, false)?;
+        check_dir(&self.run, true)?;
+        Ok(true)
+    }
+
     /// Create missing directories owner-only and refuse unsafe existing ones.
     pub fn prepare(&self) -> Result<(), String> {
         check_socket_len(&self.socket)?;
@@ -153,33 +167,129 @@ pub fn socket_state(socket: &Path) -> Result<SocketState, String> {
     match fs::symlink_metadata(socket) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SocketState::Absent),
         Err(e) => Err(format!("cannot inspect {}: {e}", socket.display())),
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(format!(
-                    "refusing {}: exists but is not a socket",
-                    socket.display()
-                ));
-            }
-            if meta.uid() != euid() {
-                return Err(format!(
-                    "refusing {}: socket owned by another user",
-                    socket.display()
-                ));
-            }
-            Ok(SocketState::OwnedSocket)
-        }
+        Ok(meta) => judge_socket(socket, meta.file_type().is_socket(), meta.uid(), euid()),
     }
 }
 
-/// `secrets.json` must be a regular owner-only file.
-pub fn check_secret_file(path: &Path) -> Result<(), String> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if !meta.is_file() || meta.uid() != euid() || meta.permissions().mode() & 0o077 != 0 {
+/// The ownership decision on its own, so it can be tested for another uid
+/// without creating another user's socket.
+pub fn judge_socket(
+    socket: &Path,
+    is_socket: bool,
+    owner: u32,
+    me: u32,
+) -> Result<SocketState, String> {
+    if !is_socket {
         return Err(format!(
+            "refusing {}: exists but is not a socket",
+            socket.display()
+        ));
+    }
+    if owner != me {
+        return Err(format!(
+            "refusing {}: socket owned by another user",
+            socket.display()
+        ));
+    }
+    Ok(SocketState::OwnedSocket)
+}
+
+/// Whether a connected peer may be trusted: it must run as this user.
+pub fn peer_allowed(peer_uid: u32, me: u32) -> bool {
+    peer_uid == me
+}
+
+/// Read `secrets.json`: opened without following links, then checked on the
+/// opened descriptor (regular, owned by us, mode 600), so a file swapped in
+/// after the check is never read.
+pub fn read_secret_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let refuse = || {
+        format!(
             "refusing {}: it must be a regular file you own with mode 600",
+            path.display()
+        )
+    };
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => refuse(),
+            _ => format!("cannot read {}: {e}", path.display()),
+        })?;
+    let meta = f.metadata().map_err(|_| refuse())?;
+    if !meta.is_file() || meta.uid() != euid() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(refuse());
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text)
+        .map_err(|_| format!("cannot read {}", path.display()))?;
+    Ok(text)
+}
+
+/// Open a private file for writing without following links, refusing
+/// anything but a regular file we own. `truncate` replaces the contents
+/// (only after the checks), otherwise writes append.
+pub fn open_private(path: &Path, truncate: bool) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = fs::OpenOptions::new();
+    o.create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    if truncate {
+        o.write(true);
+    } else {
+        o.append(true);
+    }
+    let f = o.open(path).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) => format!("refusing {}: it is a symlink", path.display()),
+        _ => format!("cannot open {}: {e}", path.display()),
+    })?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.uid() != euid() {
+        return Err(format!(
+            "refusing {}: not a regular file you own",
             path.display()
         ));
     }
-    Ok(())
+    if meta.permissions().mode() & 0o077 != 0 {
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {}: {e}", path.display()))?;
+    }
+    if truncate {
+        f.set_len(0)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(f)
+}
+
+/// Device and inode of a path, without following links.
+pub fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sockets_and_peers_of_other_users_are_refused() {
+        let p = Path::new("/x/run/smiddy.sock");
+        assert_eq!(
+            judge_socket(p, true, 501, 501),
+            Ok(SocketState::OwnedSocket)
+        );
+        let err = judge_socket(p, true, 0, 501).unwrap_err();
+        assert!(err.contains("another user"), "{err}");
+        assert!(judge_socket(p, false, 501, 501)
+            .unwrap_err()
+            .contains("not a socket"));
+        assert!(peer_allowed(501, 501));
+        assert!(!peer_allowed(0, 501));
+        assert!(!peer_allowed(502, 501));
+    }
 }

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
@@ -15,11 +15,14 @@ use tokio::sync::{mpsc, oneshot};
 use crate::ids::BUILD;
 use crate::paths::{socket_state, Paths};
 use crate::protocol::{
-    read_line, write_json, Request, RequestEnvelope, Response, ResponseEnvelope, PROTOCOL,
+    encode, read_line, Request, RequestEnvelope, Response, ResponseEnvelope, PROTOCOL,
 };
 
 /// How long a client waits for a freshly started daemon to answer.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one connection and hello may take before the listener counts
+/// as unresponsive.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
 type Watches = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Response>>>>;
@@ -32,6 +35,22 @@ pub struct Conn {
     pub daemon_build: String,
     pub daemon_pid: u32,
     closed: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+pub enum RequestError {
+    /// Refused locally; the daemon never saw it.
+    NotSent(String),
+    /// Written (or partly written) and no answer came back.
+    Uncertain(String),
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::NotSent(m) | RequestError::Uncertain(m) => write!(f, "{m}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -51,12 +70,37 @@ impl std::fmt::Display for ConnectError {
 }
 
 impl Conn {
-    /// Connect and complete the versioned hello.
+    /// Connect and complete the versioned hello within `HELLO_TIMEOUT`.
     pub async fn connect(paths: &Paths) -> Result<Conn, ConnectError> {
+        match tokio::time::timeout(HELLO_TIMEOUT, Self::connect_inner(paths)).await {
+            Ok(r) => r,
+            Err(_) => Err(ConnectError::Fatal(format!(
+                "something listens on {} but does not answer; check `ps` for a stuck smiddy daemon",
+                paths.socket.display()
+            ))),
+        }
+    }
+
+    async fn connect_inner(paths: &Paths) -> Result<Conn, ConnectError> {
+        // Check the directories every time, not only when starting a daemon.
+        if !paths.check_existing().map_err(ConnectError::Fatal)? {
+            return Err(ConnectError::Unreachable(
+                "no daemon has run here yet".into(),
+            ));
+        }
         socket_state(&paths.socket).map_err(ConnectError::Fatal)?;
         let stream = UnixStream::connect(&paths.socket)
             .await
             .map_err(|e| ConnectError::Unreachable(e.to_string()))?;
+        match stream.peer_cred() {
+            Ok(c) if crate::paths::peer_allowed(c.uid(), crate::paths::euid()) => {}
+            _ => {
+                return Err(ConnectError::Fatal(format!(
+                    "refusing {}: the listening process belongs to another user",
+                    paths.socket.display()
+                )))
+            }
+        }
         let (r, w) = stream.into_split();
         let pending: Pending = Arc::default();
         let watches: Watches = Arc::default();
@@ -108,23 +152,32 @@ impl Conn {
                 conn.daemon_pid = pid;
                 Ok(conn)
             }
-            Response::Hello { protocol, .. } => Err(ConnectError::Fatal(format!(
-                "the running daemon speaks protocol {protocol}, this client {PROTOCOL}; stop it with `smiddy stop` and start again"
+            Response::Hello { protocol, pid, .. } => Err(ConnectError::Fatal(format!(
+                "the running daemon (pid {pid}) speaks protocol {protocol}, this client {PROTOCOL}; stop it with the smiddy build that started it, or `kill {pid}`, then start again"
             ))),
             Response::Error { message, .. } => Err(ConnectError::Fatal(format!(
-                "the running daemon refused this client: {message}; stop it with `smiddy stop` and start again"
+                "the running daemon refused this client: {message}; stop it with the smiddy build that started it (see logs/daemon.log for its pid), then start again"
             ))),
             other => Err(ConnectError::Fatal(format!("unexpected hello reply: {other:?}"))),
         }
     }
 
     pub async fn request(&self, body: Request) -> Result<Response, String> {
+        self.request_checked(body).await.map_err(|e| e.to_string())
+    }
+
+    /// Like `request`, but tells a request that never left this process
+    /// (`NotSent`) from one whose outcome is unknown (`Uncertain`).
+    pub async fn request_checked(&self, body: Request) -> Result<Response, RequestError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
-        self.send(id, body).await?;
+        if let Err(e) = self.send(id, body).await {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e);
+        }
         rx.await
-            .map_err(|_| "the daemon connection closed".to_string())
+            .map_err(|_| RequestError::Uncertain("the daemon connection closed".into()))
     }
 
     /// Subscribe to committed events of a session after `after`.
@@ -136,23 +189,35 @@ impl Conn {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         self.watches.lock().unwrap().insert(id, tx);
-        self.send(
-            id,
-            Request::Watch {
-                session,
-                after,
-                filter: crate::protocol::WatchFilter::All,
-            },
-        )
-        .await?;
+        if let Err(e) = self
+            .send(
+                id,
+                Request::Watch {
+                    session,
+                    after,
+                    filter: crate::protocol::WatchFilter::All,
+                },
+            )
+            .await
+        {
+            self.watches.lock().unwrap().remove(&id);
+            return Err(e.to_string());
+        }
         Ok(rx)
     }
 
-    async fn send(&self, id: u64, body: Request) -> Result<(), String> {
+    async fn send(&self, id: u64, body: Request) -> Result<(), RequestError> {
+        // Encode first: a message too large for the protocol is refused here
+        // and nothing reaches the daemon.
+        let line = encode(&RequestEnvelope { id, body })
+            .map_err(|e| RequestError::NotSent(format!("cannot send: {e}")))?;
         let mut w = self.writer.lock().await;
-        write_json(&mut *w, &RequestEnvelope { id, body })
+        w.write_all(&line)
             .await
-            .map_err(|e| format!("cannot reach the daemon: {e}"))
+            .map_err(|e| RequestError::Uncertain(format!("cannot reach the daemon: {e}")))?;
+        w.flush()
+            .await
+            .map_err(|e| RequestError::Uncertain(format!("cannot reach the daemon: {e}")))
     }
 
     /// Resolves when the daemon side of the connection closes.
@@ -164,11 +229,7 @@ impl Conn {
 /// Start `smiddy daemon` detached from this terminal and process group.
 pub fn spawn_daemon(paths: &Paths) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find own executable: {e}"))?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.daemon_log)
-        .map_err(|e| format!("cannot open daemon log: {e}"))?;
+    let log = crate::paths::open_private(&paths.daemon_log, false)?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
         .env("SMIDDY_HOME", &paths.home)

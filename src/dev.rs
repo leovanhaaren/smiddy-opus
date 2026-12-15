@@ -10,7 +10,15 @@
 //! Directives in the last user message change one reply:
 //! `#words=N`, `#delay=MS` (between words), `#pad=BYTES` (pad each word),
 //! `#status=CODE`, `#hang` (stop sending after the first words),
-//! `#truncate` (close before `[DONE]`), `#nousage` (omit usage).
+//! `#truncate` (close before `[DONE]`), `#nousage` (omit usage),
+//! `#linger` (keep the connection open after `[DONE]`),
+//! `#autherror` (HTTP 200, then an in-stream error echoing the bearer token),
+//! `#big=BYTES` (one text delta of that many bytes),
+//! `#groups=A.B.C` with `#gap=MS`: send the words in bursts of A, B, C
+//! pieces written in one go, pausing MS between bursts.
+//!
+//! The server records requests (headers included) only when built with
+//! `start` for tests; the standalone command keeps nothing.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -56,6 +64,7 @@ impl RecordedRequest {
 pub struct FixtureProvider {
     pub base_url: String,
     pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    record: bool,
     stop: Arc<AtomicBool>,
     addr: std::net::SocketAddr,
 }
@@ -64,6 +73,8 @@ pub struct FixtureProvider {
 pub struct FixtureDefaults {
     pub words: usize,
     pub delay_ms: u64,
+    /// Keep received requests for inspection (tests only).
+    pub record: bool,
 }
 
 impl Default for FixtureDefaults {
@@ -71,6 +82,7 @@ impl Default for FixtureDefaults {
         FixtureDefaults {
             words: 12,
             delay_ms: 5,
+            record: true,
         }
     }
 }
@@ -104,12 +116,14 @@ impl FixtureProvider {
         Ok(FixtureProvider {
             base_url: format!("http://{addr}/v1"),
             requests,
+            record: defaults.record,
             stop,
             addr,
         })
     }
 
     pub fn requests(&self) -> Vec<RecordedRequest> {
+        assert!(self.record, "this fixture does not record requests");
         self.requests.lock().unwrap().clone()
     }
 
@@ -203,9 +217,12 @@ fn serve(
         headers,
         body,
     };
-    requests.lock().unwrap().push(req.clone());
+    if defaults.record {
+        requests.lock().unwrap().push(req.clone());
+    }
     let mut out = conn;
     let user = req.last_user();
+    let bearer = req.header("authorization").unwrap_or("").to_string();
 
     if let Some(code) = directive(&user, "status") {
         let msg = json!({"error": {"code": code, "message": "fixture refused the request"}});
@@ -256,6 +273,92 @@ fn serve(
         .as_bytes(),
     )?;
     out.flush()?;
+    if directive(&user, "autherror").is_some() {
+        out.write_all(frame(json!({"content": "Hel"}), Value::Null, None).as_bytes())?;
+        // `#autherror=code` puts the token in the code field instead.
+        let token = bearer
+            .strip_prefix("Bearer ")
+            .unwrap_or(&bearer)
+            .to_string();
+        let err = if directive(&user, "autherror").as_deref() == Some("code") {
+            json!({"error": {"code": token, "message": "bad key"}})
+        } else {
+            json!({"error": {"code": 401, "message": format!("Invalid credentials: {bearer}")}})
+        };
+        out.write_all(format!("data: {err}\n\ndata: [DONE]\n\n").as_bytes())?;
+        out.flush()?;
+        return Ok(());
+    }
+    if let Some(n) = directive(&user, "big").and_then(|v| v.parse::<usize>().ok()) {
+        // Exactly n bytes, multi-byte characters included.
+        let mut text = String::with_capacity(n);
+        for c in "\u{e9}xyz".chars().cycle() {
+            if text.len() + c.len_utf8() > n {
+                break;
+            }
+            text.push(c);
+        }
+        while text.len() < n {
+            text.push('x');
+        }
+        out.write_all(frame(json!({"content": text}), Value::Null, None).as_bytes())?;
+        out.write_all(frame(json!({"content": ""}), json!("stop"), None).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if let Some(n) = directive(&user, "ctl").and_then(|v| v.parse::<usize>().ok()) {
+        // n control characters (U+0001), sent as 4 KiB deltas.
+        let text = "\u{1}".repeat(n);
+        for piece in text.as_bytes().chunks(4096) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            out.write_all(frame(json!({"content": piece}), Value::Null, None).as_bytes())?;
+        }
+        out.write_all(frame(json!({}), json!("stop"), None).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if let Some(n) = directive(&user, "bigcomment").and_then(|v| v.parse::<usize>().ok()) {
+        out.write_all(format!(": {}\n\n", "c".repeat(n)).as_bytes())?;
+        out.write_all(frame(json!({"content": "after"}), json!("stop"), None).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if let Some(n) = directive(&user, "bigusage").and_then(|v| v.parse::<usize>().ok()) {
+        let usage = json!({"prompt_tokens": 1, "note": "u".repeat(n)});
+        out.write_all(frame(json!({"content": "x"}), json!("stop"), Some(usage)).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if let Some(spec) = directive(&user, "groups") {
+        let gap = Duration::from_millis(
+            directive(&user, "gap")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(100),
+        );
+        let mut n = 0;
+        for size in spec.split('.').filter_map(|v| v.parse::<usize>().ok()) {
+            let mut burst = String::new();
+            for _ in 0..size {
+                n += 1;
+                burst.push_str(&frame(
+                    json!({"content": format!("g{n} ")}),
+                    Value::Null,
+                    None,
+                ));
+            }
+            out.write_all(burst.as_bytes())?;
+            out.flush()?;
+            std::thread::sleep(gap);
+        }
+        out.write_all(frame(json!({"content": ""}), json!("stop"), None).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
     let pad = directive(&user, "pad")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
@@ -297,12 +400,21 @@ fn serve(
     out.write_all(frame(empty, json!("stop"), usage).as_bytes())?;
     out.write_all(b"data: [DONE]\n\n")?;
     out.flush()?;
+    if directive(&user, "linger").is_some() {
+        // A provider that never closes after the terminal marker.
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     Ok(())
 }
 
 /// Serve the fixture provider until the process is stopped.
 pub fn run_fixture_provider(args: &[String]) -> Result<(), String> {
-    let mut defaults = FixtureDefaults::default();
+    let mut defaults = FixtureDefaults {
+        record: false,
+        ..FixtureDefaults::default()
+    };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let n: u64 = it

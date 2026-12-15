@@ -14,7 +14,7 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const T: Duration = Duration::from_secs(30);
 
@@ -54,30 +54,49 @@ fn parse() -> Opts {
     o
 }
 
-fn rss_kib(pid: i32) -> Option<u64> {
+/// Resident memory of a running process; a failed measurement aborts the
+/// bench rather than recording zero.
+fn rss_kib(pid: i32) -> u64 {
     let out = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        .expect("run ps");
+    assert!(out.status.success(), "ps failed for pid {pid}");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("cannot measure RSS of pid {pid}"))
 }
 
-/// CPU seconds (user+system) of a process, from `ps -o time=`.
-fn cpu_secs(pid: i32) -> Option<f64> {
+/// CPU seconds (user+system) of a process, from `ps -o time=`, with the raw
+/// text it was parsed from.
+fn cpu_secs(pid: i32) -> (f64, String) {
     let out = std::process::Command::new("ps")
         .args(["-o", "time=", "-p", &pid.to_string()])
         .output()
-        .ok()?;
+        .expect("run ps");
+    assert!(out.status.success(), "ps failed for pid {pid}");
     let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(!t.is_empty(), "cannot measure CPU of pid {pid}");
     let mut secs = 0.0;
     for part in t.split(':') {
-        secs = secs * 60.0 + part.replace('-', "").parse::<f64>().ok()?;
+        secs = secs * 60.0
+            + part
+                .replace('-', "")
+                .parse::<f64>()
+                .unwrap_or_else(|_| panic!("unexpected ps time {t:?}"));
     }
-    Some(secs)
+    (secs, t)
 }
 
+/// Size of a file; a file that does not exist is 0 (a checkpointed WAL is
+/// removed), any other error aborts the bench rather than recording 0.
 fn file_size(p: &std::path::Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    match std::fs::metadata(p) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("cannot measure {}: {e}", p.display()),
+    }
 }
 
 #[derive(Default)]
@@ -95,9 +114,12 @@ fn launch(home: &Home, n: usize) -> Sample {
     let editable = pty.wait_for(" prompt ", T);
     pty.type_text(&format!("bench {n} #words=3 #delay=0\r"));
     let hello = pty.wait_for("connected", T);
-    let needle = format!("You said: bench {n}.");
-    let first = pty.wait_for(&needle, T);
-    let rss = rss_kib(pty.child.id() as i32).unwrap_or(0);
+    // First text of this launch's reply. The fixture's first piece,
+    // "[system: ...] ", is the same for every turn and so already on screen
+    // with history; the marker is its second piece, "You said: bench N.",
+    // which the fixture writes right after the first, without delay.
+    let first = pty.wait_for(&format!("You said: bench {n}."), T);
+    let rss = rss_kib(pty.child.id() as i32);
     pty.wait_for_fn(T, |s| s.contains("word3.") && !s.contains("streaming"));
     assert!(pty.quit().success());
     Sample {
@@ -108,15 +130,14 @@ fn launch(home: &Home, n: usize) -> Sample {
     }
 }
 
+/// Stop the daemon with `smiddy stop` and verify nothing listens any more;
+/// a bench run that cannot establish a stopped daemon is not a
+/// stopped-daemon sample. No process is signalled.
 fn stop_daemon(home: &Home) {
-    let pid = home.daemon_pid();
-    let _ = home.command().arg("stop").output();
-    if let Some(pid) = pid {
-        let deadline = Instant::now() + T;
-        while alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
+    assert!(
+        home.stop_detached_daemon(T),
+        "the daemon did not stop on request"
+    );
 }
 
 fn stats(mut v: Vec<f64>) -> Value {
@@ -182,7 +203,7 @@ fn main() {
         for run in 0..o.runs {
             let home = Home::with_fixture(&fixture);
             if case == "long_history" {
-                let _d = home.start_daemon();
+                home.spawn_daemon_detached();
                 build_history(&home, o.history_turns);
                 stop_daemon(&home);
                 // Leave the daemon running for the attach launches below.
@@ -197,9 +218,9 @@ fn main() {
                 }
                 samples.push(launch(&home, n));
             }
-            if let Some(pid) = home.daemon_pid() {
-                daemon_rss.push(rss_kib(pid).unwrap_or(0) as f64);
-            }
+            // The pid is only read here, for `ps`; it is never signalled.
+            let pid = home.answering_pid().expect("daemon running after launches");
+            daemon_rss.push(rss_kib(pid) as f64);
             stop_daemon(&home);
             db.push(json!({
                 "db_bytes": file_size(&home.db()),
@@ -220,11 +241,16 @@ fn main() {
     // Idle CPU and steady memory of a daemon with one finished conversation.
     let home = Home::with_fixture(&fixture);
     let _ = launch(&home, 0);
-    let pid = home.daemon_pid().expect("daemon running");
+    let pid = home.answering_pid().expect("daemon running");
     let rss_before = rss_kib(pid);
-    let cpu_before = cpu_secs(pid).unwrap_or(0.0);
+    let (cpu_before, cpu_raw_before) = cpu_secs(pid);
     std::thread::sleep(Duration::from_secs(o.idle_secs));
-    let cpu_after = cpu_secs(pid).unwrap_or(0.0);
+    assert_eq!(
+        home.answering_pid(),
+        Some(pid),
+        "daemon exited during the idle window"
+    );
+    let (cpu_after, cpu_raw_after) = cpu_secs(pid);
     let rss_after = rss_kib(pid);
     report["idle"] = json!({
         "secs": o.idle_secs,
@@ -232,7 +258,8 @@ fn main() {
         "daemon_cpu_percent_of_one_core": (cpu_after - cpu_before) / o.idle_secs as f64 * 100.0,
         "daemon_rss_kib_before": rss_before,
         "daemon_rss_kib_after": rss_after,
-        "note": "ps reports CPU time in 10 ms steps",
+        "note": "CPU time as reported by ps -o time; its resolution is platform-dependent",
+        "ps_time_raw": [cpu_raw_before, cpu_raw_after],
     });
     stop_daemon(&home);
     let bin = bin();

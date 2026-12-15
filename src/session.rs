@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use crate::config::{load_inputs, resolve_credential, Config, Inputs};
 use crate::daemon::{Daemon, Route};
 use crate::ids::{new_id, now_ms, sha256_hex};
-use crate::protocol::Response;
+use crate::protocol::{Response, RunningTurn};
 use crate::providers::chat::{ChatDecoder, DecodeError, Delta, Settled};
 use crate::providers::{request_body, request_digest, send, Message};
 use crate::store::{append, Event, NewEvent};
@@ -19,11 +19,34 @@ use crate::store::{append, Event, NewEvent};
 /// Group window for `stream.frame` rows after the first visible delta.
 pub const FRAME_WINDOW: Duration = Duration::from_millis(16);
 pub const FRAME_BYTES: usize = 64 * 1024;
+/// Upper bound of a frame's serialized fields other than its chunks
+/// (`{"chunks":[],"text_start":N,"text_end":N,"closed_o":N}` with 20-digit
+/// numbers is under 100 bytes).
+const FRAME_META: usize = 128;
+/// Largest text piece one chunk may carry; bigger deltas are split at
+/// character boundaries so every frame fits the protocol limit.
+pub const CHUNK_TEXT_MAX: usize = 16 * 1024;
+/// Largest structured provider value (usage, ids, finish reasons, tool
+/// names) the log records. Larger ones fail the attempt instead of producing
+/// an event clients could not read.
+pub const FIELD_MAX: usize = 8 * 1024;
+/// Largest prompt the daemon admits, leaving room for event metadata and
+/// JSON escaping within one protocol message.
+pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
+/// How long to wait for the connection to close after `[DONE]`.
+const DRAIN_AFTER_DONE: Duration = Duration::from_secs(2);
 
 pub const ACTIVE: &str = "'admitted','running'";
 
+/// Digest of the admitted input. Each field is length-prefixed, so no two
+/// different (kind, session, payload) triples share an encoding.
 fn admission_digest(kind: &str, session: &str, payload: &str) -> String {
-    sha256_hex(format!("{kind}\0{session}\0{payload}").as_bytes())
+    let mut buf = Vec::new();
+    for field in [kind, session, payload] {
+        buf.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        buf.extend_from_slice(field.as_bytes());
+    }
+    sha256_hex(&buf)
 }
 
 fn store_revision(
@@ -103,6 +126,16 @@ pub async fn submit(
     if command_id.is_empty() || command_id.len() > 128 {
         return Response::error("invalid", "command ID must be 1-128 bytes");
     }
+    if text.len() > MAX_PROMPT_BYTES {
+        return Response::error(
+            "too_large",
+            format!(
+                "the prompt is {} KiB; the limit is {} KiB",
+                text.len() / 1024,
+                MAX_PROMPT_BYTES / 1024
+            ),
+        );
+    }
     let digest = admission_digest("submit", &session, &text);
     // A duplicate must be answered even when inputs no longer load.
     let inputs = load_inputs(&d.paths);
@@ -161,6 +194,14 @@ pub async fn submit(
                     params![cmd, digest, sess, turn, ev.seq],
                 )
                 .map_err(|e| e.to_string())?;
+                // Test hooks, consumed only by an admission actually written.
+                let hooks = crate::hooks::hooks();
+                if hooks.take_fail_admission() {
+                    return Err("test hook: admission write failed".into());
+                }
+                if hooks.take_fail_commit() {
+                    crate::store::fail_this_commit();
+                }
                 let r = Response::Admitted {
                     command_id: cmd,
                     session: sess,
@@ -237,7 +278,7 @@ pub async fn retry(d: &Arc<Daemon>, command_id: String, session: String, turn: i
                 )
                 .map_err(|e| e.to_string())?;
                 tx.execute(
-                    "UPDATE turns SET status = 'admitted', attempts = ?1 WHERE session = ?2 AND turn = ?3",
+                    "UPDATE turns SET status = 'admitted', attempts = ?1, cancel_requested = 0 WHERE session = ?2 AND turn = ?3",
                     params![attempt, sess, turn],
                 )
                 .map_err(|e| e.to_string())?;
@@ -324,13 +365,59 @@ pub fn spawn_attempt(d: Arc<Daemon>, session: String, turn: i64, attempt: i64) {
     });
 }
 
-pub fn cancel(d: &Arc<Daemon>, session: &str) -> Response {
-    match d.running.lock().unwrap().get(session) {
-        Some((_, _, tx)) => {
-            let _ = tx.send(true);
-            Response::Ok
+/// Record the cancel durably, then signal the running attempt. A daemon
+/// that dies after the acknowledgment never starts the turn again. Without
+/// a session, every running reply is cancelled. Answers with the replies it
+/// marked.
+pub async fn cancel(d: &Arc<Daemon>, session: Option<String>) -> Response {
+    let marked = d
+        .store
+        .write(move |tx| {
+            let sql = format!(
+                "SELECT session, turn, attempts FROM turns
+                 WHERE status IN ({ACTIVE}) AND (?1 IS NULL OR session = ?1)
+                 ORDER BY session, turn"
+            );
+            let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
+            let targets: Vec<RunningTurn> = stmt
+                .query_map([&session], |r| {
+                    Ok(RunningTurn {
+                        session: r.get(0)?,
+                        turn: r.get(1)?,
+                        attempt: r.get(2)?,
+                    })
+                })
+                .and_then(|rows| rows.collect())
+                .map_err(|e| e.to_string())?;
+            drop(stmt);
+            for t in &targets {
+                tx.execute(
+                    "UPDATE turns SET cancel_requested = 1 WHERE session = ?1 AND turn = ?2",
+                    params![t.session, t.turn],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok((targets, vec![]))
+        })
+        .await;
+    match marked {
+        Ok(targets) if targets.is_empty() => {
+            Response::error("idle", "nothing is running in this session")
         }
-        None => Response::error("idle", "nothing is running in this session"),
+        Ok(targets) => {
+            crate::hooks::hooks().barrier("cancel_signal").await;
+            // Signal only the attempts that were marked, never a newer one.
+            let running = d.running.lock().unwrap();
+            for target in &targets {
+                if let Some((t, a, tx)) = running.get(&target.session) {
+                    if *t == target.turn && *a == target.attempt {
+                        let _ = tx.send(true);
+                    }
+                }
+            }
+            Response::Cancelled { cancelled: targets }
+        }
+        Err(e) => Response::error("storage", e),
     }
 }
 
@@ -374,43 +461,54 @@ pub async fn run_attempt(
     attempt: i64,
     mut cancel: watch::Receiver<bool>,
 ) {
-    if *cancel.borrow() {
-        terminal(d, session, turn, attempt, Outcome::Cancelled, None).await;
-        return;
+    let delay = crate::hooks::hooks().begin_delay_ms;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     let start = match begin_attempt(d, session, turn, attempt).await {
-        Ok(s) => s,
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            // Cancelled durably before it started.
+            terminal(d, session, turn, attempt, Outcome::Cancelled, None).await;
+            return;
+        }
         Err(e) => {
-            crate::ids::log_line(&format!("cannot start attempt: {e}"));
+            // The turn stays admitted in the log; refuse new work rather
+            // than leave an active turn nothing will run.
+            d.store.set_fault(&format!("cannot start attempt: {e}"));
             return;
         }
     };
     let mut frames = FrameBuffer::new(d, session, turn, attempt, start.started);
-    let outcome = stream(d, &start, &mut frames, &mut cancel).await;
+    let mut outcome = stream(d, &start, &mut frames, &mut cancel).await;
     if let Err(e) = frames.flush().await {
-        crate::ids::log_line(&format!("cannot record stream frame: {e}"));
+        outcome = Outcome::Failed(format!("cannot record the stream: {e}"));
     }
     terminal(d, session, turn, attempt, outcome, Some(start.started)).await;
 }
 
 /// Commit the attempt and its full request inputs before any HTTP.
+/// `Ok(None)` when a durable cancel arrived first.
 async fn begin_attempt(
     d: &Arc<Daemon>,
     session: &str,
     turn: i64,
     attempt: i64,
-) -> Result<Start, String> {
+) -> Result<Option<Start>, String> {
     let sess = session.to_string();
-    let (config, body) = d
+    let started = d
         .store
         .write(move |tx| {
-            let (text, system_rev, config_rev): (String, String, String) = tx
+            let (text, system_rev, config_rev, cancel): (String, String, String, bool) = tx
                 .query_row(
-                    "SELECT text, system_rev, config_rev FROM turns WHERE session = ?1 AND turn = ?2 AND status = 'admitted' AND attempts = ?3",
+                    "SELECT text, system_rev, config_rev, cancel_requested FROM turns WHERE session = ?1 AND turn = ?2 AND status = 'admitted' AND attempts = ?3",
                     params![sess, turn, attempt],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .map_err(|e| format!("turn is not waiting to start: {e}"))?;
+            if cancel {
+                return Ok((None, vec![]));
+            }
             let rev = |id: &str| -> Result<String, String> {
                 tx.query_row("SELECT content FROM revisions WHERE id = ?1", [id], |r| r.get(0))
                     .map_err(|e| format!("missing pinned revision {id}: {e}"))
@@ -471,14 +569,14 @@ async fn begin_attempt(
                 params![sess, turn],
             )
             .map_err(|e| e.to_string())?;
-            Ok(((config, body), vec![ev]))
+            Ok((Some((config, body)), vec![ev]))
         })
         .await?;
-    Ok(Start {
+    Ok(started.map(|(config, body)| Start {
         config,
         body,
         started: Instant::now(),
-    })
+    }))
 }
 
 async fn stream(
@@ -514,8 +612,14 @@ async fn stream(
     };
     let simulated = matches!(resp, Body::Sim(_));
     let mut decoder = ChatDecoder::new();
+    // After `[DONE]` only the end of the body may follow; a provider that
+    // keeps the connection open must not keep the session busy.
+    let mut drain_until: Option<tokio::time::Instant> = None;
     loop {
-        let deadline = frames.deadline();
+        let deadline = match (frames.deadline(), drain_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let chunk = tokio::select! {
             c = resp.chunk() => c,
             _ = cancelled(cancel) => return Outcome::Cancelled,
@@ -523,33 +627,43 @@ async fn stream(
                 if let Err(e) = frames.flush().await {
                     return Outcome::Failed(e);
                 }
+                if drain_until.is_some_and(|t| tokio::time::Instant::now() >= t) {
+                    return settle(decoder, simulated);
+                }
                 continue;
             }
         };
         match chunk {
-            Ok(Some(bytes)) => match decoder.push(&bytes) {
-                Ok(deltas) => {
-                    for delta in deltas {
-                        if let Err(e) = frames.push(delta).await {
-                            return Outcome::Failed(e);
-                        }
+            Ok(Some(bytes)) => {
+                let pushed = decoder.push(&bytes);
+                // Record what decoded before any error, then fail.
+                for delta in pushed.deltas {
+                    if let Err(e) = frames.push(delta).await {
+                        return Outcome::Failed(e);
                     }
                 }
-                Err(e) => return Outcome::Failed(e.to_string()),
-            },
-            Ok(None) => {
-                return match decoder.finish() {
-                    Ok(s) => Outcome::Settled(s),
-                    // A recording that stops early is a daemon that stopped,
-                    // not a provider that failed.
-                    Err(DecodeError::Truncated) if simulated => {
-                        Outcome::Interrupted("the recording ends before the stream finished".into())
-                    }
-                    Err(e) => Outcome::Failed(e.to_string()),
-                };
+                if let Some(e) = pushed.error {
+                    return Outcome::Failed(e.to_string());
+                }
+                if decoder.is_done() && drain_until.is_none() {
+                    drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_DONE);
+                }
             }
+            Ok(None) => return settle(decoder, simulated),
             Err(e) => return Outcome::Failed(e),
         }
+    }
+}
+
+fn settle(decoder: ChatDecoder, simulated: bool) -> Outcome {
+    match decoder.finish() {
+        Ok(s) => Outcome::Settled(s),
+        // A recording that stops early is a daemon that stopped, not a
+        // provider that failed.
+        Err(DecodeError::Truncated) if simulated => {
+            Outcome::Interrupted("the recording ends before the stream finished".into())
+        }
+        Err(e) => Outcome::Failed(e.to_string()),
     }
 }
 
@@ -608,12 +722,60 @@ impl<'a> FrameBuffer<'a> {
     }
 
     async fn push(&mut self, delta: Delta) -> Result<(), String> {
-        let o = self.started.elapsed().as_millis() as i64;
-        let (chunk, visible, barrier) = match delta {
-            Delta::Text(t) => {
-                self.text_offset += t.len();
-                (json!({"o": o, "k": "text", "t": t}), true, false)
+        // Split large text by its encoded size (JSON escapes included), so
+        // no chunk is larger than CHUNK_TEXT_MAX once recorded and a frame
+        // stays within FRAME_BYTES.
+        match delta {
+            Delta::Text(t) if escaped_len(&t) > CHUNK_TEXT_MAX => {
+                for piece in split_escaped(&t, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::Text(piece.to_string())).await?;
+                }
+                Ok(())
             }
+            Delta::Reasoning(t) if escaped_len(&t) > CHUNK_TEXT_MAX => {
+                for piece in split_escaped(&t, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::Reasoning(piece.to_string())).await?;
+                }
+                Ok(())
+            }
+            Delta::Comment(t) if escaped_len(&t) > CHUNK_TEXT_MAX => {
+                for piece in split_escaped(&t, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::Comment(piece.to_string())).await?;
+                }
+                Ok(())
+            }
+            Delta::ToolCall {
+                index,
+                id,
+                name,
+                arguments,
+            } if escaped_len(&arguments) > CHUNK_TEXT_MAX => {
+                let mut first = true;
+                for piece in split_escaped(&arguments, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::ToolCall {
+                        index,
+                        id: if first { id.clone() } else { None },
+                        name: if first { name.clone() } else { None },
+                        arguments: piece.to_string(),
+                    })
+                    .await?;
+                    first = false;
+                }
+                Ok(())
+            }
+            d => self.push_one(d).await,
+        }
+    }
+
+    async fn push_one(&mut self, delta: Delta) -> Result<(), String> {
+        check_fields(&delta)?;
+        let o = self.started.elapsed().as_millis() as i64;
+        let text_len = match &delta {
+            Delta::Text(t) => t.len(),
+            _ => 0,
+        };
+        let (chunk, visible, barrier) = match delta {
+            Delta::Text(t) => (json!({"o": o, "k": "text", "t": t}), true, false),
             Delta::Reasoning(t) => (json!({"o": o, "k": "reasoning", "t": t}), true, false),
             Delta::ToolCall {
                 index,
@@ -630,13 +792,32 @@ impl<'a> FrameBuffer<'a> {
             Delta::Comment(c) => (json!({"o": o, "k": "comment", "t": c}), false, false),
             Delta::Done => (json!({"o": o, "k": "done"}), false, true),
         };
-        self.bytes += chunk.to_string().len();
+        // Serialized size, escapes included. Text was split to at most
+        // CHUNK_TEXT_MAX encoded bytes and other fields are capped, so a
+        // chunk always fits in one frame with room to spare.
+        let size = chunk.to_string().len();
+        if size > CHUNK_TEXT_MAX + FIELD_MAX + 256 {
+            return Err(format!(
+                "a provider chunk of {size} bytes is too large to record"
+            ));
+        }
+        // Close the open frame first if this chunk would overflow it. Text
+        // offsets advance only after that, so each frame's range covers
+        // exactly the text it holds.
+        // Budget the whole serialized frame: each chunk plus its separator,
+        // and a fixed reserve for the frame's own fields and brackets.
+        let size = size + 1;
+        if !self.chunks.is_empty() && FRAME_META + self.bytes + size > FRAME_BYTES {
+            self.flush().await?;
+        }
+        self.text_offset += text_len;
+        self.bytes += size;
         self.chunks.push(chunk);
         if self.opened.is_none() {
             self.opened = Some(tokio::time::Instant::now());
         }
         let first_visible = visible && !self.first_visible_flushed;
-        if first_visible || barrier || self.bytes >= FRAME_BYTES {
+        if first_visible || barrier || FRAME_META + self.bytes >= FRAME_BYTES {
             if first_visible {
                 self.first_visible_flushed = true;
             }
@@ -652,10 +833,13 @@ impl<'a> FrameBuffer<'a> {
         }
         let chunks = std::mem::take(&mut self.chunks);
         let offset = chunks[0]["o"].as_i64();
+        // When the frame was closed, on the same clock as the chunks' `o`.
+        let closed = self.started.elapsed().as_millis() as i64;
         let data = json!({
             "chunks": chunks,
             "text_start": self.frame_text_start,
             "text_end": self.text_offset,
+            "closed_o": closed,
         });
         self.frame_text_start = self.text_offset;
         self.bytes = 0;
@@ -683,6 +867,80 @@ impl<'a> FrameBuffer<'a> {
     }
 }
 
+/// Refuse provider values too large to record as one readable event.
+fn check_fields(delta: &Delta) -> Result<(), String> {
+    let too_big = |what: &str, n: usize| {
+        Err(format!(
+            "the provider sent a {what} of {n} bytes; the limit is {FIELD_MAX}"
+        ))
+    };
+    match delta {
+        Delta::Finish(r) if r.len() > FIELD_MAX => too_big("finish reason", r.len()),
+        Delta::Usage(u) => {
+            let n = u.to_string().len();
+            if n > FIELD_MAX {
+                too_big("usage record", n)
+            } else {
+                Ok(())
+            }
+        }
+        Delta::ToolCall { id, name, .. } => {
+            let n = id.as_ref().map_or(0, String::len) + name.as_ref().map_or(0, String::len);
+            if n > FIELD_MAX {
+                too_big("tool call id or name", n)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Length of `s` once encoded as a JSON string body (without quotes).
+fn escaped_len(s: &str) -> usize {
+    s.chars().map(escaped_char_len).sum()
+}
+
+fn escaped_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Split `s` into pieces whose encoded length is at most `max` bytes, at
+/// character boundaries.
+fn split_escaped(s: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut size = 0;
+    for (i, c) in s.char_indices() {
+        let n = escaped_char_len(c);
+        if size + n > max && i > start {
+            out.push(&s[start..i]);
+            start = i;
+            size = 0;
+        }
+        size += n;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// Keep a failure description to a readable size on a char boundary.
+fn bounded_error(e: String) -> String {
+    const MAX: usize = 1024;
+    if e.len() <= MAX {
+        return e;
+    }
+    let mut cut = MAX;
+    while !e.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &e[..cut])
+}
+
 /// Record the one terminal transition of an attempt.
 async fn terminal(
     d: &Arc<Daemon>,
@@ -692,22 +950,40 @@ async fn terminal(
     outcome: Outcome,
     started: Option<Instant>,
 ) {
+    let hold = crate::hooks::hooks().terminal_delay_ms;
+    if hold > 0 {
+        tokio::time::sleep(Duration::from_millis(hold)).await;
+    }
     let offset = started.map(|s| s.elapsed().as_millis() as i64);
     let sess = session.to_string();
+    let fail = crate::hooks::hooks().fail_terminal;
     let result = d
         .store
         .write(move |tx| {
-            let status: Option<String> = tx
+            if fail {
+                return Err("test hook: terminal write failed".into());
+            }
+            let row: Option<(String, bool)> = tx
                 .query_row(
-                    "SELECT status FROM turns WHERE session = ?1 AND turn = ?2 AND attempts = ?3",
+                    "SELECT status, cancel_requested FROM turns WHERE session = ?1 AND turn = ?2 AND attempts = ?3",
                     params![sess, turn, attempt],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            if !matches!(status.as_deref(), Some("admitted" | "running")) {
+            let Some((status, cancel_requested)) = row else {
+                return Err(format!("attempt {turn}.{attempt} is not the current attempt"));
+            };
+            if !matches!(status.as_str(), "admitted" | "running") {
                 return Err(format!("attempt {turn}.{attempt} already ended"));
             }
+            // A cancel acknowledged before this transition wins, so a client
+            // told "ok" never sees the reply settle afterwards.
+            let outcome = if cancel_requested {
+                Outcome::Cancelled
+            } else {
+                outcome
+            };
             let (kind, status, data) = match outcome {
                 Outcome::Settled(s) => {
                     let ev_data = json!({
@@ -724,7 +1000,11 @@ async fn terminal(
                         (ev_data, Some(s)),
                     )
                 }
-                Outcome::Failed(e) => ("attempt.failed", "failed", (json!({ "error": e }), None)),
+                Outcome::Failed(e) => (
+                    "attempt.failed",
+                    "failed",
+                    (json!({ "error": bounded_error(e) }), None),
+                ),
                 Outcome::Cancelled => ("attempt.cancelled", "cancelled", (json!({}), None)),
                 Outcome::Interrupted(reason) => (
                     "attempt.interrupted",
@@ -772,7 +1052,11 @@ async fn terminal(
         })
         .await;
     if let Err(e) = result {
-        crate::ids::log_line(&format!("cannot record end of attempt: {e}"));
+        // The turn would stay active with nothing running it. Refuse new
+        // work; a restart marks the attempt interrupted from the log.
+        d.store.set_fault(&format!(
+            "cannot record end of attempt {turn}.{attempt}: {e}"
+        ));
     }
 }
 
@@ -784,39 +1068,53 @@ pub async fn recover(d: &Arc<Daemon>) -> Result<(), String> {
         .write(|tx| {
             let mut events: Vec<Event> = Vec::new();
             let mut stmt = tx
-                .prepare("SELECT session, turn, attempts, status FROM turns WHERE status IN ('admitted','running')")
+                .prepare("SELECT session, turn, attempts, status, cancel_requested FROM turns WHERE status IN ('admitted','running')")
                 .map_err(|e| e.to_string())?;
-            let rows: Vec<(String, i64, i64, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            let rows: Vec<(String, i64, i64, String, bool)> = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<_, _>>()
                 .map_err(|e| e.to_string())?;
             drop(stmt);
             let mut start = Vec::new();
-            for (session, turn, attempt, status) in rows {
+            for (session, turn, attempt, status, cancel_requested) in rows {
+                // Admitted turns start (begin_attempt honours a durable cancel).
                 if status == "admitted" {
                     start.push((session, turn, attempt));
                     continue;
                 }
+                // A cancel acknowledged before the crash stays the outcome:
+                // the client was told "cancelled".
+                let (kind, new_status, data) = if cancel_requested {
+                    ("attempt.cancelled", "cancelled", json!({}))
+                } else {
+                    (
+                        "attempt.interrupted",
+                        "interrupted",
+                        json!({
+                            "reason": "the daemon stopped before the reply finished",
+                            "retry": "explicit",
+                        }),
+                    )
+                };
                 let ev = append(
                     tx,
                     NewEvent {
-                        kind: "attempt.interrupted",
+                        kind,
                         session: session.clone(),
                         turn: Some(turn),
                         step: Some(1),
                         attempt: Some(attempt),
-                        data: json!({
-                            "reason": "the daemon stopped before the reply finished",
-                            "retry": "explicit",
-                        }),
+                        data,
                         ..Default::default()
                     },
                 )
                 .map_err(|e| e.to_string())?;
                 tx.execute(
-                    "UPDATE turns SET status = 'interrupted' WHERE session = ?1 AND turn = ?2",
-                    params![session, turn],
+                    "UPDATE turns SET status = ?1 WHERE session = ?2 AND turn = ?3",
+                    params![new_status, session, turn],
                 )
                 .map_err(|e| e.to_string())?;
                 events.push(ev);
@@ -830,8 +1128,9 @@ pub async fn recover(d: &Arc<Daemon>) -> Result<(), String> {
     Ok(())
 }
 
-/// Open a session by id, or the most recent one, creating one if none exists.
-pub async fn open(d: &Arc<Daemon>, session: Option<String>) -> Response {
+/// Open a session by id, or the most recent one, creating one if none
+/// exists and `create` allows it (not while the daemon drains).
+pub async fn open(d: &Arc<Daemon>, session: Option<String>, create: bool) -> Response {
     let result = d
         .store
         .write(move |tx| {
@@ -851,7 +1150,7 @@ pub async fn open(d: &Arc<Daemon>, session: Option<String>) -> Response {
             if let Some(id) = found {
                 return Ok((Ok(id), vec![]));
             }
-            if session.is_some() {
+            if session.is_some() || !create {
                 return Ok((Err(()), vec![]));
             }
             let id = new_id("s");
@@ -883,5 +1182,53 @@ pub async fn open(d: &Arc<Daemon>, session: Option<String>) -> Response {
         },
         Ok(Err(())) => Response::error("not_found", "no such session"),
         Err(e) => Response::error("storage", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_are_unambiguous() {
+        assert_ne!(
+            admission_digest("submit", "S", "a\0b"),
+            admission_digest("submit", "S\0a", "b")
+        );
+        assert_ne!(
+            admission_digest("submit", "S", "x"),
+            admission_digest("retry", "S", "x")
+        );
+        assert_eq!(
+            admission_digest("submit", "S", "x"),
+            admission_digest("submit", "S", "x")
+        );
+    }
+
+    #[test]
+    fn splits_on_char_boundaries_by_encoded_size() {
+        let s = "a\u{e9}\u{1f600}b\"\u{0}".repeat(10);
+        for max in 6..14 {
+            let pieces = split_escaped(&s, max);
+            assert_eq!(pieces.concat(), s);
+            for p in &pieces {
+                // The real encoding, quotes removed, is within the limit.
+                let enc = serde_json::to_string(p).unwrap().len() - 2;
+                assert_eq!(enc, escaped_len(p));
+                assert!(enc <= max, "{p:?} encodes to {enc} > {max}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_characters_split_to_frame_sized_chunks() {
+        // 16 KiB of NUL encodes to 96 KiB: split into ~6 KiB-raw pieces.
+        let s = "\u{0}".repeat(16 * 1024);
+        let pieces = split_escaped(&s, CHUNK_TEXT_MAX);
+        assert!(pieces.len() >= 6);
+        for p in pieces {
+            assert!(serde_json::to_string(p).unwrap().len() <= CHUNK_TEXT_MAX + 2);
+        }
+        assert!(bounded_error("x".repeat(5000)).len() < 1100);
     }
 }

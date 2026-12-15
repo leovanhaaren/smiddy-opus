@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
@@ -97,6 +97,8 @@ struct TurnNode {
     loaded: bool,
     /// Trace pages requested and not yet answered.
     fetching: bool,
+    /// The last request for this trace failed; the next key asks again.
+    failed: bool,
     events: BTreeMap<i64, Event>,
     max_seq: i64,
     /// Events without a step (admission, retry), in seq order.
@@ -230,7 +232,9 @@ pub struct Inspector {
     pub focus: Vec<Focus>,
     /// First visible row of the tree; display state kept across draws.
     top: std::cell::Cell<usize>,
-    detail_scroll: u16,
+    /// First shown row of the detail or JSON view; a logical offset, not
+    /// bounded by a 16-bit terminal scroll.
+    detail_scroll: usize,
     /// Move the cursor to the latest activity once this turn's trace loads.
     land_on_latest: Option<i64>,
     tree_height: std::cell::Cell<usize>,
@@ -268,6 +272,7 @@ impl Inspector {
                 let node = self.turns.entry(*t).or_default();
                 if !node.loaded && !node.fetching {
                     node.fetching = true;
+                    node.failed = false;
                     return Some((*t, node.max_seq));
                 }
             }
@@ -279,6 +284,7 @@ impl Inspector {
     pub fn page_failed(&mut self, turn: i64) {
         if let Some(n) = self.turns.get_mut(&turn) {
             n.fetching = false;
+            n.failed = true;
         }
     }
 
@@ -554,6 +560,7 @@ impl Inspector {
                 match key.code {
                     KeyCode::Up => self.detail_scroll = self.detail_scroll.saturating_sub(1),
                     KeyCode::Down => self.detail_scroll = self.detail_scroll.saturating_add(1),
+                    KeyCode::End => self.detail_scroll = usize::MAX,
                     KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
                     KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(10),
                     KeyCode::Home => self.detail_scroll = 0,
@@ -672,6 +679,7 @@ impl Inspector {
                 let state = head.map(|h| h.state.as_str()).unwrap_or("");
                 let loading = match self.turns.get(t) {
                     Some(n) if n.fetching && !n.loaded => "  loading...",
+                    Some(n) if n.failed && !n.loaded => "  trace not loaded; any key retries",
                     _ => "",
                 };
                 format!("turn {t}  {state}  \"{prompt}\"{loading}")
@@ -834,13 +842,9 @@ impl Inspector {
             let block = Block::default()
                 .borders(Borders::TOP)
                 .title(" event JSON (escaped) ");
-            f.render_widget(
-                Paragraph::new(self.json_lines())
-                    .block(block)
-                    .wrap(Wrap { trim: false })
-                    .scroll((self.detail_scroll, 0)),
-                body,
-            );
+            let inner = block.inner(body);
+            f.render_widget(block, body);
+            self.render_scrolled(f, inner, self.json_lines());
             return;
         }
 
@@ -858,13 +862,28 @@ impl Inspector {
             " selected "
         };
         let block = Block::default().borders(Borders::TOP).title(title);
-        f.render_widget(
-            Paragraph::new(self.detail_lines())
-                .block(block)
-                .wrap(Wrap { trim: false })
-                .scroll((self.detail_scroll, 0)),
-            detail_area,
-        );
+        let inner = block.inner(detail_area);
+        f.render_widget(block, detail_area);
+        self.render_scrolled(f, inner, self.detail_lines());
+    }
+
+    /// Wrap lines to the area and show the rows from the scroll offset,
+    /// clamped so the last row can reach the bottom.
+    fn render_scrolled(&self, f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+        let width = area.width.max(1) as usize;
+        let mut rows: Vec<Line<'static>> = Vec::new();
+        for line in lines {
+            rows.extend(wrap_line(line, width));
+        }
+        let top = self
+            .detail_scroll
+            .min(rows.len().saturating_sub(area.height as usize));
+        let shown: Vec<Line> = rows
+            .into_iter()
+            .skip(top)
+            .take(area.height as usize)
+            .collect();
+        f.render_widget(Paragraph::new(shown), area);
     }
 
     fn draw_tree(&self, f: &mut Frame, area: Rect) {
@@ -910,6 +929,32 @@ impl Inspector {
         f.render_widget(Paragraph::new(lines), area);
         self.top.set(top);
     }
+}
+
+/// Split one line into rows of at most `width` columns, by character. Text
+/// here is already escaped, so every character has a width.
+fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut col = 0;
+    for span in line.spans {
+        let mut cur = String::new();
+        for c in span.content.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if col + w > width && col > 0 {
+                row.push(Span::styled(std::mem::take(&mut cur), span.style));
+                out.push(Line::from(std::mem::take(&mut row)).style(line.style));
+                col = 0;
+            }
+            cur.push(c);
+            col += w;
+        }
+        if !cur.is_empty() {
+            row.push(Span::styled(cur, span.style));
+        }
+    }
+    out.push(Line::from(row).style(line.style));
+    out
 }
 
 fn chunk_text(c: &Value) -> String {

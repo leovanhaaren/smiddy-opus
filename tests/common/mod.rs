@@ -31,6 +31,10 @@ pub fn bin() -> String {
 /// daemon it may have started.
 pub struct Home {
     pub path: PathBuf,
+    owned: Mutex<Vec<Daemon>>,
+    /// Device and inode of the directory this test created, so cleanup
+    /// can tell when `path` no longer is that directory.
+    identity: (u64, u64),
 }
 
 impl Home {
@@ -43,7 +47,12 @@ impl Home {
             let path = base.join(&name[..name.len().min(40)]);
             if std::fs::create_dir(&path).is_ok() {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-                return Home { path };
+                let identity = dir_identity(&path).expect("new home");
+                return Home {
+                    path,
+                    owned: Mutex::new(Vec::new()),
+                    identity,
+                };
             }
         }
         panic!("cannot create a temporary home");
@@ -85,35 +94,49 @@ impl Home {
         c.env("SMIDDY_HOME", &self.path)
             .env(KEY_ENV, SENTINEL)
             .env_remove("SMIDDY_TEST_CONNECT_DELAY_MS")
+            .env_remove("SMIDDY_TEST_HOOKS")
             // Never let a test reach a real provider with the user's key.
             .env_remove("OPENROUTER_API_KEY");
         c
     }
 
+    /// `command()` with one argument, such as a control verb.
+    pub fn command_with(&self, arg: &str) -> Command {
+        let mut c = self.command();
+        c.arg(arg);
+        c
+    }
+
     /// Start `smiddy daemon` directly and wait until it answers.
     pub fn start_daemon(&self) -> Daemon {
-        let child = self
-            .command()
-            .arg("daemon")
+        self.start_daemon_env(&[])
+    }
+
+    /// Start the daemon with extra environment (for example test hooks).
+    pub fn start_daemon_env(&self, env: &[(&str, &str)]) -> Daemon {
+        let mut cmd = self.command();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+            .process_group(0);
+        let child = spawn_child(&mut cmd).unwrap();
         self.wait_ready();
         Daemon(child)
     }
 
-    /// Start a daemon that outlives this handle; `Home`'s drop still stops it.
+    /// Start a daemon that `Home` owns and stops on drop.
     pub fn spawn_daemon_detached(&self) {
         let d = self.start_daemon();
-        std::mem::forget(d);
+        self.owned.lock().unwrap().push(d);
     }
 
     /// Spawn the daemon with a prepared command and wait until it answers.
     pub fn spawn_daemon_with(&self, mut cmd: Command) -> Daemon {
-        let child = cmd.spawn().unwrap();
+        let child = spawn_child(&mut cmd).unwrap();
         self.wait_ready();
         Daemon(child)
     }
@@ -131,15 +154,131 @@ impl Home {
         panic!("daemon did not become ready");
     }
 
-    pub fn kill_daemon(&self, signal: i32) {
-        if let Some(pid) = self.daemon_pid() {
-            unsafe {
-                libc::kill(pid, signal);
+    /// Whether this home's `run/` may be trusted at all: a real directory
+    /// (not a symlink) owned by us. Anything else is never acted on.
+    fn run_dir_is_ours(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // The home itself must still be the directory this test created,
+        // not a link to (or a replacement by) another home.
+        if dir_identity(&self.path) != Some(self.identity) {
+            return false;
+        }
+        match std::fs::symlink_metadata(self.path.join("run")) {
+            Ok(m) => m.file_type().is_dir() && m.uid() == unsafe { libc::geteuid() },
+            Err(_) => false,
+        }
+    }
+
+    /// What answers on this home's socket. Informational only: nothing in
+    /// these helpers ever signals a pid learned from a file, a hello or the
+    /// kernel's peer credentials.
+    pub fn daemon_state(&self) -> DaemonState {
+        if !self.run_dir_is_ours() {
+            return match std::fs::symlink_metadata(self.path.join("run")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonState::Absent,
+                _ => DaemonState::Unknown("run/ is not a private directory".into()),
+            };
+        }
+        let socket = self.socket();
+        match std::fs::symlink_metadata(&socket) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DaemonState::Absent,
+            Err(e) => return DaemonState::Unknown(format!("socket: {e}")),
+            Ok(_) => {}
+        }
+        let stream = match UnixStream::connect(&socket) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => return DaemonState::Absent,
+            Err(e) => return DaemonState::Unknown(format!("connect: {e}")),
+        };
+        match hello_on(stream) {
+            Ok(h) => match h["pid"].as_i64() {
+                Some(p) => DaemonState::Answering(p as i32),
+                None => DaemonState::Unknown(format!("hello without pid: {h}")),
+            },
+            Err(e) => DaemonState::Unknown(format!("hello: {e}")),
+        }
+    }
+
+    /// The pid a daemon on this home reports in its hello, for comparing
+    /// daemons in assertions. Panics when something unexpected answers.
+    pub fn answering_pid(&self) -> Option<i32> {
+        match self.daemon_state() {
+            DaemonState::Answering(p) => Some(p),
+            DaemonState::Absent => None,
+            DaemonState::Unknown(why) => panic!("unexpected daemon state: {why}"),
+        }
+    }
+
+    /// True when no smiddy daemon answers on this home's socket.
+    pub fn no_daemon(&self) -> bool {
+        !matches!(self.daemon_state(), DaemonState::Answering(_))
+    }
+
+    /// Wait until nothing listens on this home's socket any more.
+    pub fn wait_no_daemon(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if matches!(self.daemon_state(), DaemonState::Absent) {
+                return true;
             }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline && alive(pid) {
-                std::thread::sleep(Duration::from_millis(5));
+            if Instant::now() > deadline {
+                return false;
             }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Stop a daemon this test did not spawn itself (one the client
+    /// auto-started) the way a user would: `smiddy cancel` then `smiddy
+    /// stop`, over this home's own socket, which the binary refuses to use
+    /// unless the home and `run/` are private and not symlinks. No process
+    /// is signalled. Returns whether the socket stopped answering in time.
+    pub fn stop_detached_daemon(&self, timeout: Duration) -> bool {
+        if !self.run_dir_is_ours() {
+            return matches!(self.daemon_state(), DaemonState::Absent);
+        }
+        if matches!(self.daemon_state(), DaemonState::Absent) {
+            return true;
+        }
+        for verb in ["cancel", "stop"] {
+            let mut cmd = self.command();
+            cmd.arg(verb)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = spawn_child(&mut cmd) {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Our own Child, unreaped: its pid cannot have been reused.
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.wait_no_daemon(timeout)
+    }
+
+    /// Run a command with a deadline; kill and reap it if it hangs.
+    pub fn output_within(&self, mut cmd: Command, timeout: Duration) -> std::process::Output {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut cmd).unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return child.wait_with_output().unwrap();
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "command did not finish within {timeout:?}; stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -199,13 +338,67 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        self.kill_daemon(libc::SIGKILL);
+        // Daemons held as Children are killed through their handles. A
+        // client-started daemon is asked to stop over this home's socket;
+        // no pid is ever signalled.
+        self.owned.lock().unwrap().clear();
+        if !self.stop_detached_daemon(Duration::from_secs(10)) {
+            eprintln!(
+                "warning: the daemon of {} did not stop; nothing was signalled",
+                self.path.display()
+            );
+        }
+        // remove_dir_all removes a symlinked run/ as a link, never its target.
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
-/// A daemon this test started; killed and reaped on drop.
+/// Device and inode of a real directory (never through a symlink).
+fn dir_identity(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p).ok()?;
+    m.file_type().is_dir().then(|| (m.dev(), m.ino()))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DaemonState {
+    /// Nothing listens on the socket (or there is no socket or run/).
+    Absent,
+    /// A smiddy daemon answered its hello with this pid.
+    Answering(i32),
+    /// Something unexpected; never act on it.
+    Unknown(String),
+}
+
+/// One bounded hello exchange that reports failures instead of panicking.
+fn hello_on(mut stream: UnixStream) -> Result<Value, String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    let req =
+        json!({"id": 1, "type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "test"});
+    writeln!(stream, "{req}").map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(stream.take(64 * 1024))
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if v["type"] == "hello" {
+        Ok(v)
+    } else {
+        Err(v.to_string())
+    }
+}
+
+/// A daemon this test started; killed and reaped through its own handle on
+/// drop. It never signals anything but its Child.
 pub struct Daemon(pub Child);
+
+impl Daemon {
+    pub fn pid(&self) -> i32 {
+        self.0.id() as i32
+    }
+}
 
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -225,7 +418,18 @@ pub struct Client {
 
 impl Client {
     pub fn try_connect(home: &Home) -> std::io::Result<Client> {
-        let stream = UnixStream::connect(home.socket())?;
+        Client::try_connect_path(&home.path)
+    }
+
+    /// Connect to the home at `path`, for use from another thread.
+    pub fn connect_path(path: &Path) -> Client {
+        let mut c = Client::try_connect_path(path).expect("daemon socket");
+        c.hello().expect("hello");
+        c
+    }
+
+    fn try_connect_path(path: &Path) -> std::io::Result<Client> {
+        let stream = UnixStream::connect(path.join("run/smiddy.sock"))?;
         stream.set_read_timeout(Some(Duration::from_secs(15)))?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Client {
@@ -244,7 +448,9 @@ impl Client {
     }
 
     pub fn hello(&mut self) -> Result<Value, String> {
-        let r = self.call(json!({"type": "hello", "protocol": 1, "build": "test"}));
+        let r = self.call(
+            json!({"type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "test"}),
+        );
         if r["type"] == "hello" {
             Ok(r)
         } else {
@@ -324,6 +530,22 @@ pub fn is_terminal(e: &Value) -> bool {
     )
 }
 
+/// Each frame's `text_start..text_end` covers exactly the text it holds,
+/// and frames follow each other without gaps.
+pub fn assert_frame_spans(events: &[Value]) {
+    let mut end = 0;
+    for f in events.iter().filter(|e| e["kind"] == "stream.frame") {
+        let text = smiddy::client::app::frame_text(&f["data"]);
+        let (s, e) = (
+            f["data"]["text_start"].as_u64().unwrap() as usize,
+            f["data"]["text_end"].as_u64().unwrap() as usize,
+        );
+        assert_eq!(s, end, "frame {} starts at {s}, expected {end}", f["seq"]);
+        assert_eq!(e - s, text.len(), "frame {} span vs its text", f["seq"]);
+        end = e;
+    }
+}
+
 pub fn frames_text(events: &[Value]) -> String {
     events
         .iter()
@@ -340,25 +562,47 @@ pub struct Pty {
     pub started: Instant,
 }
 
+/// Serialises pty creation against process spawning (see `Pty::spawn`).
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Spawn a child while no pty is between creation and close-on-exec.
+pub fn spawn_child(cmd: &mut Command) -> std::io::Result<Child> {
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn()
+}
+
 impl Pty {
     pub fn spawn(mut cmd: Command, rows: u16, cols: u16) -> Pty {
         let (mut master, mut slave) = (0, 0);
-        let mut ws = libc::winsize {
+        let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // Held from openpty until close-on-exec is set: Pty spawns from
+        // other threads wait, so no child inherits these descriptors in
+        // between. Other spawns in these helpers go through `spawn_child`.
+        let guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rc = unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                // macOS declares `*mut`, Linux `*const`; neither writes it.
+                &ws as *const libc::winsize as *mut libc::winsize as _,
             )
         };
         assert_eq!(rc, 0, "openpty failed");
+        // Neither end may leak into other children spawned meanwhile (tests
+        // spawn clients from several threads); a leaked master keeps a
+        // client's terminal open after its test is gone.
+        for fd in [master, slave] {
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc, 0, "cannot set close-on-exec on the pty");
+        }
+        drop(guard);
         let slave_fd = unsafe { OwnedFd::from_raw_fd(slave) };
         cmd.stdin(Stdio::from(slave_fd.try_clone().unwrap()))
             .stdout(Stdio::from(slave_fd.try_clone().unwrap()))
@@ -376,7 +620,7 @@ impl Pty {
             });
         }
         let started = Instant::now();
-        let child = cmd.spawn().expect("spawn smiddy in pty");
+        let child = spawn_child(&mut cmd).expect("spawn smiddy in pty");
         drop(cmd);
         let master = unsafe { std::fs::File::from_raw_fd(master) };
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
@@ -438,6 +682,20 @@ impl Pty {
         }
     }
 
+    /// Wait for the client to exit on its own.
+    pub fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            if Instant::now() > deadline {
+                panic!("client did not exit; screen:\n{}", self.contents());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Ctrl+Q detaches; wait for the client to exit.
     pub fn quit(mut self) -> std::process::ExitStatus {
         self.type_text("\x11");
@@ -479,16 +737,4 @@ pub fn daemon_log_pids(home: &Home) -> (Vec<i32>, Vec<i32>) {
         }
     }
     (winners, losers)
-}
-
-/// True while `pid` runs. Reaps it when it is our exited child, since a
-/// zombie still answers `kill(pid, 0)`.
-pub fn alive(pid: i32) -> bool {
-    unsafe {
-        let mut status = 0;
-        if libc::waitpid(pid, &mut status, libc::WNOHANG) == pid {
-            return false;
-        }
-        libc::kill(pid, 0) == 0
-    }
 }

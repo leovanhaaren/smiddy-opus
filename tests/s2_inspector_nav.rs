@@ -123,6 +123,7 @@ fn app_with(events: &[Event]) -> App {
     let mut app = App::new();
     app.link = Link::Connected {
         build: "test".into(),
+        pid: 1,
     };
     app.session = Some(S.into());
     for e in events {
@@ -139,14 +140,17 @@ fn turn_events(events: &[Event], turn: i64) -> Vec<Event> {
         .collect()
 }
 
-/// Answer every Fetch the way the daemon would, from `events`.
+/// Answer every Fetch the way the daemon and client do: pages of at most
+/// three events, followed until one comes back empty.
 fn serve(app: &mut App, mut action: Action, events: &[Event]) {
     while let Action::Fetch { turn, after } = action {
         let page: Vec<Event> = turn_events(events, turn)
             .into_iter()
             .filter(|e| e.seq > after)
+            .take(3)
             .collect();
-        action = app.trace_page(turn, page, false);
+        let more = !page.is_empty();
+        action = app.trace_page(turn, page, more);
     }
 }
 
@@ -411,4 +415,47 @@ fn control_bytes_are_escaped_in_every_view() {
     let s = screen(&app, 120, 40);
     assert!(!s.contains('\u{1b}'));
     assert!(s.contains("\\u{1b}[2J"), "{s}");
+}
+
+#[test]
+fn a_failed_trace_fetch_says_so_and_retries_on_the_next_key() {
+    let events = history();
+    let mut app = app_with(&events);
+    let a = app.key(ctrl('o'));
+    assert_eq!(a, Action::Fetch { turn: 2, after: 0 });
+    app.trace_failed(2);
+    let s = screen(&app, 80, 24);
+    assert!(s.contains("trace not loaded"), "{s}");
+    // Any key asks again; the answer fills the tree.
+    let a = app.key(key(KeyCode::Down));
+    assert_eq!(a, Action::Fetch { turn: 2, after: 0 });
+    serve(&mut app, a, &events);
+    let s = screen(&app, 80, 24);
+    assert!(!s.contains("trace not loaded"), "{s}");
+    assert!(s.contains("attempt 1"), "{s}");
+}
+
+#[test]
+fn a_very_long_chunk_scrolls_to_its_end_and_tabs_stay_visible() {
+    let mut events = history();
+    // About 70,000 wrapped rows: past a 16-bit scroll offset.
+    let long: String = (0..70_000).map(|i| format!("\trow {i}\n")).collect();
+    events.push(ev(
+        10,
+        "stream.frame",
+        2,
+        Some(1),
+        Some(8),
+        json!({"chunks": [{"o": 8, "k": "text", "t": format!("{long}THE END")}]}),
+    ));
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    assert_eq!(cursor(&app), Key::Chunk(10, 0));
+    let s = screen(&app, 80, 24);
+    assert!(s.contains("\\trow 0"), "tabs show escaped: {s}");
+    press(&mut app, key(KeyCode::Enter), &events);
+    press(&mut app, key(KeyCode::End), &events);
+    let s = screen(&app, 80, 24);
+    assert!(s.contains("THE END"), "{s}");
+    assert!(s.contains("row 69999"), "{s}");
 }

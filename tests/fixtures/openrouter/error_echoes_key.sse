@@ -1,0 +1,8 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-fixture-9","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}
+
+data: {"error":{"code":401,"message":"Invalid credentials: Bearer sk-fixture-echoed-key-1234"}}
+
+data: [DONE]
+

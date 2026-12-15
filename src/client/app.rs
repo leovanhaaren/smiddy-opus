@@ -6,10 +6,10 @@
 use ratatui::layout::{Constraint, Layout, Position};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use serde_json::Value;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::inspector::{Inspector, Outcome as InspectorOutcome, TurnHead};
 use crate::protocol::TurnSummary;
@@ -18,8 +18,16 @@ use crate::store::Event;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Link {
     Starting,
-    Connected { build: String },
+    Connected {
+        build: String,
+        pid: u32,
+    },
     Reconnecting(String),
+    /// `smiddy stop` is draining the daemon; the client will not restart it.
+    Stopping {
+        running: usize,
+    },
+    Stopped,
     Failed(String),
 }
 
@@ -40,6 +48,9 @@ pub struct Turn {
     pub attempt: i64,
     pub reply: String,
     pub reasoning_bytes: usize,
+    /// Bytes of this turn's texts the daemon left out of a summary that
+    /// would not fit one message.
+    pub cut_bytes: usize,
     pub state: TurnState,
     /// Earlier attempts' visible text, kept for honesty about retries.
     pub superseded: Vec<(i64, String, TurnState)>,
@@ -52,11 +63,22 @@ pub enum Action {
     Cancel,
     Retry(i64),
     Quit,
+    /// Ctrl+Q again after the quit warning.
+    ConfirmQuit,
     /// Fetch an Inspector trace page of a turn after a seq.
     Fetch {
         turn: i64,
         after: i64,
     },
+}
+
+/// Why a notice is shown; notices tied to a state clear with that state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoticeKind {
+    /// Cleared on the next key press or when the reply it refers to ends.
+    Transient,
+    /// Stays until the user acts on it (for example a returned prompt).
+    Sticky,
 }
 
 #[derive(Default)]
@@ -70,6 +92,11 @@ impl Composer {
     pub fn insert(&mut self, c: char) {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
     }
 
     pub fn backspace(&mut self) {
@@ -101,6 +128,11 @@ impl Composer {
         self.cursor = 0;
         std::mem::take(&mut self.text)
     }
+
+    pub fn set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
+    }
 }
 
 pub struct App {
@@ -108,14 +140,22 @@ pub struct App {
     pub session: Option<String>,
     pub turns: Vec<Turn>,
     pub composer: Composer,
-    /// A prompt sent before the daemon answered; submitted once connected.
+    /// A prompt waiting to be sent: before the daemon answered, or while an
+    /// earlier submit is still unacknowledged. Sent as soon as possible.
     pub queued: Option<String>,
-    pub notice: Option<String>,
+    pub notice: Option<(String, NoticeKind)>,
     pub cursor_seq: i64,
-    /// Lines scrolled up from the bottom; 0 follows the latest text.
-    pub scroll_up: u16,
+    /// Where the transcript view starts, in wrapped rows from the top, when
+    /// the user scrolled away from the end; `None` follows the latest text.
+    pub anchor: Option<usize>,
+    /// Top row, height and bottom-most top row of the transcript area at
+    /// the last draw.
+    view: std::cell::Cell<(usize, usize, usize)>,
+    /// The first Ctrl+Q warned that leaving discards something; the next
+    /// key either confirms (Ctrl+Q) or only dismisses the warning.
+    pub confirming_quit: bool,
     pub inspector: Option<Inspector>,
-    /// The turn at the bottom of the transcript view, when scrolled back.
+    /// The turn shown on the bottom row of the transcript at the last draw.
     viewed_turn: std::cell::Cell<Option<i64>>,
 }
 
@@ -125,14 +165,77 @@ impl Default for App {
     }
 }
 
-/// Replace terminal control characters so recorded text cannot drive the terminal.
+/// Make recorded text safe and visible on a terminal: tabs become spaces
+/// (ratatui drops control characters, which would lose indentation) and
+/// other control characters are shown escaped.
 pub fn sanitize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\n' | '\t' => out.push(c),
+            '\n' => out.push(c),
+            '\t' => out.push_str("    "),
             c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
             c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Wrap one logical line into rows of at most `width` columns, breaking at
+/// the last space when possible. Returns byte ranges into `s`.
+fn wrap_ranges(s: &str, width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut col = 0;
+    let mut last_space: Option<usize> = None;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        let w = c.width().unwrap_or(0);
+        if col + w > width && i > start {
+            let cut = match last_space {
+                Some(sp) if sp > start => sp + 1,
+                _ => i,
+            };
+            rows.push((start, cut));
+            start = cut;
+            col = s[start..i].width();
+            last_space = None;
+            continue;
+        }
+        if c == ' ' {
+            last_space = Some(i);
+        }
+        col += w;
+        i += c.len_utf8();
+    }
+    rows.push((start, s.len()));
+    rows
+}
+
+/// Wrap styled lines into rows that fit `width`.
+fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for line in lines {
+        let style = line.style;
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        // Map byte offsets back to spans so styles survive wrapping.
+        let mut bounds = Vec::new();
+        let mut at = 0;
+        for s in &line.spans {
+            bounds.push((at, at + s.content.len(), s.style));
+            at += s.content.len();
+        }
+        for (a, b) in wrap_ranges(&text, width) {
+            let mut spans = Vec::new();
+            for &(s0, s1, st) in &bounds {
+                let (x, y) = (s0.max(a), s1.min(b));
+                if x < y {
+                    spans.push(Span::styled(text[x..y].to_string(), st));
+                }
+            }
+            out.push(Line::from(spans).style(style));
         }
     }
     out
@@ -148,7 +251,9 @@ impl App {
             queued: None,
             notice: None,
             cursor_seq: 0,
-            scroll_up: 0,
+            anchor: None,
+            view: std::cell::Cell::new((0, 0, 0)),
+            confirming_quit: false,
             inspector: None,
             viewed_turn: std::cell::Cell::new(None),
         }
@@ -165,6 +270,7 @@ impl App {
                 attempt: t.attempt,
                 reply: t.reply,
                 reasoning_bytes: t.reasoning_bytes,
+                cut_bytes: t.cut_bytes,
                 state: state_of(&t.status, t.error),
                 superseded: t
                     .superseded
@@ -198,15 +304,18 @@ impl App {
     /// Ctrl+O: inspect the turn scrolled to, else the latest activity.
     fn open_inspector(&mut self) -> Action {
         let Some(session) = self.session.clone() else {
-            self.notice = Some("Not connected yet; nothing to inspect.".into());
+            self.notify(
+                "Not connected yet; nothing to inspect.",
+                NoticeKind::Transient,
+            );
             return Action::None;
         };
         let Some(last) = self.turns.last().map(|t| t.turn) else {
-            self.notice = Some("Nothing to inspect yet.".into());
+            self.notify("Nothing to inspect yet.", NoticeKind::Transient);
             return Action::None;
         };
         let (turn, latest) = match self.viewed_turn.get() {
-            Some(t) if self.scroll_up > 0 => (t, false),
+            Some(t) if self.anchor.is_some() => (t, false),
             _ => (last, true),
         };
         let mut ins = Inspector::open(session, self.heads(), turn, latest);
@@ -218,7 +327,14 @@ impl App {
         }
     }
 
-    /// After a lost trace request or a reconnect: what to fetch now.
+    /// A trace request failed or was lost; it is asked again on reconnect.
+    pub fn trace_failed(&mut self, turn: i64) {
+        if let Some(ins) = &mut self.inspector {
+            ins.page_failed(turn);
+        }
+    }
+
+    /// What to fetch now for the Inspector, after a reconnect.
     pub fn trace_retry(&mut self, failed: Option<i64>) -> Action {
         let Some(ins) = &mut self.inspector else {
             return Action::None;
@@ -232,10 +348,10 @@ impl App {
         }
     }
 
-    /// A trace page for the Inspector arrived.
-    pub fn trace_page(&mut self, turn: i64, events: Vec<Event>, full: bool) -> Action {
+    /// A trace page for the Inspector arrived; `more` asks for the next one.
+    pub fn trace_page(&mut self, turn: i64, events: Vec<Event>, more: bool) -> Action {
         match &mut self.inspector {
-            Some(ins) => match ins.page(turn, events, full) {
+            Some(ins) => match ins.page(turn, events, more) {
                 InspectorOutcome::Fetch { turn, after } => Action::Fetch { turn, after },
                 _ => Action::None,
             },
@@ -249,6 +365,19 @@ impl App {
             .is_some_and(|t| matches!(t.state, TurnState::Waiting | TurnState::Streaming))
     }
 
+    pub fn notify(&mut self, text: impl Into<String>, kind: NoticeKind) {
+        self.notice = Some((text.into(), kind));
+    }
+
+    /// Whether this client can still send prompts: not once its daemon is
+    /// stopping, stopped or unreachable for good.
+    pub fn can_send(&self) -> bool {
+        !matches!(
+            self.link,
+            Link::Stopping { .. } | Link::Stopped | Link::Failed(_)
+        )
+    }
+
     fn retryable(&self) -> Option<i64> {
         self.turns.last().and_then(|t| {
             matches!(
@@ -259,28 +388,83 @@ impl App {
         })
     }
 
+    /// Put a prompt back into the composer ahead of whatever was typed since.
+    pub fn give_back(&mut self, text: String) {
+        if self.composer.text.is_empty() {
+            self.composer.set(text);
+        } else {
+            let joined = format!("{text}\n{}", self.composer.text);
+            self.composer.set(joined);
+        }
+    }
+
+    /// Drop a sticky notice once the thing it asked for happened.
+    pub fn clear_sticky(&mut self) {
+        if matches!(self.notice, Some((_, NoticeKind::Sticky))) {
+            self.notice = None;
+        }
+    }
+
+    /// Insert pasted text verbatim; a newline inside a paste never sends.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.composer.insert_str(&text);
+        self.clear_transient();
+    }
+
+    fn clear_transient(&mut self) {
+        if matches!(self.notice, Some((_, NoticeKind::Transient))) {
+            self.notice = None;
+        }
+    }
+
     pub fn key(&mut self, key: crossterm::event::KeyEvent) -> Action {
         use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.clear_transient();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if let Some(ins) = &mut self.inspector {
-            return match key.code {
-                KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
-                KeyCode::Char('o') if ctrl => {
-                    self.inspector = None;
-                    Action::None
-                }
-                _ => match ins.key(key) {
-                    InspectorOutcome::Close => {
+        let quit_key = ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('d'));
+        if !self.confirming_quit {
+            if let Some(ins) = &mut self.inspector {
+                return match key.code {
+                    _ if quit_key => Action::Quit,
+                    KeyCode::Char('o') if ctrl => {
                         self.inspector = None;
                         Action::None
                     }
-                    InspectorOutcome::Fetch { turn, after } => Action::Fetch { turn, after },
-                    InspectorOutcome::None => Action::None,
-                },
-            };
+                    _ => match ins.key(key) {
+                        InspectorOutcome::Close => {
+                            self.inspector = None;
+                            Action::None
+                        }
+                        InspectorOutcome::Fetch { turn, after } => Action::Fetch { turn, after },
+                        InspectorOutcome::None => Action::None,
+                    },
+                };
+            }
+        }
+        if self.confirming_quit {
+            self.confirming_quit = false;
+            self.clear_sticky();
+            if quit_key {
+                return Action::ConfirmQuit;
+            }
+            // Any other key only dismisses the warning; it does not act.
+            if !matches!(
+                key.code,
+                KeyCode::Char(_)
+                    | KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) || ctrl
+            {
+                return Action::None;
+            }
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
@@ -288,20 +472,43 @@ impl App {
             KeyCode::Char('c') if ctrl => {
                 if self.running() {
                     Action::Cancel
-                } else if self.queued.is_some() {
-                    self.composer.text = self.queued.take().unwrap_or_default();
-                    self.composer.cursor = self.composer.text.len();
-                    self.notice = Some("Unsent prompt returned to the composer.".into());
+                } else if let Some(q) = self.queued.take() {
+                    // Return the unsent prompt without losing a newer draft.
+                    let mut text = q;
+                    if !self.composer.text.is_empty() {
+                        text.push('\n');
+                        text.push_str(&self.composer.text);
+                    }
+                    self.composer.set(text);
+                    self.notify(
+                        "Unsent prompt returned to the composer.",
+                        NoticeKind::Transient,
+                    );
                     Action::None
                 } else {
-                    self.notice = Some("Nothing is running. Ctrl+Q detaches.".into());
+                    self.notify(
+                        "Nothing is running. Ctrl+Q detaches.",
+                        NoticeKind::Transient,
+                    );
                     Action::None
                 }
+            }
+            KeyCode::Char('r')
+                if ctrl && matches!(self.link, Link::Stopping { .. } | Link::Stopped) =>
+            {
+                self.notify(
+                    "The daemon is stopping, so nothing new is started; run smiddy again to retry.",
+                    NoticeKind::Transient,
+                );
+                Action::None
             }
             KeyCode::Char('r') if ctrl => match self.retryable() {
                 Some(t) if !self.running() => Action::Retry(t),
                 _ => {
-                    self.notice = Some("Nothing to retry.".into());
+                    self.notify(
+                        "Nothing to retry: only the latest reply can be retried, after it was interrupted, failed or cancelled.",
+                        NoticeKind::Transient,
+                    );
                     Action::None
                 }
             },
@@ -309,8 +516,16 @@ impl App {
                 self.composer.take();
                 Action::None
             }
+            KeyCode::Char('j') if ctrl => {
+                self.composer.insert('\n');
+                Action::None
+            }
             KeyCode::Char(c) if !ctrl => {
                 self.composer.insert(c);
+                Action::None
+            }
+            KeyCode::Tab => {
+                self.composer.insert('\t');
                 Action::None
             }
             KeyCode::Backspace => {
@@ -338,23 +553,47 @@ impl App {
                 Action::None
             }
             KeyCode::PageUp => {
-                self.scroll_up = self.scroll_up.saturating_add(10);
+                let (top, height, _) = self.view.get();
+                // Nothing above the screen: stay put and keep following.
+                if top > 0 {
+                    let step = height.saturating_sub(2).max(1);
+                    self.anchor = Some(top.saturating_sub(step));
+                }
                 Action::None
             }
             KeyCode::PageDown => {
-                self.scroll_up = self.scroll_up.saturating_sub(10);
+                if let Some(a) = self.anchor {
+                    let (_, height, bottom) = self.view.get();
+                    let step = height.saturating_sub(2).max(1);
+                    // Reaching the end resumes following the latest text.
+                    self.anchor = (a + step < bottom).then_some(a + step);
+                }
+                Action::None
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.composer.insert('\n');
                 Action::None
             }
             KeyCode::Enter => {
                 if self.composer.text.trim().is_empty() {
                     return Action::None;
                 }
-                // The daemon decides whether the session is busy: during
-                // history catch-up the local view can still be behind.
-                if self.queued.is_some() {
-                    self.notice = Some("One prompt is already waiting to be sent.".into());
+                if !self.can_send() {
+                    self.notify(
+                        "Cannot send here; quitting discards your text.",
+                        NoticeKind::Transient,
+                    );
                     return Action::None;
                 }
+                if self.queued.is_some() {
+                    self.notify(
+                        "One prompt is already waiting to be sent; your draft is kept.",
+                        NoticeKind::Transient,
+                    );
+                    return Action::None;
+                }
+                // The daemon decides whether the session is busy: during
+                // history catch-up the local view can still be behind.
                 Action::Submit(self.composer.take())
             }
             _ => Action::None,
@@ -385,15 +624,16 @@ impl App {
                 attempt,
                 reply: String::new(),
                 reasoning_bytes: 0,
+                cut_bytes: 0,
                 state: TurnState::Waiting,
                 superseded: Vec::new(),
             });
-            self.scroll_up = 0;
             return;
         }
         let Some(t) = self.turns.iter_mut().find(|t| t.turn == turn_no) else {
             return;
         };
+        let was_running = matches!(t.state, TurnState::Waiting | TurnState::Streaming);
         match e.kind.as_str() {
             "attempt.retry_admitted" => {
                 let old = std::mem::take(&mut t.reply);
@@ -429,30 +669,67 @@ impl App {
             "attempt.interrupted" if attempt == t.attempt => t.state = TurnState::Interrupted,
             _ => {}
         }
+        let now_running = matches!(t.state, TurnState::Waiting | TurnState::Streaming);
+        if was_running && !now_running {
+            // Notices about the running reply no longer apply.
+            self.clear_transient();
+        }
     }
 
     fn status_text(&self) -> String {
         match &self.link {
             Link::Starting => "starting smiddy daemon...".into(),
-            Link::Connected { build } => format!("connected · daemon {build}"),
+            Link::Connected { build, pid } => format!("connected · daemon {build} pid {pid}"),
             Link::Reconnecting(m) => format!("reconnecting: {m}"),
+            Link::Stopping { running: 0 } => "daemon stopping".into(),
+            Link::Stopping { running } => {
+                format!("daemon stopping, {running} running · Ctrl+C to cancel")
+            }
+            Link::Stopped => "daemon stopped · quit and run smiddy to start it again".into(),
             Link::Failed(m) => format!("cannot reach the daemon: {m}"),
         }
     }
 
-    fn transcript(&self) -> Vec<Line<'static>> {
+    /// Transcript lines with the turn each belongs to.
+    fn transcript_owned(&self) -> Vec<(Line<'static>, Option<i64>)> {
+        let mut owned: Vec<(Line<'static>, Option<i64>)> = Vec::new();
+        let lines = self.transcript_lines(&mut |n, turn| {
+            owned.extend(std::iter::repeat_n((Line::raw(""), turn), n));
+        });
+        for (slot, l) in owned.iter_mut().zip(lines) {
+            slot.0 = l;
+        }
+        owned
+    }
+
+    /// Build the transcript; `owner(n, turn)` is told after each group of
+    /// `n` lines which turn they belong to.
+    fn transcript_lines(&self, owner: &mut dyn FnMut(usize, Option<i64>)) -> Vec<Line<'static>> {
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let dim = Style::default().add_modifier(Modifier::DIM);
         let mut lines: Vec<Line<'static>> = Vec::new();
-        if self.turns.is_empty() && self.queued.is_none() {
+        if self.turns.is_empty() && self.queued.is_none() && self.can_send() {
             lines.push(Line::styled(
-                "Type a prompt and press Enter. Replies keep running if you detach.",
+                "Type a prompt and press Enter (Alt+Enter or Ctrl+J for a new line). Replies keep running if you detach.",
                 dim,
             ));
         }
-        for t in &self.turns {
+        let last = self.turns.len().saturating_sub(1);
+        let mut counted = 0;
+        for (i, t) in self.turns.iter().enumerate() {
             if !lines.is_empty() {
                 lines.push(Line::raw(""));
+            }
+            owner(lines.len() - counted, None);
+            counted = lines.len();
+            if t.cut_bytes > 0 {
+                lines.push(Line::styled(
+                    format!(
+                        "  [{} KiB of this turn are not shown; Ctrl+O inspects all of it]",
+                        t.cut_bytes.div_ceil(1024)
+                    ),
+                    dim,
+                ));
             }
             push_text(&mut lines, "you: ", bold, &t.prompt);
             for (a, text, state) in &t.superseded {
@@ -462,6 +739,9 @@ impl App {
             if !t.reply.is_empty() {
                 push_text(&mut lines, "smiddy: ", bold, &t.reply);
             }
+            // Only the latest turn can be retried, and only while a daemon
+            // takes new work; say so only then.
+            let retry = i == last && !matches!(self.link, Link::Stopping { .. } | Link::Stopped);
             let activity = match &t.state {
                 TurnState::Waiting => Some("waiting for the provider...".to_string()),
                 TurnState::Streaming if t.reply.is_empty() && t.reasoning_bytes > 0 => {
@@ -469,18 +749,27 @@ impl App {
                 }
                 TurnState::Streaming => Some("streaming...".into()),
                 TurnState::Done => None,
-                TurnState::Failed(m) => {
+                TurnState::Failed(m) if retry => {
                     Some(format!("failed: {m}. Ctrl+R retries as a new attempt."))
                 }
-                TurnState::Cancelled => Some("cancelled. Ctrl+R retries as a new attempt.".into()),
-                TurnState::Interrupted => Some(
+                TurnState::Failed(m) => Some(format!("failed: {m}")),
+                TurnState::Cancelled if retry => {
+                    Some("cancelled. Ctrl+R retries as a new attempt.".into())
+                }
+                TurnState::Cancelled => Some("cancelled".into()),
+                TurnState::Interrupted if retry => Some(
                     "interrupted: the daemon stopped before this reply finished. Ctrl+R retries as a new, possibly billed attempt."
                         .into(),
                 ),
+                TurnState::Interrupted => {
+                    Some("interrupted: the daemon stopped before this reply finished".into())
+                }
             };
             if let Some(a) = activity {
                 lines.push(Line::styled(format!("  [{a}]"), dim));
             }
+            owner(lines.len() - counted, Some(t.turn));
+            counted = lines.len();
         }
         if let Link::Failed(m) = &self.link {
             if !lines.is_empty() {
@@ -488,7 +777,7 @@ impl App {
             }
             push_text(&mut lines, "error: ", bold, m);
             lines.push(Line::styled(
-                "  [your draft is kept; fix the problem and start smiddy again]",
+                "  [nothing can be sent from this client; quit with Ctrl+Q and run smiddy again]",
                 dim,
             ));
         }
@@ -497,22 +786,26 @@ impl App {
                 lines.push(Line::raw(""));
             }
             push_text(&mut lines, "you: ", bold, q);
-            lines.push(Line::styled("  [will send when the daemon is ready]", dim));
+            lines.push(Line::styled("  [waiting to be sent]", dim));
         }
+        owner(lines.len() - counted, None);
         lines
     }
 
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
         if let Some(ins) = &self.inspector {
-            let mut status = self.status_text();
-            if let Some(n) = &self.notice {
-                status = format!("{n} · {status}");
+            let mut parts: Vec<String> = Vec::new();
+            if let Some((n, _)) = &self.notice {
+                parts.push(n.clone());
             }
-            ins.draw(f, area, &status);
+            parts.push(self.status_text());
+            ins.draw(f, area, &parts.join(" · "));
             return;
         }
-        let composer_h = composer_height(&self.composer.text, area.width);
+        let inner_w = area.width.max(1) as usize;
+        let draft_rows = composer_rows(&self.composer.text, inner_w);
+        let composer_h = (draft_rows.len().min(7) + 1) as u16;
         let [main, status, composer] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(1),
@@ -520,31 +813,72 @@ impl App {
         ])
         .areas(area);
 
-        let lines = self.transcript();
-        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let total = para.line_count(main.width) as u16;
-        let max_scroll = total.saturating_sub(main.height);
-        let scroll = max_scroll.saturating_sub(self.scroll_up.min(max_scroll));
-        f.render_widget(para.scroll((scroll, 0)), main);
-        self.viewed_turn
-            .set(self.turn_at_line(main.width, scroll + main.height.saturating_sub(1)));
-
-        let mut status_line = self.status_text();
-        if let Some(n) = &self.notice {
-            status_line = format!("{n} · {status_line}");
+        // Wrap ourselves and render only the visible rows, so arbitrarily
+        // long histories never overflow a 16-bit scroll offset.
+        let width = main.width.max(1) as usize;
+        let mut rows = Vec::new();
+        let mut owners = Vec::new();
+        for (line, turn) in self.transcript_owned() {
+            let wrapped = wrap_lines(vec![line], width);
+            owners.extend(std::iter::repeat_n(turn, wrapped.len()));
+            rows.extend(wrapped);
         }
-        let hints = if self.running() {
+        let height = main.height as usize;
+        let bottom = rows.len().saturating_sub(height);
+        // While anchored the view stays put, also when the transcript has
+        // not grown past the anchor yet; only PageDown resumes following.
+        let top = match self.anchor {
+            Some(a) => a.min(bottom),
+            None => bottom,
+        };
+        self.view.set((top, height, bottom));
+        // The last turn with a row on screen: what Ctrl+O inspects when
+        // scrolled back.
+        let shown_end = (top + height).min(owners.len());
+        self.viewed_turn.set(
+            owners[top.min(shown_end)..shown_end]
+                .iter()
+                .rev()
+                .find_map(|t| *t),
+        );
+        let visible: Vec<Line> = rows.into_iter().skip(top).take(height).collect();
+        f.render_widget(Paragraph::new(visible), main);
+
+        // Status parts, most important first: the notice, the scroll state,
+        // then the connection. Lower parts are dropped whole when the line
+        // is too narrow; only the first part is ever cut, at a word.
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((n, _)) = &self.notice {
+            parts.push(n.clone());
+        }
+        if self.anchor.is_some() {
+            parts.push("scrolled up · PageDown returns".into());
+        }
+        parts.push(self.status_text());
+        let stopped = !self.can_send();
+        // A notice says something the user must read; the Inspector hint
+        // gives way to it.
+        let inspect = !self.turns.is_empty() && self.notice.is_none();
+        let hints = if self.confirming_quit {
+            "Ctrl+Q quit · other keys edit"
+        } else if self.running() && inspect {
             "Ctrl+C cancel · Ctrl+O inspect · Ctrl+Q detach"
-        } else if self.retryable().is_some() {
+        } else if self.running() {
+            "Ctrl+C cancel · Ctrl+Q detach"
+        } else if stopped {
+            "Ctrl+Q quit"
+        } else if self.retryable().is_some() && inspect {
             "Enter send · Ctrl+R retry · Ctrl+O inspect · Ctrl+Q detach"
-        } else if !self.turns.is_empty() {
+        } else if self.retryable().is_some() {
+            "Enter send · Ctrl+R retry · Ctrl+Q detach"
+        } else if inspect {
             "Enter send · Ctrl+O inspect · Ctrl+Q detach"
         } else {
             "Enter send · Ctrl+Q detach"
         };
         let width = status.width as usize;
         let room = width.saturating_sub(hints.width() + 1);
-        let shown: String = truncate_width(&status_line, room);
+        let shown = fit_parts(&parts, room);
         let pad = width.saturating_sub(shown.width() + hints.width());
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -557,60 +891,124 @@ impl App {
 
         let block = Block::default().borders(Borders::TOP).title(" prompt ");
         let inner = block.inner(composer);
-        f.render_widget(
-            Paragraph::new(sanitize(&self.composer.text))
-                .wrap(Wrap { trim: false })
-                .block(block),
-            composer,
-        );
-        if inner.width > 0 && inner.height > 0 {
-            let before = sanitize(&self.composer.text[..self.composer.cursor]);
-            let col = before.width() as u16;
-            let (row, col) = (col / inner.width, col % inner.width);
-            f.set_cursor_position(Position::new(
-                inner.x + col,
-                inner.y + row.min(inner.height - 1),
-            ));
+        f.render_widget(block, composer);
+        if inner.width == 0 || inner.height == 0 {
+            return;
         }
+        // Keep the cursor's row visible when the draft is taller than the box.
+        let (crow, ccol) = cursor_cell(&self.composer, inner.width as usize);
+        let first = (crow + 1).saturating_sub(inner.height as usize);
+        let shown_rows: Vec<Line> = composer_rows(&self.composer.text, inner.width as usize)
+            .into_iter()
+            .skip(first)
+            .take(inner.height as usize)
+            .map(Line::raw)
+            .collect();
+        f.render_widget(Paragraph::new(shown_rows), inner);
+        f.set_cursor_position(Position::new(
+            inner.x + (ccol as u16).min(inner.width - 1),
+            inner.y + (crow - first) as u16,
+        ));
     }
 }
 
-impl App {
-    /// The turn whose text covers wrapped line `line` of the transcript.
-    fn turn_at_line(&self, width: u16, line: u16) -> Option<i64> {
-        let mut seen = 0usize;
-        let mut found = None;
-        let lines = self.transcript_with_turns();
-        for (l, turn) in lines {
-            seen += Paragraph::new(l)
-                .wrap(Wrap { trim: false })
-                .line_count(width)
-                .max(1);
-            if turn.is_some() {
-                found = turn;
-            }
-            if seen > line as usize {
-                break;
-            }
+/// The draft as display rows of at most `width` columns, each paired with
+/// the byte range of the draft it shows. Wrapping is per character so the
+/// cursor maps exactly.
+fn composer_layout(text: &str, width: usize) -> Vec<(String, usize, usize)> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut row_start = 0;
+    let mut col = 0;
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            rows.push((row, row_start, i));
+            row = String::new();
+            row_start = i + 1;
+            col = 0;
+            continue;
         }
-        found
+        let shown = sanitize(&c.to_string());
+        let w = shown.width();
+        if col + w > width && col > 0 {
+            rows.push((std::mem::take(&mut row), row_start, i));
+            row_start = i;
+            col = 0;
+        }
+        row.push_str(&shown);
+        col += w;
     }
+    rows.push((row, row_start, text.len()));
+    // A cursor after a row that fills the width exactly sits on the next,
+    // empty row; give it one so the layout and the cursor agree.
+    let last = &rows[rows.len() - 1];
+    if last.2 == text.len() && last.0.width() >= width {
+        rows.push((String::new(), text.len(), text.len()));
+    }
+    rows
+}
 
-    fn transcript_with_turns(&self) -> Vec<(Line<'static>, Option<i64>)> {
-        // Mirror `transcript`: blank separators then each turn's lines.
-        let lines = self.transcript();
-        let mut owners = Vec::with_capacity(lines.len());
-        let mut turn_iter = self.turns.iter().map(|t| t.turn);
-        let mut current: Option<i64> = None;
-        for l in &lines {
-            let starts_turn = l.spans.first().is_some_and(|s| s.content == "you: ");
-            if starts_turn {
-                current = turn_iter.next().or(current);
-            }
-            owners.push(current);
+/// Join status parts with " · " within `max` columns: whole parts are
+/// dropped from the end; the first part alone is cut at a word with "...".
+fn fit_parts(parts: &[String], max: usize) -> String {
+    let mut out = String::new();
+    for p in parts {
+        let joined = if out.is_empty() {
+            p.clone()
+        } else {
+            format!("{out} · {p}")
+        };
+        if joined.width() <= max {
+            out = joined;
+        } else if out.is_empty() {
+            return cut_at_word(p, max);
+        } else {
+            break;
         }
-        lines.into_iter().zip(owners).collect()
     }
+    out
+}
+
+fn cut_at_word(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let budget = max.saturating_sub(3);
+    let mut end = 0;
+    let mut w = 0;
+    for (i, c) in s.char_indices() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > budget {
+            break;
+        }
+        w += cw;
+        end = i + c.len_utf8();
+    }
+    let cut = s[..end].rfind(' ').filter(|i| *i > 0).unwrap_or(end);
+    format!("{}...", s[..cut].trim_end())
+}
+
+fn composer_rows(text: &str, width: usize) -> Vec<String> {
+    composer_layout(text, width)
+        .into_iter()
+        .map(|(r, _, _)| r)
+        .collect()
+}
+
+/// Row and column of the cursor in the composer layout.
+fn cursor_cell(c: &Composer, width: usize) -> (usize, usize) {
+    let layout = composer_layout(&c.text, width);
+    for (n, (_, start, end)) in layout.iter().enumerate() {
+        let next_start = layout.get(n + 1).map(|r| r.1);
+        // The cursor belongs to this row if it lies within it, and is not
+        // at a soft-wrap boundary that the next row starts at.
+        if c.cursor >= *start && c.cursor <= *end && next_start != Some(c.cursor) {
+            let col = sanitize(&c.text[*start..c.cursor]).width();
+            return (n, col.min(width.max(1) - 1));
+        }
+    }
+    (layout.len().saturating_sub(1), 0)
 }
 
 fn state_of(status: &str, error: Option<String>) -> TurnState {
@@ -650,23 +1048,6 @@ fn push_text(lines: &mut Vec<Line<'static>>, label: &str, style: Style, text: &s
     }
 }
 
-fn composer_height(text: &str, width: u16) -> u16 {
-    let w = width.max(1) as usize;
-    let rows = (sanitize(text).width() + 1).div_ceil(w).max(1);
-    (rows as u16 + 1).min(8)
-}
-
-fn truncate_width(s: &str, max: usize) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if out.width() + c.to_string().width() > max {
-            break;
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Text from a frame event's chunks, for tests and tools.
 pub fn frame_text(data: &Value) -> String {
     data["chunks"]
@@ -686,17 +1067,55 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use serde_json::json;
 
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
 
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn ev(seq: i64, kind: &str, turn: i64, attempt: i64, data: Value) -> Event {
+        Event {
+            seq,
+            v: 1,
+            kind: kind.into(),
+            ts: 0,
+            session: "s".into(),
+            turn: Some(turn),
+            step: None,
+            attempt: Some(attempt),
+            offset_ms: None,
+            data,
+        }
+    }
+
+    fn render(app: &App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+    }
+
     #[test]
     fn composer_edits_multibyte() {
         let mut app = App::new();
-        for c in "h\u{e9}!".chars() {
-            app.key(key(KeyCode::Char(c)));
-        }
+        type_str(&mut app, "h\u{e9}!");
         app.key(key(KeyCode::Left));
         app.key(key(KeyCode::Backspace));
         assert_eq!(app.composer.text, "h!");
@@ -704,20 +1123,395 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_are_escaped() {
+    fn control_characters_are_escaped_and_tabs_expanded() {
         assert_eq!(sanitize("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+        assert_eq!(sanitize("\tx"), "    x");
+    }
+
+    #[test]
+    fn tab_indented_text_keeps_its_indentation_on_screen() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(
+            2,
+            "stream.frame",
+            1,
+            1,
+            json!({"chunks": [{"k": "text", "t": "fn x() {\n\tbody();\n}"}]}),
+        ));
+        let screen = render(&app, 40, 10);
+        assert!(screen.contains("    body();"), "{screen}");
     }
 
     #[test]
     fn renders_at_small_size_before_connect() {
         let mut app = App::new();
-        for c in "early".chars() {
-            app.key(key(KeyCode::Char(c)));
+        type_str(&mut app, "early");
+        let screen = render(&app, 80, 24);
+        assert!(screen.contains("starting smiddy daemon"));
+        assert!(screen.contains("early"));
+    }
+
+    #[test]
+    fn busy_and_cancel_notices_clear_when_the_reply_ends() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.started", 1, 1, json!({})));
+        app.notify(
+            "a reply is still running in this session; wait for it or cancel it first",
+            NoticeKind::Transient,
+        );
+        assert!(render(&app, 120, 10).contains("still running"));
+        app.apply(&ev(3, "attempt.settled", 1, 1, json!({})));
+        let screen = render(&app, 120, 10);
+        assert!(!screen.contains("still running"), "{screen}");
+        assert!(screen.contains("Enter send"));
+
+        app.apply(&ev(4, "turn.admitted", 2, 1, json!({"text": "q2"})));
+        app.apply(&ev(5, "attempt.started", 2, 1, json!({})));
+        app.notify("a reply is still running", NoticeKind::Transient);
+        app.apply(&ev(6, "attempt.cancelled", 2, 1, json!({})));
+        assert!(!render(&app, 120, 10).contains("still running"));
+    }
+
+    #[test]
+    fn sticky_notices_survive_reply_end() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.notify("the daemon never received your prompt", NoticeKind::Sticky);
+        app.apply(&ev(2, "attempt.settled", 1, 1, json!({})));
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn retry_hint_only_on_the_latest_turn() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "one"})));
+        app.apply(&ev(2, "attempt.cancelled", 1, 1, json!({})));
+        app.apply(&ev(3, "turn.admitted", 2, 1, json!({"text": "two"})));
+        app.apply(&ev(4, "attempt.settled", 2, 1, json!({})));
+        let screen = render(&app, 120, 12);
+        assert!(screen.contains("[cancelled]"), "{screen}");
+        assert!(!screen.contains("Ctrl+R"), "{screen}");
+    }
+
+    #[test]
+    fn page_up_stays_put_while_text_streams() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.started", 1, 1, json!({})));
+        let mut seq = 3;
+        let mut push = |app: &mut App, n: usize| {
+            for i in 0..n {
+                app.apply(&ev(
+                    seq,
+                    "stream.frame",
+                    1,
+                    1,
+                    json!({"chunks": [{"k": "text", "t": format!("line{i}\n")}]}),
+                ));
+                seq += 1;
+            }
+        };
+        push(&mut app, 60);
+        render(&app, 120, 12);
+        app.key(key(KeyCode::PageUp));
+        let before = render(&app, 120, 12);
+        push(&mut app, 20);
+        let after = render(&app, 120, 12);
+        let body = |s: &str| s.lines().take(10).collect::<Vec<_>>().join("\n");
+        assert_eq!(body(&before), body(&after));
+        assert!(after.contains("scrolled up"));
+        // PageDown back to the end resumes following.
+        for _ in 0..20 {
+            app.key(key(KeyCode::PageDown));
+            render(&app, 120, 12);
         }
-        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        push(&mut app, 1);
+        let screen = render(&app, 120, 12);
+        assert!(!screen.contains("scrolled up"), "{screen}");
+    }
+
+    #[test]
+    fn very_long_histories_still_show_the_end() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        let text: String = (0..70_000).map(|i| format!("r{i}\n")).collect();
+        app.apply(&ev(
+            2,
+            "stream.frame",
+            1,
+            1,
+            json!({"chunks": [{"k": "text", "t": text}]}),
+        ));
+        let screen = render(&app, 40, 8);
+        assert!(screen.contains("r69999"), "{screen}");
+    }
+
+    #[test]
+    fn composer_cursor_follows_wrapped_and_tall_drafts() {
+        let mut app = App::new();
+        // Word-like text that a word wrapper would break differently.
+        type_str(&mut app, &"abcdefg hij ".repeat(30));
+        // 19 columns: the draft does not end exactly at a row boundary.
+        let mut term = Terminal::new(TestBackend::new(19, 12)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
-        let buf = format!("{:?}", term.backend().buffer());
-        assert!(buf.contains("starting smiddy daemon"));
-        assert!(buf.contains("early"));
+        let pos = term.get_cursor_position().unwrap();
+        let buf = term.backend().buffer().clone();
+        // The cell left of the cursor shows the last typed character.
+        let left = buf[(pos.x.saturating_sub(1), pos.y)].symbol().to_string();
+        assert_eq!(left, " ", "cursor after the trailing space");
+        let before = buf[(pos.x.saturating_sub(2), pos.y)].symbol().to_string();
+        assert_eq!(before, "j");
+        assert!(pos.y < 12);
+    }
+
+    #[test]
+    fn paste_never_submits() {
+        let mut app = App::new();
+        app.paste("line one\r\nline two\rthree");
+        assert_eq!(app.composer.text, "line one\nline two\nthree");
+        assert_eq!(
+            app.key(key(KeyCode::Enter)),
+            Action::Submit("line one\nline two\nthree".into())
+        );
+    }
+
+    #[test]
+    fn returning_a_queued_prompt_keeps_the_newer_draft() {
+        let mut app = App::new();
+        app.queued = Some("first".into());
+        type_str(&mut app, "second");
+        app.key(ctrl('c'));
+        assert_eq!(app.composer.text, "first\nsecond");
+        assert!(app.queued.is_none());
+    }
+
+    #[test]
+    fn a_stopping_daemon_sends_nothing_and_promises_nothing() {
+        let mut app = App::new();
+        app.link = Link::Stopping { running: 1 };
+        type_str(&mut app, "later");
+        assert!(render(&app, 100, 6).contains("daemon stopping, 1 running · Ctrl+C to cancel"));
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.composer.text, "later");
+        assert!(app.queued.is_none());
+        let screen = render(&app, 160, 6);
+        assert!(screen.contains("quitting discards your text"), "{screen}");
+        assert!(!screen.contains("kept"), "{screen}");
+    }
+
+    #[test]
+    fn a_failed_client_offers_no_send_and_queues_nothing() {
+        let mut app = App::new();
+        app.link = Link::Failed("the daemon is stopping; run `smiddy cancel`".into());
+        type_str(&mut app, "hello");
+        let screen = render(&app, 120, 8);
+        assert!(!screen.contains("Enter send"), "{screen}");
+        assert!(!screen.contains("kept"), "{screen}");
+        assert!(screen.contains("smiddy cancel"), "{screen}");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert!(app.queued.is_none());
+        assert!(!render(&app, 120, 8).contains("waiting to be sent"));
+    }
+
+    #[test]
+    fn a_client_that_cannot_send_says_so_in_full_at_80_columns_and_no_more() {
+        for link in [
+            Link::Stopped,
+            Link::Failed("the daemon is stopping; run `smiddy cancel`".into()),
+        ] {
+            let mut app = App::new();
+            app.link = link;
+            // No "type a prompt" invitation where nothing can be sent.
+            assert!(!render(&app, 80, 24).contains("Type a prompt"));
+            type_str(&mut app, "draft");
+            app.key(key(KeyCode::Enter));
+            let screen = render(&app, 80, 24);
+            assert!(
+                screen.contains("Cannot send here; quitting discards your text."),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_quit_warning_fits_at_80_columns() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.failed", 1, 1, json!({"error": "x"})));
+        type_str(&mut app, "draft");
+        app.confirming_quit = true;
+        app.notify(
+            "Unsent text is not kept. Ctrl+Q again quits.",
+            NoticeKind::Sticky,
+        );
+        let screen = render(&app, 80, 24);
+        assert!(
+            screen.contains("Unsent text is not kept. Ctrl+Q again quits."),
+            "{screen}"
+        );
+        assert!(screen.contains("Ctrl+Q quit · other keys edit"), "{screen}");
+    }
+
+    #[test]
+    fn after_the_quit_warning_only_ctrl_q_quits_and_enter_never_sends() {
+        let mut app = App::new();
+        type_str(&mut app, "unfinished");
+        app.confirming_quit = true;
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.composer.text, "unfinished");
+        assert!(!app.confirming_quit);
+        app.confirming_quit = true;
+        assert_eq!(app.key(ctrl('c')), Action::None);
+        app.confirming_quit = true;
+        assert_eq!(app.key(ctrl('r')), Action::None);
+        app.confirming_quit = true;
+        // Typing dismisses the warning and edits.
+        assert_eq!(app.key(key(KeyCode::Char('x'))), Action::None);
+        assert_eq!(app.composer.text, "unfinishedx");
+        app.confirming_quit = true;
+        assert_eq!(app.key(ctrl('q')), Action::ConfirmQuit);
+    }
+
+    #[test]
+    fn a_stopped_daemon_offers_no_send_and_one_state() {
+        let mut app = App::new();
+        app.link = Link::Stopped;
+        type_str(&mut app, "hello");
+        let screen = render(&app, 120, 6);
+        assert!(!screen.contains("Enter send"), "{screen}");
+        assert!(screen.contains("Ctrl+Q quit"), "{screen}");
+        assert!(screen.contains("daemon stopped"), "{screen}");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        let screen = render(&app, 200, 6);
+        assert!(screen.contains("daemon stopped"), "{screen}");
+        assert!(screen.contains("quitting discards your text"), "{screen}");
+        assert!(!screen.contains("kept"), "{screen}");
+        assert!(!screen.contains("stopping"), "{screen}");
+        assert_eq!(app.composer.text, "hello");
+    }
+
+    #[test]
+    fn narrow_status_drops_whole_parts_and_cuts_at_words() {
+        let mut app = App::new();
+        app.link = Link::Connected {
+            build: "0.1.0+abcdef123456".into(),
+            pid: 4242,
+        };
+        app.notify(
+            "a reply is still running in this session; wait for it or cancel it first",
+            NoticeKind::Transient,
+        );
+        let screen = render(&app, 80, 6);
+        let status = screen
+            .lines()
+            .find(|l| l.contains("Ctrl+Q"))
+            .unwrap()
+            .to_string();
+        // The connection part is dropped whole, not cut to "daemo".
+        assert!(!status.contains("daemo"), "{status}");
+        assert!(status.contains("..."), "{status}");
+        // The notice is cut between words.
+        let notice = status.split("...").next().unwrap();
+        assert!(
+            notice.ends_with(|c: char| c.is_alphanumeric() || c == ';'),
+            "{status}"
+        );
+        assert_eq!(fit_parts(&["ab cd".into(), "ef".into()], 7), "ab cd");
+        assert_eq!(cut_at_word("alpha beta gamma", 12), "alpha...");
+    }
+
+    #[test]
+    fn an_exact_width_composer_row_stays_visible() {
+        let mut app = App::new();
+        // 80 columns of text in an 80 column terminal: one full row.
+        type_str(&mut app, &"x".repeat(80));
+        let screen = render(&app, 80, 8);
+        assert!(screen.contains(&"x".repeat(80)), "{screen}");
+        let mut term = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let pos = term.get_cursor_position().unwrap();
+        assert!(pos.y < 8);
+        // Twice the width, and with the cursor moved back into the text.
+        type_str(&mut app, &"y".repeat(80));
+        assert!(render(&app, 80, 8).contains(&"y".repeat(80)));
+        app.key(key(KeyCode::Home));
+        assert!(render(&app, 80, 8).contains(&"x".repeat(80)));
+    }
+
+    #[test]
+    fn page_up_then_page_down_resumes_following() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.started", 1, 1, json!({})));
+        let mut seq = 3;
+        let mut push = |app: &mut App, from: usize, n: usize| {
+            for i in from..from + n {
+                app.apply(&ev(
+                    seq,
+                    "stream.frame",
+                    1,
+                    1,
+                    json!({"chunks": [{"k": "text", "t": format!("line{i}\n")}]}),
+                ));
+                seq += 1;
+            }
+        };
+        push(&mut app, 0, 60);
+        render(&app, 100, 12);
+        app.key(key(KeyCode::PageUp));
+        render(&app, 100, 12);
+        app.key(key(KeyCode::PageDown));
+        render(&app, 100, 12);
+        // Back at the end: new lines keep showing, many of them.
+        push(&mut app, 60, 40);
+        let screen = render(&app, 100, 12);
+        assert!(screen.contains("line99"), "{screen}");
+        assert!(!screen.contains("scrolled up"), "{screen}");
+    }
+
+    #[test]
+    fn a_sticky_notice_clears_once_its_prompt_is_admitted() {
+        let mut app = App::new();
+        app.notify("the daemon never received your prompt", NoticeKind::Sticky);
+        app.clear_sticky();
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn page_up_with_nothing_above_keeps_following() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.started", 1, 1, json!({})));
+        render(&app, 100, 12);
+        app.key(key(KeyCode::PageUp));
+        assert!(app.anchor.is_none());
+        for i in 0..40 {
+            app.apply(&ev(
+                3 + i,
+                "stream.frame",
+                1,
+                1,
+                json!({"chunks": [{"k": "text", "t": format!("line{i}\n")}]}),
+            ));
+        }
+        let screen = render(&app, 100, 12);
+        assert!(screen.contains("line39"), "{screen}");
+        assert!(!screen.contains("scrolled up"), "{screen}");
+    }
+
+    #[test]
+    fn no_retry_hint_while_the_daemon_stops() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.cancelled", 1, 1, json!({})));
+        assert!(render(&app, 120, 8).contains("Ctrl+R retries"));
+        for link in [Link::Stopping { running: 0 }, Link::Stopped] {
+            app.link = link;
+            let screen = render(&app, 120, 8);
+            assert!(!screen.contains("Ctrl+R"), "{screen}");
+            assert_eq!(app.key(ctrl('r')), Action::None);
+        }
     }
 }

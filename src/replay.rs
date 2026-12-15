@@ -11,9 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -347,7 +345,9 @@ impl Verdict {
 }
 
 /// What the replay must end in: a recording that never reached `[DONE]`
-/// cannot settle, whatever was recorded.
+/// cannot settle, whatever was recorded. A provider error is not recorded
+/// as a chunk (its text can echo the request), so a failed attempt replays
+/// as its prefix breaking off: interrupted.
 pub fn expected_terminal(rec: &Recording) -> String {
     let complete = rec.chunks.iter().any(|c| c["k"] == "done");
     if rec.terminal == "attempt.settled" && complete {
@@ -372,15 +372,11 @@ pub fn run(rec: &Recording, speed: f64, scratch: &Path) -> Result<Verdict, Strin
         .build()
         .map_err(|e| e.to_string())?;
     let d = rt.block_on(async {
-        let d = Arc::new(Daemon {
-            http: crate::providers::http_client()?,
-            paths: paths.clone(),
+        let d = Arc::new(Daemon::new(
+            paths.clone(),
             store,
-            running: Mutex::new(HashMap::new()),
-            stopping: AtomicBool::new(false),
-            stop_signal: tokio::sync::Notify::new(),
-            route: Route::Simulated(sim.clone()),
-        });
+            Route::Simulated(sim.clone()),
+        )?);
         seed(&d, rec).await?;
         let started = Instant::now();
         let (_tx, rx) = tokio::sync::watch::channel(false);

@@ -35,7 +35,7 @@ fn client_starts_detached_daemon_and_keeps_early_keys() {
 
     // Submitting before the daemon is ready queues the prompt.
     pty.type_text("\r");
-    pty.wait_for("will send when the daemon is ready", T);
+    pty.wait_for("waiting to be sent", T);
 
     pty.wait_for("connected", T);
     pty.wait_for("You said: hello early.", T);
@@ -60,15 +60,14 @@ fn client_starts_detached_daemon_and_keeps_early_keys() {
     // Versioned hello names protocol and build.
     let mut c = Client::try_connect(&home).unwrap();
     let hello = c.hello().unwrap();
-    assert_eq!(hello["protocol"], 1);
-    assert!(hello["build"].as_str().unwrap().starts_with("0.1.0+"));
+    assert_eq!(hello["protocol"], smiddy::protocol::PROTOCOL);
+    assert_eq!(hello["build"], smiddy::ids::BUILD);
     assert_eq!(hello["pid"], daemon);
 
     // Closing the client leaves the daemon running.
     assert!(pty.quit().success());
     std::thread::sleep(Duration::from_millis(100));
-    assert!(alive(daemon));
-    Client::connect(&home);
+    assert_eq!(home.answering_pid(), Some(daemon));
 }
 
 #[test]
@@ -79,9 +78,47 @@ fn hello_must_come_first_and_match_protocol() {
     let r = c.call(serde_json::json!({"type": "status"}));
     assert_eq!(r["code"], "hello_required");
 
-    let mut c = Client::try_connect(&home).unwrap();
-    let r = c.call(serde_json::json!({"type": "hello", "protocol": 99, "build": "future"}));
-    assert_eq!(r["code"], "incompatible");
+    // Both a newer and an older (protocol 1, pre-release) client are refused.
+    for v in [99, 1] {
+        let mut c = Client::try_connect(&home).unwrap();
+        let r = c.call(serde_json::json!({"type": "hello", "protocol": v, "build": "other"}));
+        assert_eq!(r["code"], "incompatible", "{v}: {r}");
+    }
+}
+
+#[test]
+fn a_database_from_a_pre_release_build_is_refused_untouched() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.path.join("data")).unwrap();
+    std::fs::set_permissions(
+        home.path.join("data"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let db = home.db();
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '1');
+             CREATE TABLE turns (session TEXT, turn INTEGER, status TEXT,
+                 cancel_requested INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&db).unwrap();
+    let mut cmd = home.command();
+    cmd.arg("daemon");
+    let out = home.output_within(cmd, Duration::from_secs(20));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("schema version 1"), "{err}");
+    assert!(err.contains("data/"), "{err}");
+    assert_eq!(std::fs::read(&db).unwrap(), before, "database unchanged");
+    for ext in ["sqlite-wal", "sqlite-shm", "sqlite-journal"] {
+        assert!(!db.with_extension(ext).exists(), "{ext} created");
+    }
+    assert!(!home.socket().exists());
 }
 
 #[test]
@@ -93,7 +130,9 @@ fn unsafe_home_is_refused() {
         std::fs::Permissions::from_mode(0o777),
     )
     .unwrap();
-    let out = home.command().arg("daemon").output().unwrap();
+    let mut cmd = home.command();
+    cmd.arg("daemon");
+    let out = home.output_within(cmd, Duration::from_secs(20));
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("allow other users"), "{err}");
@@ -104,11 +143,9 @@ fn unsafe_home_is_refused() {
 fn overlong_socket_path_is_refused_with_advice() {
     let home = Home::new();
     let deep = home.path.join("x".repeat(110));
-    let out = std::process::Command::new(bin())
-        .arg("daemon")
-        .env("SMIDDY_HOME", &deep)
-        .output()
-        .unwrap();
+    let mut cmd = std::process::Command::new(bin());
+    cmd.arg("daemon").env("SMIDDY_HOME", &deep);
+    let out = home.output_within(cmd, Duration::from_secs(20));
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("shorter directory"), "{err}");

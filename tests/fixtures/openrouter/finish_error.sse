@@ -1,0 +1,6 @@
+data: {"id":"gen-fixture-10","choices":[{"index":0,"delta":{"content":"Half an ans"},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-10","choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}
+
+data: [DONE]
+

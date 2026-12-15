@@ -49,16 +49,20 @@ fn head(state: &str) -> Vec<TurnHead> {
     }]
 }
 
-fn stop(home: &Home, d: Daemon) {
-    let pid = d.0.id() as i32;
-    let out = home.command().arg("stop").output().unwrap();
-    assert!(out.status.success());
+/// `smiddy stop` over the home's socket, then reap our own daemon child.
+fn stop(home: &Home, mut d: Daemon) {
+    let out = home.output_within(home.command_with("stop"), T);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let deadline = Instant::now() + T;
-    while alive(pid) && Instant::now() < deadline {
+    while d.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!alive(pid), "daemon stopped");
-    drop(d);
+    assert!(home.wait_no_daemon(T));
 }
 
 #[test]

@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const T: Duration = Duration::from_secs(20);
 
@@ -108,19 +108,14 @@ fn inspect_a_live_reply_reopen_it_after_restart_and_replay_it() {
     // Quit, stop the daemon after the reply finishes, start again.
     assert!(pty.quit().success());
     home.wait_for_kind("attempt.settled", 1, T);
-    let pid = home.daemon_pid().unwrap();
-    assert!(home
-        .command()
-        .arg("stop")
-        .output()
-        .unwrap()
-        .status
-        .success());
-    let deadline = Instant::now() + T;
-    while alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!alive(pid));
+    // The client started this daemon; stop it the way a user does.
+    let out = home.output_within(home.command_with("stop"), T);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(home.wait_no_daemon(T), "the daemon stopped");
 
     let mut pty = Pty::spawn(home.command(), 40, 120);
     pty.wait_for("word120.", T);

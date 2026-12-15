@@ -1,0 +1,6 @@
+data: {"id":"gen-fixture-11","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}
+
+data: {"error":{"code":"sk-fixture-echoed-key-1234","message":"x"}}
+
+data: [DONE]
+

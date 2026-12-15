@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::ids::sha256_hex;
-use crate::paths::{check_secret_file, Paths};
+use crate::paths::{read_secret_file, Paths};
 
 pub const DEFAULT_SYSTEM_PROMPT: &str =
     "You are smiddy, a concise assistant in a terminal. Answer plainly.\n";
@@ -145,9 +145,7 @@ pub fn resolve_credential(paths: &Paths, cred: &CredentialRef) -> Result<String,
     let value = match cred {
         CredentialRef::Env(name) => std::env::var(name).ok(),
         CredentialRef::Secret(name) => {
-            check_secret_file(&paths.secrets)?;
-            let text = std::fs::read_to_string(&paths.secrets)
-                .map_err(|_| "cannot read secrets.json".to_string())?;
+            let text = read_secret_file(&paths.secrets)?;
             let map: BTreeMap<String, String> = serde_json::from_str(&text)
                 .map_err(|_| "secrets.json must be a JSON object of strings".to_string())?;
             map.get(name).cloned()
