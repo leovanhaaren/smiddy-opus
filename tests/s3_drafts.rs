@@ -544,11 +544,11 @@ fn typing_through_a_held_stream_keeps_every_character() {
         };
         if at_hold {
             held += 1;
-            let s = pty.contents();
-            assert!(
-                s.contains("streaming...") || s.contains("thinking..."),
-                "held mid-stream:\n{s}"
-            );
+            // The attempt start is committed before the held frame; the
+            // client shows it once that event arrived.
+            pty.wait_for_fn(T, |s| {
+                s.contains("streaming...") || s.contains("thinking...")
+            });
         }
         pty.type_text(p);
         want.push_str(p);
