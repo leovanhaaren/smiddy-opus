@@ -343,7 +343,7 @@ pub struct Pty {
 impl Pty {
     pub fn spawn(mut cmd: Command, rows: u16, cols: u16) -> Pty {
         let (mut master, mut slave) = (0, 0);
-        let mut ws = libc::winsize {
+        let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
@@ -355,7 +355,8 @@ impl Pty {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                // macOS declares `*mut`, Linux `*const`; neither writes it.
+                &ws as *const libc::winsize as *mut libc::winsize as _,
             )
         };
         assert_eq!(rc, 0, "openpty failed");
