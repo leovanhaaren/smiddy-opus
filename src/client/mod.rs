@@ -57,6 +57,10 @@ enum Msg {
     },
     /// Summaries of sessions that changed, from the sessions watch.
     SessionsChanged(Arc<Conn>, i64, Vec<crate::protocol::SessionSummary>),
+    /// The sessions watch of this connection ended.
+    SessionsEnded(Arc<Conn>),
+    /// Load the session list again on the current connection.
+    ReloadSessions,
     /// A new session was opened for this client.
     NewSession(Result<Response, String>),
     /// A seen marker could not be recorded.
@@ -283,26 +287,48 @@ fn spawn_sessions(conn: Arc<Conn>, after: Option<i64>, tx: mpsc::UnboundedSender
 /// Follow session summaries after `after` for the Workspace. Its end needs
 /// nothing: the session watch on the same connection notices a lost
 /// connection and reconnecting starts a new one.
-fn spawn_sessions_watch(conn: Arc<Conn>, after: i64, tx: mpsc::UnboundedSender<Msg>) {
+fn spawn_sessions_watch(
+    conn: Arc<Conn>,
+    after: i64,
+    tx: mpsc::UnboundedSender<Msg>,
+) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
-        let Ok((_, mut rx)) = conn.watch_sessions(after).await else {
-            return;
+        let mut rx = match conn.watch_sessions(after).await {
+            Ok((_, rx)) => rx,
+            Err(_) => {
+                let _ = tx.send(Msg::SessionsEnded(conn));
+                return;
+            }
         };
         while let Some(r) = rx.recv().await {
-            if let Response::Sessions {
-                high_water,
-                sessions,
-                ..
-            } = r
-            {
-                if tx
-                    .send(Msg::SessionsChanged(conn.clone(), high_water, sessions))
-                    .is_err()
-                {
-                    return;
+            match r {
+                Response::Sessions {
+                    high_water,
+                    sessions,
+                    ..
+                } => {
+                    if tx
+                        .send(Msg::SessionsChanged(conn.clone(), high_water, sessions))
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
+                Response::WatchEnded { .. } | Response::Error { .. } => break,
+                _ => {}
             }
         }
+        let _ = tx.send(Msg::SessionsEnded(conn));
+    })
+    .abort_handle()
+}
+
+/// Ask for the session list again after a pause (a refused list or an
+/// ended sessions watch).
+fn reload_sessions_later(tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = tx.send(Msg::ReloadSessions);
     });
 }
 
@@ -468,8 +494,11 @@ struct Client {
     watch_gen: u64,
     /// The daemon's id of the current watch, once known, for `unwatch`.
     watch_id: Option<u64>,
-    /// A new session was asked for and not answered yet.
-    opening_new: bool,
+    /// A new session was asked for and not answered yet, with the view
+    /// generation it was asked from.
+    opening_new: Option<u64>,
+    /// The running sessions watch, ended when its connection is replaced.
+    sessions_watch: Option<tokio::task::AbortHandle>,
 }
 
 impl Client {
@@ -641,11 +670,15 @@ impl Client {
         }
         app.switch_to(session);
         self.attach_shown(app);
-        let action = if inspect {
+        let mut action = if inspect {
             app.inspect_after_switch()
         } else {
-            app.trace_retry()
+            Action::None
         };
+        // A parked Inspector asks again for the pages it lost.
+        if action == Action::None {
+            action = app.trace_retry();
+        }
         if let Action::Fetch { turn, after, token } = action {
             self.fetch(app, (turn, after, token));
         }
@@ -711,7 +744,8 @@ async fn run_loop(
         outcomes: Vec::new(),
         watch_gen: 0,
         watch_id: None,
-        opening_new: false,
+        opening_new: None,
+        sessions_watch: None,
     };
     let mut quit_deadline: Option<tokio::time::Instant> = None;
 
@@ -945,8 +979,8 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 Action::Fetch { turn, after, token } => cl.fetch(app, (turn, after, token)),
                 Action::Open { session, inspect } => cl.switch(app, &session, inspect),
                 Action::NewSession => match cl.conn.clone() {
-                    Some(c) if !cl.opening_new => {
-                        cl.opening_new = true;
+                    Some(c) if cl.opening_new.is_none() => {
+                        cl.opening_new = Some(app.view_gen());
                         spawn_new_session(c, cl.tx.clone());
                     }
                     Some(_) => {}
@@ -993,8 +1027,13 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
             cl.watch_id = None;
             cl.conn = Some(c.clone());
             cl.attach_shown(app);
-            // Every session, for the Workspace and the attention count.
+            // Every session, for the Workspace and the attention count; the
+            // previous connection's sessions watch ends with it.
+            if let Some(w) = cl.sessions_watch.take() {
+                w.abort();
+            }
             spawn_sessions(c.clone(), None, cl.tx.clone());
+            app.seen_retry();
             // Resolve an uncertain submit by asking, never by resending.
             if let Some(u) = &cl.unacked {
                 query(c.clone(), u.command_id.clone(), cl.tx.clone());
@@ -1158,17 +1197,24 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     app.workspace.update(high_water, sessions);
                     if after.is_none() {
                         // Changes after the first page's read follow live.
-                        spawn_sessions_watch(c.clone(), high_water, cl.tx.clone());
+                        if let Some(w) = cl.sessions_watch.take() {
+                            w.abort();
+                        }
+                        cl.sessions_watch =
+                            Some(spawn_sessions_watch(c.clone(), high_water, cl.tx.clone()));
                     }
                     match last.filter(|_| more) {
                         Some(last) => spawn_sessions(c, Some(last), cl.tx.clone()),
                         None => app.workspace.loaded = true,
                     }
                 }
-                Ok(Response::Error { message, .. }) => app.notify(
-                    format!("The session list could not be loaded: {message}"),
-                    NoticeKind::Transient,
-                ),
+                Ok(Response::Error { message, .. }) => {
+                    app.notify(
+                        format!("The session list could not be loaded: {message}"),
+                        NoticeKind::Transient,
+                    );
+                    reload_sessions_later(cl.tx.clone());
+                }
                 _ => {}
             }
         }
@@ -1177,10 +1223,29 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 app.workspace.update(high_water, sessions);
             }
         }
+        Msg::SessionsEnded(c) => {
+            if cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
+                cl.sessions_watch = None;
+                reload_sessions_later(cl.tx.clone());
+            }
+        }
+        Msg::ReloadSessions => {
+            if let (Some(c), None) = (cl.conn.clone(), &cl.sessions_watch) {
+                spawn_sessions(c, None, cl.tx.clone());
+            }
+        }
         Msg::NewSession(result) => {
-            cl.opening_new = false;
+            let asked_from = cl.opening_new.take();
             match result {
-                Ok(Response::Session { session, .. }) => cl.switch(app, &session, false),
+                // Switch only if the view is still the one Ctrl+N was pressed
+                // in; keys typed since belong to what they were typed in.
+                Ok(Response::Session { session, .. }) if asked_from == Some(app.view_gen()) => {
+                    cl.switch(app, &session, false)
+                }
+                Ok(Response::Session { .. }) => app.notify(
+                    "New session started; Ctrl+P opens it.",
+                    NoticeKind::Transient,
+                ),
                 Ok(Response::Error { message, .. }) => {
                     app.notify(format!("No new session: {message}"), NoticeKind::Transient)
                 }

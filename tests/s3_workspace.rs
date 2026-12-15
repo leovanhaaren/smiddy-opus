@@ -423,3 +423,55 @@ fn ctrl_c_and_esc_never_cancel_in_the_workspace() {
         assert!(app.running());
     }
 }
+
+#[test]
+fn ctrl_o_acts_on_the_highlighted_session_after_an_update_hides_the_selection() {
+    let mut app = app_with_sessions();
+    app.key(ctrl('p'));
+    app.key(key(KeyCode::Char('/')));
+    for c in "running".chars() {
+        app.key(key(KeyCode::Char(c)));
+    }
+    app.key(key(KeyCode::Enter));
+    // Select beta (second running row), then beta settles unread and drops
+    // out of the filter: the highlight moves to alpha, and so do the keys.
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.workspace.selected.as_deref(), Some("s-beta"));
+    let mut beta = summary("s-beta", 2, "beta task", "done");
+    beta.answer_seq = 60;
+    app.workspace.update(60, vec![beta]);
+    assert_eq!(app.workspace.selected.as_deref(), Some("s-alpha"));
+    let s = screen(&app, 120, 40);
+    assert!(!s.contains("beta task"), "{s}");
+    // alpha is the session shown: Ctrl+O inspects it in place, never beta.
+    let a = app.key(ctrl('o'));
+    assert!(
+        !matches!(&a, Action::Open { session, .. } if session == "s-beta"),
+        "{a:?}"
+    );
+    assert!(!app.workspace_open);
+}
+
+#[test]
+fn keys_after_ctrl_n_change_the_view_generation_so_a_late_answer_does_not_switch() {
+    // The client switches to a new session only if the view generation it
+    // recorded at Ctrl+N is still current when the answer arrives.
+    let mut app = app_with_sessions();
+    app.key(ctrl('p'));
+    assert_eq!(app.key(ctrl('n')), Action::NewSession);
+    let asked = app.view_gen();
+    // No key since: the answer may switch.
+    assert_eq!(app.view_gen(), asked);
+    app.key(key(KeyCode::Char('/')));
+    app.key(key(KeyCode::Char('x')));
+    assert_ne!(
+        app.view_gen(),
+        asked,
+        "typing since Ctrl+N blocks the switch"
+    );
+    assert_eq!(app.workspace.filter, "x");
+    assert!(app.composer.text.is_empty());
+    let g = app.view_gen();
+    app.paste("y");
+    assert_ne!(app.view_gen(), g, "pastes count too");
+}

@@ -214,8 +214,12 @@ pub struct App {
     parked: std::collections::HashMap<String, Parked>,
     /// Seen markers this client asked for, by session.
     seen_sent: std::collections::HashMap<String, i64>,
+    /// Sessions whose last seen marker the daemon did not record.
+    seen_refused: std::collections::HashSet<String>,
     /// Open the Inspector once the switched-to session's history loaded.
     pending_inspect: bool,
+    /// Counts changes of the view that owns the keyboard.
+    view_changes: u64,
 }
 
 impl Default for App {
@@ -322,7 +326,9 @@ impl App {
             settled_seq: 0,
             parked: std::collections::HashMap::new(),
             seen_sent: std::collections::HashMap::new(),
+            seen_refused: std::collections::HashSet::new(),
             pending_inspect: false,
+            view_changes: 0,
         }
     }
 
@@ -376,10 +382,20 @@ impl App {
         false
     }
 
-    /// A seen marker could not be recorded; it is asked for again.
+    /// A seen marker could not be recorded. It is not asked for again on
+    /// this connection (a refusal would repeat at once); `seen_retry` asks
+    /// again after a reconnect.
     pub fn seen_failed(&mut self, session: &str, through: i64) {
         if self.seen_sent.get(session) == Some(&through) {
-            self.seen_sent.remove(session);
+            self.seen_refused.insert(session.to_string());
+        }
+    }
+
+    /// A new connection: markers that could not be recorded are asked for
+    /// again.
+    pub fn seen_retry(&mut self) {
+        for s in std::mem::take(&mut self.seen_refused) {
+            self.seen_sent.remove(&s);
         }
     }
 
@@ -443,6 +459,13 @@ impl App {
             return self.open_inspector();
         }
         Action::None
+    }
+
+    /// Changes with every key or paste the user gives: an answer that
+    /// arrives later than the user's next input must not take the view
+    /// that input went to.
+    pub fn view_gen(&self) -> u64 {
+        self.view_changes
     }
 
     /// Open the Inspector after switching (Ctrl+O in the Workspace): now if
@@ -682,20 +705,35 @@ impl App {
     /// else shelve the draft (Up on an empty composer brings it back), else
     /// cancel the running reply.
     fn conversation_cancel_key(&mut self) -> Action {
-        if self.queued.is_none() && !self.composer.text.trim().is_empty() {
-            let text = self.composer.take();
-            self.shelved.push(text);
-            // Bounded: the oldest shelved draft goes first.
-            if self.shelved.len() > SHELF_MAX {
-                self.shelved.remove(0);
-            }
+        if self.composer.text.trim().is_empty() {
+            return self.cancel_key();
+        }
+        // With a draft, Ctrl+C never interrupts the reply. A prompt still
+        // waiting to be sent comes back first, joined to the draft.
+        if let Some(q) = self.queued.take() {
+            let joined = format!("{q}\n{}", self.composer.text);
+            self.composer.set(joined);
             self.notify(
-                "Draft shelved; Up on an empty prompt brings it back.",
+                "Unsent prompt returned to the composer.",
                 NoticeKind::Transient,
             );
             return Action::None;
         }
-        self.cancel_key()
+        // Bounded: a full shelf keeps the draft where it is.
+        if self.shelved.len() >= SHELF_MAX {
+            self.notify(
+                "The shelf is full; send or clear (Ctrl+U) a draft first. Your draft stays.",
+                NoticeKind::Transient,
+            );
+            return Action::None;
+        }
+        let text = self.composer.take();
+        self.shelved.push(text);
+        self.notify(
+            "Draft shelved; Up on an empty prompt brings it back.",
+            NoticeKind::Transient,
+        );
+        Action::None
     }
 
     /// Ctrl+C in the Inspector, or in the conversation without a draft:
@@ -729,6 +767,7 @@ impl App {
     /// While the Inspector is open the composer is hidden and a paste is
     /// dropped with a notice rather than edit text nobody sees.
     pub fn paste(&mut self, text: &str) {
+        self.view_changes += 1;
         if self.workspace_open {
             if !self.workspace.paste(text) {
                 self.notify(
@@ -761,6 +800,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.view_changes += 1;
         self.clear_transient();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let quit_key = ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('d'));
@@ -789,7 +829,7 @@ impl App {
                     );
                     Action::None
                 }
-                KeyCode::Char('o') if ctrl => match self.workspace.selected.clone() {
+                KeyCode::Char('o') if ctrl => match self.workspace.selected_visible() {
                     Some(session) if self.workspace.get(&session).is_some_and(|s| s.turns > 0) => {
                         self.open_action(session, true)
                     }

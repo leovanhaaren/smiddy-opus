@@ -267,3 +267,30 @@ fn a_second_enter_while_streaming_shows_busy_and_keeps_the_draft() {
     // Quitting with nothing unsent detaches at once.
     assert!(pty.quit().success());
 }
+
+#[test]
+fn ctrl_c_with_a_draft_never_cancels_even_with_a_prompt_waiting() {
+    // A prompt waits to be sent while the shown reply runs: Ctrl+C with a
+    // draft returns the waiting prompt joined to the draft; it does not
+    // interrupt the reply.
+    let mut app = running_app();
+    app.queued = Some("waiting".into());
+    type_str(&mut app, "draft");
+    assert_eq!(app.key(ctrl('c')), Action::None);
+    assert!(app.queued.is_none());
+    assert_eq!(app.composer.text, "waiting\ndraft");
+    // A full shelf keeps the next draft in the composer rather than drop
+    // the oldest shelved one.
+    let mut app = running_app();
+    for i in 0..16 {
+        type_str(&mut app, &format!("d{i}"));
+        assert_eq!(app.key(ctrl('c')), Action::None);
+    }
+    assert_eq!(app.shelved.len(), 16);
+    type_str(&mut app, "one more");
+    assert_eq!(app.key(ctrl('c')), Action::None);
+    assert_eq!(app.composer.text, "one more");
+    assert_eq!(app.shelved.len(), 16);
+    assert_eq!(app.shelved[0], "d0", "nothing dropped");
+    assert!(notice(&app).contains("shelf is full"), "{}", notice(&app));
+}

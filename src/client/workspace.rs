@@ -73,6 +73,12 @@ impl Workspace {
             self.orders.insert(s.session.clone(), s.order);
             self.sessions.insert(s.order, (high_water, s));
         }
+        // An update can hide the selected session behind the filter: the
+        // highlight, the detail pane and the keys then agree on the first
+        // visible one.
+        if self.selected.is_some() {
+            self.selection_index();
+        }
     }
 
     pub fn get(&self, session: &str) -> Option<&SessionSummary> {
@@ -136,6 +142,13 @@ impl Workspace {
                 .map(str::to_string)
                 .or_else(|| self.visible().first().map(|s| s.session.clone()));
         }
+    }
+
+    /// The selected session, made valid for the current filter: what the
+    /// list highlights and Enter or Ctrl+O act on.
+    pub fn selected_visible(&mut self) -> Option<String> {
+        self.selection_index()?;
+        self.selected.clone()
     }
 
     /// The selection, made valid for the current filter: a hidden selected

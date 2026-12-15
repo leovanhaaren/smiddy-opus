@@ -389,7 +389,14 @@ fn the_shown_answer_is_marked_seen_only_while_followed() {
     // Following the end: due once.
     assert_eq!(app.seen_due(), Some(("s-a".into(), 4)));
     assert_eq!(app.seen_due(), None, "asked once");
-    // A failed request is asked again.
+    // A refused marker is not asked for again on the same connection
+    // (it would be refused again at once, in a loop), only after a
+    // reconnect.
     app.seen_failed("s-a", 4);
+    for _ in 0..3 {
+        assert_eq!(app.seen_due(), None, "no retry loop");
+    }
+    app.seen_retry();
     assert_eq!(app.seen_due(), Some(("s-a".into(), 4)));
+    assert_eq!(app.seen_due(), None);
 }
