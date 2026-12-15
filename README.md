@@ -3,6 +3,7 @@
 A small coding-agent harness in Rust: one binary that is both a terminal client and the persistent local daemon doing the work.
 Story S1 gives a streamed conversation you can leave and return to, recorded in an append-only SQLite event log.
 Story S2 adds the Inspector over that log and offline replay of a recorded turn.
+Story S3 adds the Workspace: several sessions, a draft kept per session while you switch, and unread answers told apart from sessions that need you.
 
 ## Try it
 
@@ -18,11 +19,23 @@ The first `smiddy` starts the daemon in the background; later ones attach to it.
 |---|---|
 | Enter | Send the prompt |
 | Alt+Enter, Ctrl+J | New line in the prompt (pasted text never sends by itself) |
-| Ctrl+C | Cancel the running reply |
+| Ctrl+C | With a draft: shelve it (Up on an empty prompt brings it back). Without one: cancel the running reply. Esc never cancels |
 | Ctrl+R | Retry the latest reply after it was interrupted, failed or cancelled, as a new attempt |
 | Ctrl+Q | Detach; the reply keeps running. With unsent text, or a prompt that can no longer be sent, the first Ctrl+Q warns, a second one quits and discards it, and any other key just dismisses the warning |
 | PageUp, PageDown | Scroll; the view stays put while text streams until you page back down |
 | Ctrl+O | Open the Inspector at the latest activity, or at the turn you scrolled to; Ctrl+O again closes it |
+| Ctrl+P | Open or close the Workspace, the list of sessions |
+| Ctrl+N | Start a new session and switch to it |
+
+Enter while a reply is still running in the session is refused and keeps your draft as it is.
+
+The Workspace lists every session in the order it was created, with its state: `!` needs you (the latest reply failed or was interrupted), `*` an answer you have not seen, `>` running, and `draft` where this client holds unsent text.
+Up/Down move, `/` filters (Enter keeps the filter, Esc clears it), Enter shows the selected session alongside the list (on narrow terminals instead of it) and Enter again opens its conversation; Ctrl+O there opens the Inspector on that session; Esc goes back.
+Rows never move while replies update them.
+Each session keeps its own draft, scroll position and Inspector state in this client while you look at another; they are not kept after quitting.
+An answer counts as seen once its conversation is shown with the latest text on screen; seen marks are recorded in the event log and survive restarts.
+A session that needs you stays marked after you read it, until a new reply settles.
+The conversation's status line counts unread answers and sessions that need you in the other sessions.
 
 In the Inspector, Up/Down move, Right or Enter drill in (on a chunk: expand it, then show its event JSON; `j` jumps to the JSON), Left collapses, End follows the latest activity (chunk or event) and Esc goes back one level.
 Ctrl+C still cancels the running reply; the composer ignores typing and pasting while the Inspector is open (a paste says so).
@@ -39,7 +52,7 @@ A reply that never ends keeps the daemon alive until you cancel it: `smiddy canc
 A second `smiddy stop` changes nothing.
 A client only ever starts a daemon when it opens: once its daemon has gone away, for any reason, it shows "daemon stopped" and leaves restarting to you.
 
-Not in S1: unsent drafts are not kept across quitting, and an event log written by an earlier pre-release build is refused rather than migrated (move `data/` aside to start fresh).
+Not yet: unsent drafts are not kept across quitting, and an event log written by an earlier pre-release build is refused rather than migrated (move `data/` aside to start fresh).
 
 ## Files
 
@@ -67,6 +80,7 @@ The socket grants control of the daemon to your user; smiddy is not a sandbox.
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 bench/startup.sh --out /tmp/bench.json   # startup and memory baseline, see bench/RESULTS.md
 bench/batching.sh --out /tmp/batch.json  # stream row batching comparison
+bench/capacity.sh --out /tmp/cap.json     # sessions and streams vs key echo and switch latency
 ```
 
 Tests and the bench run the real binary against a local fixture provider on a loopback port; nothing contacts a real model.

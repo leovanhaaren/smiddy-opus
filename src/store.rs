@@ -1688,3 +1688,161 @@ mod tests {
         remove_temp_db(&path);
     }
 }
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c).unwrap();
+        c
+    }
+
+    fn session(c: &mut Connection, id: &str) {
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sessions(id, created_ms, last_seq) VALUES (?1, 0, 0)",
+            [id],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn turn(c: &mut Connection, id: &str, n: i64, prompt: &str, status: &str) -> i64 {
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO turns(session, turn, command_id, text, system_rev, config_rev, status, attempts)
+             VALUES (?1, ?2, ?3, ?4, 's', 'c', ?5, 1)",
+            params![id, n, format!("{id}-{n}"), prompt, status],
+        )
+        .unwrap();
+        let kind = match status {
+            "done" => "attempt.settled",
+            "failed" => "attempt.failed",
+            "cancelled" => "attempt.cancelled",
+            "interrupted" => "attempt.interrupted",
+            _ => "attempt.started",
+        };
+        let ev = append(
+            &tx,
+            NewEvent {
+                kind,
+                session: id.into(),
+                turn: Some(n),
+                attempt: Some(1),
+                data: serde_json::json!({"error": "HTTP 500"}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if status == "done" {
+            tx.execute(
+                "INSERT INTO answers(session, turn, attempt, text, reasoning, finish, seq)
+                 VALUES (?1, ?2, 1, ?3, '', 'stop', ?4)",
+                params![id, n, "é".repeat(400), ev.seq],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        ev.seq
+    }
+
+    fn summaries(c: &Connection) -> Vec<SessionSummary> {
+        sessions_in(c, 0, 1 << 20).unwrap().1
+    }
+
+    #[test]
+    fn unread_needs_you_and_seen_are_separate() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        session(&mut c, "s-b");
+        let answer = turn(&mut c, "s-a", 1, "first", "done");
+        turn(&mut c, "s-b", 1, "broken", "failed");
+        let s = summaries(&c);
+        assert_eq!(s[0].session, "s-a");
+        assert!(s[0].unread() && s[0].needs_you.is_none());
+        assert!(!s[1].unread());
+        assert!(s[1].needs_you.as_deref().unwrap().contains("HTTP 500"));
+
+        let tx = c.transaction().unwrap();
+        assert_eq!(mark_seen(&tx, "s-a", answer).unwrap().0, Some(answer));
+        // Reading a failed session does not clear its need.
+        mark_seen(&tx, "s-b", i64::MAX).unwrap();
+        // Never backwards.
+        let (now, events) = mark_seen(&tx, "s-a", 1).unwrap();
+        assert_eq!((now, events.len()), (Some(answer), 0));
+        assert_eq!(mark_seen(&tx, "s-x", 1).unwrap().0, None);
+        tx.commit().unwrap();
+        let s = summaries(&c);
+        assert!(!s[0].unread());
+        assert!(s[1].needs_you.is_some());
+        // Clamped to what is committed.
+        let high: i64 = c
+            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert!(s[1].seen_through <= high);
+        // A later answer is unread again; a cancelled turn is neither.
+        turn(&mut c, "s-a", 2, "second", "done");
+        turn(&mut c, "s-b", 2, "again", "cancelled");
+        let s = summaries(&c);
+        assert!(s[0].unread());
+        assert!(!s[1].unread() && s[1].needs_you.is_none());
+    }
+
+    #[test]
+    fn summaries_are_bounded_and_keep_creation_order() {
+        let mut c = conn();
+        for i in 0..5 {
+            session(&mut c, &format!("s-{i}"));
+        }
+        turn(&mut c, "s-3", 1, &"\u{1b}x".repeat(10_000), "done");
+        let s = summaries(&c);
+        let ids: Vec<&str> = s.iter().map(|s| s.session.as_str()).collect();
+        assert_eq!(ids, ["s-0", "s-1", "s-2", "s-3", "s-4"]);
+        let big = &s[3];
+        assert!(big.title.len() <= TITLE_MAX && big.last_prompt.len() <= PROMPT_MAX);
+        assert!(big.last_reply.len() <= REPLY_MAX && big.last_reply.ends_with('é'));
+        assert_eq!(s[0].status, "new");
+        // Pages continue after the last order.
+        let (_, rest, more) = sessions_in(&c, s[1].order, 1 << 20).unwrap();
+        assert_eq!(rest.len(), 3);
+        assert!(!more);
+        // A small budget still returns one and says more follow.
+        let (_, one, more) = sessions_in(&c, 0, 1).unwrap();
+        assert_eq!((one.len(), more), (1, true));
+    }
+
+    #[test]
+    fn changed_sessions_skip_stream_frames() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        session(&mut c, "s-b");
+        let seq = turn(&mut c, "s-a", 1, "q", "running");
+        let tx = c.transaction().unwrap();
+        append(
+            &tx,
+            NewEvent {
+                kind: "stream.frame",
+                session: "s-b".into(),
+                data: serde_json::json!({"chunks": []}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let (_, changed) = changed_sessions_in(&c, seq - 1).unwrap();
+        let ids: Vec<&str> = changed.iter().map(|s| s.session.as_str()).collect();
+        assert_eq!(ids, ["s-a"]);
+    }
+
+    #[test]
+    fn a_log_from_before_seen_markers_counts_its_answers_as_seen() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        turn(&mut c, "s-a", 1, "q", "done");
+        c.execute_batch("DROP TABLE seen").unwrap();
+        migrate(&mut c).unwrap();
+        assert!(!summaries(&c)[0].unread());
+    }
+}
