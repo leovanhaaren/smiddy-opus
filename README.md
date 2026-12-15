@@ -19,14 +19,18 @@ The first `smiddy` starts the daemon in the background; later ones attach to it.
 | Alt+Enter, Ctrl+J | New line in the prompt (pasted text never sends by itself) |
 | Ctrl+C | Cancel the running reply |
 | Ctrl+R | Retry the latest reply after it was interrupted, failed or cancelled, as a new attempt |
-| Ctrl+Q | Detach; the reply keeps running and an unsent draft is kept for next time |
+| Ctrl+Q | Detach; the reply keeps running. With unsent text in the composer, the first Ctrl+Q warns and a second one quits and discards it |
 | PageUp, PageDown | Scroll; the view stays put while text streams until you page back down |
 
 `smiddy status` shows the daemon and the replies it is running.
 `smiddy stop` stops admitting prompts and lets running replies finish, then the daemon exits.
-It does not wait for or cut short a reply: it lists the running replies (session, turn, attempt), and attached clients show "daemon stopping, N running · Ctrl+C to cancel" and do not start a new daemon.
-A reply that never ends keeps the daemon alive until you cancel it: run `smiddy`, which attaches to the draining daemon, and press Ctrl+C.
+It does not wait for or cut short a reply: it lists the running replies (session, turn, attempt), and attached clients show "daemon stopping, N running · Ctrl+C to cancel".
+While it stops, a new `smiddy` is refused and says so.
+A reply that never ends keeps the daemon alive until you cancel it: `smiddy cancel` cancels every running reply, or press Ctrl+C in a client that was attached before the stop.
 A second `smiddy stop` changes nothing.
+A client only ever starts a daemon when it opens: once its daemon has gone away, for any reason, it shows "daemon stopped" and leaves restarting to you.
+
+Not in S1: unsent drafts are not kept across quitting, and an event log written by an earlier pre-release build is refused rather than migrated (move `data/` aside to start fresh).
 
 ## Files
 
@@ -38,7 +42,6 @@ Everything lives in `SMIDDY_HOME` (default `~/.smiddy`):
 | `prompts/system.md` | The system prompt; edits apply from the next turn |
 | `secrets.json` | Optional, mode 600: `{"name": "key"}` for `"credential": {"secret": "name"}` |
 | `data/events.sqlite` | The event log (WAL, `synchronous=FULL`) |
-| `drafts/` | Unsent prompts kept across detach, one file per detach; they return in the composer, oldest first |
 | `run/` | Private socket, lock and pid of the daemon |
 | `logs/daemon.log` | Daemon diagnostics |
 

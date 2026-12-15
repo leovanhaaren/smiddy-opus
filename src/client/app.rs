@@ -268,23 +268,6 @@ impl App {
         }
     }
 
-    /// Restore saved drafts into the composer. Text typed before they
-    /// arrived is kept after them, on its own line; nothing is sent.
-    pub fn restore_drafts(&mut self, saved: Vec<String>) {
-        let n = saved.len();
-        let mut parts = saved;
-        if !self.composer.text.is_empty() {
-            parts.push(std::mem::take(&mut self.composer.text));
-        }
-        self.composer.set(parts.join("\n"));
-        let what = if n == 1 {
-            "Restored your unsent draft.".to_string()
-        } else {
-            format!("Restored {n} unsent drafts, oldest first.")
-        };
-        self.notify(what, NoticeKind::Transient);
-    }
-
     /// Drop a sticky notice once the thing it asked for happened.
     pub fn clear_sticky(&mut self) {
         if matches!(self.notice, Some((_, NoticeKind::Sticky))) {
@@ -338,6 +321,15 @@ impl App {
                     Action::None
                 }
             }
+            KeyCode::Char('r')
+                if ctrl && matches!(self.link, Link::Stopping { .. } | Link::Stopped) =>
+            {
+                self.notify(
+                    "The daemon is stopping, so nothing new is started; run smiddy again to retry.",
+                    NoticeKind::Transient,
+                );
+                Action::None
+            }
             KeyCode::Char('r') if ctrl => match self.retryable() {
                 Some(t) if !self.running() => Action::Retry(t),
                 _ => {
@@ -390,8 +382,11 @@ impl App {
             }
             KeyCode::PageUp => {
                 let (top, height, _) = self.view.get();
-                let step = height.saturating_sub(2).max(1);
-                self.anchor = Some(top.saturating_sub(step));
+                // Nothing above the screen: stay put and keep following.
+                if top > 0 {
+                    let step = height.saturating_sub(2).max(1);
+                    self.anchor = Some(top.saturating_sub(step));
+                }
                 Action::None
             }
             KeyCode::PageDown => {
@@ -545,8 +540,9 @@ impl App {
             if !t.reply.is_empty() {
                 push_text(&mut lines, "smiddy: ", bold, &t.reply);
             }
-            // Only the latest turn can be retried; say so only there.
-            let retry = i == last;
+            // Only the latest turn can be retried, and only while a daemon
+            // takes new work; say so only then.
+            let retry = i == last && !matches!(self.link, Link::Stopping { .. } | Link::Stopped);
             let activity = match &t.state {
                 TurnState::Waiting => Some("waiting for the provider...".to_string()),
                 TurnState::Streaming if t.reply.is_empty() && t.reasoning_bytes > 0 => {
@@ -1150,19 +1146,46 @@ mod tests {
     }
 
     #[test]
-    fn saved_drafts_come_back_with_text_typed_meanwhile() {
-        let mut app = App::new();
-        type_str(&mut app, "new");
-        app.restore_drafts(vec!["older".into(), "old".into()]);
-        assert_eq!(app.composer.text, "older\nold\nnew");
-        assert!(render(&app, 120, 8).contains("Restored 2 unsent drafts"));
-    }
-
-    #[test]
     fn a_sticky_notice_clears_once_its_prompt_is_admitted() {
         let mut app = App::new();
         app.notify("the daemon never received your prompt", NoticeKind::Sticky);
         app.clear_sticky();
         assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn page_up_with_nothing_above_keeps_following() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.started", 1, 1, json!({})));
+        render(&app, 100, 12);
+        app.key(key(KeyCode::PageUp));
+        assert!(app.anchor.is_none());
+        for i in 0..40 {
+            app.apply(&ev(
+                3 + i,
+                "stream.frame",
+                1,
+                1,
+                json!({"chunks": [{"k": "text", "t": format!("line{i}\n")}]}),
+            ));
+        }
+        let screen = render(&app, 100, 12);
+        assert!(screen.contains("line39"), "{screen}");
+        assert!(!screen.contains("scrolled up"), "{screen}");
+    }
+
+    #[test]
+    fn no_retry_hint_while_the_daemon_stops() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.cancelled", 1, 1, json!({})));
+        assert!(render(&app, 120, 8).contains("Ctrl+R retries"));
+        for link in [Link::Stopping { running: 0 }, Link::Stopped] {
+            app.link = link;
+            let screen = render(&app, 120, 8);
+            assert!(!screen.contains("Ctrl+R"), "{screen}");
+            assert_eq!(app.key(ctrl('r')), Action::None);
+        }
     }
 }

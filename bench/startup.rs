@@ -121,18 +121,14 @@ fn launch(home: &Home, n: usize) -> Sample {
     }
 }
 
-/// Stop the daemon and verify it is gone; a bench run that cannot
-/// establish a stopped daemon is not a stopped-daemon sample.
+/// Stop the daemon with `smiddy stop` and verify nothing listens any more;
+/// a bench run that cannot establish a stopped daemon is not a
+/// stopped-daemon sample. No process is signalled.
 fn stop_daemon(home: &Home) {
-    let Some(pid) = home.verified_daemon_pid() else {
-        return;
-    };
-    let mut cmd = home.command();
-    cmd.arg("stop");
-    let out = home.output_within(cmd, T);
-    assert!(out.status.success(), "smiddy stop failed");
-    assert!(home.wait_gone(pid, T), "daemon {pid} did not stop");
-    assert!(home.verified_daemon_pid().is_none());
+    assert!(
+        home.stop_detached_daemon(T),
+        "the daemon did not stop on request"
+    );
 }
 
 fn stats(mut v: Vec<f64>) -> Value {
@@ -213,9 +209,8 @@ fn main() {
                 }
                 samples.push(launch(&home, n));
             }
-            let pid = home
-                .verified_daemon_pid()
-                .expect("daemon running after launches");
+            // The pid is only read here, for `ps`; it is never signalled.
+            let pid = home.answering_pid().expect("daemon running after launches");
             daemon_rss.push(rss_kib(pid) as f64);
             stop_daemon(&home);
             db.push(json!({
@@ -237,11 +232,15 @@ fn main() {
     // Idle CPU and steady memory of a daemon with one finished conversation.
     let home = Home::with_fixture(&fixture);
     let _ = launch(&home, 0);
-    let pid = home.verified_daemon_pid().expect("daemon running");
+    let pid = home.answering_pid().expect("daemon running");
     let rss_before = rss_kib(pid);
     let cpu_before = cpu_secs(pid);
     std::thread::sleep(Duration::from_secs(o.idle_secs));
-    assert!(alive(pid), "daemon exited during the idle window");
+    assert_eq!(
+        home.answering_pid(),
+        Some(pid),
+        "daemon exited during the idle window"
+    );
     let cpu_after = cpu_secs(pid);
     let rss_after = rss_kib(pid);
     report["idle"] = json!({

@@ -55,7 +55,7 @@ fn racing_cancels_record_one_terminal_and_nothing_settles_later() {
         })
         .collect();
     let answers: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert!(answers.iter().any(|a| a == "ok"), "{answers:?}");
+    assert!(answers.iter().any(|a| a == "cancelled"), "{answers:?}");
     home.wait_for_kind("attempt.cancelled", 1, T);
     // Wait past the time the provider would have finished.
     std::thread::sleep(Duration::from_millis(1500));
@@ -90,7 +90,7 @@ fn a_cancel_acknowledged_before_settlement_wins() {
     let mut c2 = Client::connect(&home);
     assert_eq!(
         c2.call(json!({"type": "cancel", "session": s}))["type"],
-        "ok"
+        "cancelled"
     );
     home.wait_for_kind("attempt.cancelled", 1, T);
     std::thread::sleep(Duration::from_millis(300));
@@ -119,29 +119,71 @@ fn a_cancel_after_settlement_is_idle_and_changes_nothing() {
 }
 
 #[test]
-fn a_cancel_targets_the_attempt_it_marked() {
-    // Attempt 1 streams; a cancel marks it. Attempt 2 (a retry) then runs to
-    // the end without being cancelled by that earlier signal.
+fn a_delayed_cancel_signal_never_reaches_a_newer_retry() {
+    // The cancel of attempt 1 is recorded, but its signal is held back for
+    // 5 s. Attempt 1 ends as cancelled meanwhile and a retry starts attempt
+    // 2; when the held signal fires, it must not cancel attempt 2.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
-    let _d = home.start_daemon();
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "cancel_signal_delay_ms=5000")]);
     let mut c = Client::connect(&home);
     let s = c.open();
-    c.submit("t1", &s, "first #words=200 #delay=20");
-    wait_text(&mut c, &s, "word2");
-    assert_eq!(
-        c.call(json!({"type": "cancel", "session": s}))["type"],
-        "ok"
-    );
-    home.wait_for_kind("attempt.cancelled", 1, T);
+    c.submit("t1", &s, "first #words=40 #delay=100");
+    wait_text(&mut c, &s, "word1");
+    let canceller = {
+        let home_path = home.path.clone();
+        let s = s.clone();
+        std::thread::spawn(move || {
+            let mut c2 = Client::connect_path(&home_path);
+            c2.call(json!({"type": "cancel", "session": s}))
+        })
+    };
+    // Attempt 1 runs to its end (about 4 s) and is recorded as cancelled.
+    home.wait_for_kind("attempt.cancelled", 1, Duration::from_secs(15));
     let r = c.call(json!({"type": "retry", "command_id": "t1-r", "session": s, "turn": 1}));
-    assert_eq!(r["attempt"], 2);
+    assert_eq!(r["attempt"], 2, "{r}");
+    assert_eq!(canceller.join().unwrap()["type"], "cancelled");
     let mut w = Client::connect(&home);
     let ev = w.watch_until(&s, 0, Duration::from_secs(30), |e| {
         is_terminal(e) && e["attempt"] == 2
     });
     assert_eq!(ev.last().unwrap()["kind"], "attempt.settled");
     assert_eq!(count(&home, "attempt.cancelled"), 1);
+}
+
+#[test]
+fn stop_waits_for_an_admission_already_past_the_gate() {
+    // A submit passes the admission gate, then waits 1.5 s before it is
+    // written. A stop in that window must not exit under it: the prompt is
+    // admitted, its reply runs to the end, then the daemon exits.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "admission_delay_ms=1500")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    let submitter = {
+        let home_path = home.path.clone();
+        let s = s.clone();
+        std::thread::spawn(move || {
+            let mut c2 = Client::connect_path(&home_path);
+            c2.submit("late", &s, "late #words=3")
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.call(json!({"type": "stop"}))["type"], "stopping");
+    let r = submitter.join().unwrap();
+    assert_eq!(r["type"], "admitted", "{r}");
+    let deadline = std::time::Instant::now() + T;
+    while d.0.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "daemon did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let kinds = home.kinds();
+    assert!(kinds.iter().any(|k| k == "attempt.settled"), "{kinds:?}");
+    assert!(
+        !kinds.iter().any(|k| k == "attempt.interrupted"),
+        "{kinds:?}"
+    );
 }
 
 #[test]
@@ -169,7 +211,7 @@ fn an_acknowledged_cancel_survives_a_crash_before_the_attempt_starts() {
     assert_eq!(c.submit("cc", &s, "never #words=2")["type"], "admitted");
     assert_eq!(
         c.call(json!({"type": "cancel", "session": s}))["type"],
-        "ok"
+        "cancelled"
     );
     // The daemon dies before the attempt could start.
     // SIGKILL through the held Child, then reap it.

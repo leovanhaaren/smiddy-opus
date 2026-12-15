@@ -17,11 +17,11 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use crate::ids::new_id;
-use crate::paths::{save_draft, take_drafts, Paths};
+use crate::paths::Paths;
 use crate::protocol::{Request, Response};
 use crate::session::MAX_PROMPT_BYTES;
 use app::{Action, App, Link, NoticeKind};
-use conn::{Conn, RequestError};
+use conn::{Conn, ConnectError, RequestError};
 
 /// How long Ctrl+Q waits for in-flight commands to be answered.
 const QUIT_ACK_WAIT: Duration = Duration::from_secs(3);
@@ -34,10 +34,11 @@ enum Msg {
     Resize,
     InputClosed,
     Connected(Arc<Conn>, String),
-    /// Connecting failed; `retry` says whether to try again.
+    /// Connecting or opening the session failed. `unreachable`: nothing
+    /// answers on the socket; `stopping`: the daemon refuses new clients.
     ConnectFailed {
         error: String,
-        retry: bool,
+        unreachable: bool,
         stopping: bool,
     },
     Event(crate::store::Event),
@@ -55,6 +56,7 @@ enum Msg {
     /// A cancel or retry finished; `id` matches its tracking entry.
     Reply {
         id: u64,
+        what: &'static str,
         result: Result<Response, String>,
     },
 }
@@ -96,24 +98,18 @@ pub fn run() -> Result<(), String> {
     match &result {
         Err(e) => eprintln!("smiddy: {e}"),
         Ok(exit) => {
-            if app.running() && !matches!(app.link, Link::Stopped) {
-                println!("Detached. The reply keeps running; run `smiddy` to return to it.");
-            }
-            if exit.draft_saved {
-                println!("Your unsent draft is saved and returns when you run `smiddy` again.");
-            }
-            for w in &exit.warnings {
-                println!("{w}");
+            for line in &exit.lines {
+                println!("{line}");
             }
         }
     }
     result.map(|_| ())
 }
 
+/// What the shell is told after the client exits.
 #[derive(Default)]
 struct Exit {
-    draft_saved: bool,
-    warnings: Vec<String>,
+    lines: Vec<String>,
 }
 
 fn spawn_input(tx: mpsc::UnboundedSender<Msg>) {
@@ -134,6 +130,9 @@ fn spawn_input(tx: mpsc::UnboundedSender<Msg>) {
     });
 }
 
+/// Connect, and open the session. Only the first connection of a client may
+/// start a daemon; once a client has been connected, a daemon that went
+/// away (stopped, crashed or drained) is never started again by it.
 fn spawn_connect(
     paths: Paths,
     session: Option<String>,
@@ -151,16 +150,19 @@ fn spawn_connect(
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         let connected = if may_start {
-            conn::connect_or_start(&paths).await
+            conn::connect_or_start(&paths).await.map_err(|e| (e, false))
         } else {
-            Conn::connect(&paths).await.map_err(|e| e.to_string())
+            Conn::connect(&paths).await.map_err(|e| match e {
+                ConnectError::Unreachable(m) => (m, true),
+                ConnectError::Fatal(m) => (m, false),
+            })
         };
         let conn = match connected {
             Ok(c) => Arc::new(c),
-            Err(error) => {
+            Err((error, unreachable)) => {
                 let _ = tx.send(Msg::ConnectFailed {
                     error,
-                    retry: !may_start,
+                    unreachable,
                     stopping: false,
                 });
                 return;
@@ -169,20 +171,18 @@ fn spawn_connect(
         let msg = match conn.request(Request::Open { session }).await {
             Ok(Response::Session { session, .. }) => Msg::Connected(conn, session),
             Ok(Response::Error { code, message }) => Msg::ConnectFailed {
-                // The daemon drains and has no session for us: do not start
-                // another one while it is stopping.
-                stopping: code == "not_found" || code == "stopping",
+                stopping: code == "stopping",
                 error: message,
-                retry: true,
+                unreachable: false,
             },
             Ok(other) => Msg::ConnectFailed {
                 error: format!("unexpected reply {other:?}"),
-                retry: true,
+                unreachable: false,
                 stopping: false,
             },
             Err(error) => Msg::ConnectFailed {
                 error,
-                retry: true,
+                unreachable: true,
                 stopping: false,
             },
         };
@@ -260,31 +260,55 @@ struct Unacked {
     text: String,
 }
 
+/// Where Ctrl+Q stands.
+#[derive(PartialEq)]
+enum Quit {
+    No,
+    /// Ctrl+Q was pressed with unsent text; the next Ctrl+Q discards it.
+    Confirm,
+    /// Waiting for commands already on their way; Ctrl+Q again leaves now.
+    Finishing,
+    Now,
+}
+
 struct Client {
     paths: Paths,
     tx: mpsc::UnboundedSender<Msg>,
     conn: Option<Arc<Conn>>,
+    /// A connection attempt is under way.
+    connecting: bool,
+    /// The client was connected once; it never starts a daemon after that.
+    was_connected: bool,
     unacked: Option<Unacked>,
     reconnect_delay: Duration,
-    stop_requested: bool,
+    /// An explicit stop was observed.
+    stop_seen: bool,
     /// Cancel and retry requests sent and not answered yet.
     in_flight: Vec<(u64, &'static str)>,
     next_req: u64,
-    /// Set by Ctrl+Q: no more input is acted on, only outcomes.
-    quitting: bool,
-    warnings: Vec<String>,
+    quit: Quit,
+    /// The last cancel was acknowledged and nothing was admitted since.
+    cancel_acked: bool,
+    /// A prompt or retry was admitted and its end has not been seen yet.
+    reply_started: bool,
+    /// Outcomes learned while finishing, reported in the shell.
+    outcomes: Vec<String>,
 }
 
 impl Client {
-    fn reconnect(&mut self, app: &App) {
+    fn connect_again(&mut self, app: &App) {
+        if self.connecting {
+            return;
+        }
+        self.connecting = true;
         spawn_connect(
             self.paths.clone(),
             app.session.clone(),
             self.tx.clone(),
             self.reconnect_delay,
-            !self.stop_requested,
+            false,
         );
-        self.reconnect_delay = (self.reconnect_delay * 2).min(Duration::from_secs(5));
+        self.reconnect_delay = (self.reconnect_delay * 2).min(Duration::from_secs(2));
     }
 
     /// Send the queued prompt if nothing is in flight and we are connected.
@@ -317,8 +341,12 @@ impl Client {
         });
     }
 
-    fn track(&mut self, what: &'static str, req: Request) {
+    fn track(&mut self, app: &mut App, what: &'static str, req: Request) {
         let Some(c) = self.conn.clone() else {
+            app.notify(
+                format!("Not connected to the daemon, so the {what} was not sent."),
+                NoticeKind::Transient,
+            );
             return;
         };
         let id = self.next_req;
@@ -327,7 +355,7 @@ impl Client {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = c.request(req).await;
-            let _ = tx.send(Msg::Reply { id, result });
+            let _ = tx.send(Msg::Reply { id, what, result });
         });
     }
 
@@ -335,9 +363,26 @@ impl Client {
         self.unacked.is_some() || app.queued.is_some() || !self.in_flight.is_empty()
     }
 
+    /// Whether a command still waiting can reach the daemon at all.
+    fn can_progress(&self) -> bool {
+        self.conn.is_some() || self.connecting
+    }
+
+    /// Note an outcome; while finishing it is reported in the shell too.
+    fn outcome(&mut self, app: &mut App, text: String) {
+        if self.quit == Quit::Finishing {
+            self.outcomes.push(text.clone());
+        }
+        app.notify(text, NoticeKind::Transient);
+    }
+
     /// The daemon refused or never received a prompt: give it back without
     /// overwriting what the user typed since.
-    fn give_back(app: &mut App, text: String, message: String, kind: NoticeKind) {
+    fn give_back(&mut self, app: &mut App, text: String, message: String, kind: NoticeKind) {
+        if self.quit == Quit::Finishing {
+            self.outcomes
+                .push(format!("Your prompt was not sent: {message}"));
+        }
         app.give_back(text);
         app.notify(message, kind);
     }
@@ -356,13 +401,17 @@ async fn run_loop(
         paths,
         tx: tx.clone(),
         conn: None,
+        connecting: true,
+        was_connected: false,
         unacked: None,
         reconnect_delay: Duration::from_millis(100),
-        stop_requested: false,
+        stop_seen: false,
         in_flight: Vec::new(),
         next_req: 1,
-        quitting: false,
-        warnings: Vec::new(),
+        quit: Quit::No,
+        cancel_acked: false,
+        reply_started: false,
+        outcomes: Vec::new(),
     };
     let mut quit_deadline: Option<tokio::time::Instant> = None;
 
@@ -387,111 +436,159 @@ async fn run_loop(
         for msg in batch.drain(..) {
             handle(msg, app, &mut cl);
         }
-        if cl.quitting {
-            // Do not leave while a command is between composer and daemon,
-            // unless nothing can be sent any more.
-            let can_send = cl.conn.is_some();
-            if !cl.busy_with_commands(app) || !can_send {
+        if cl.quit == Quit::Now {
+            break;
+        }
+        if cl.quit == Quit::Finishing {
+            // Leave once everything on its way was answered, or nothing can
+            // reach the daemon any more.
+            if !cl.busy_with_commands(app) || !cl.can_progress() {
                 break;
             }
             if quit_deadline.is_none() {
-                app.notify("Finishing before detaching...", NoticeKind::Sticky);
-                quit_deadline = Some(tokio::time::Instant::now() + QUIT_ACK_WAIT);
+                // A connection still being made gets the time it needs.
+                let wait = if cl.conn.is_none() {
+                    conn::START_TIMEOUT + QUIT_ACK_WAIT
+                } else {
+                    QUIT_ACK_WAIT
+                };
+                quit_deadline = Some(tokio::time::Instant::now() + wait);
             }
         }
         term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
     }
-    let mut exit = Exit {
-        warnings: std::mem::take(&mut cl.warnings),
-        ..Exit::default()
-    };
-    if cl.unacked.is_some() {
-        exit.warnings.push(
-            "Your last prompt may not have reached the daemon; run `smiddy` to check.".into(),
-        );
+
+    let mut exit = Exit::default();
+    exit.lines.append(&mut cl.outcomes);
+    if let Some(u) = &cl.unacked {
+        exit.lines.push(format!(
+            "Your prompt may not have reached the daemon; run `smiddy` to check. It was: {}",
+            preview(&u.text)
+        ));
+    } else if let Some(q) = &app.queued {
+        exit.lines
+            .push(format!("Your prompt was not sent: {}", preview(q)));
     }
     for (_, what) in &cl.in_flight {
-        exit.warnings.push(format!(
+        exit.lines.push(format!(
             "The {what} you asked for may not have reached the daemon; run `smiddy` to check."
         ));
     }
-    // Keep unsent text across detach. Each exit adds a file of its own, so
-    // clients never overwrite or remove each other's drafts; a draft typed
-    // before any session was known goes to the pending slot.
-    let mut draft = app.composer.text.clone();
-    if let Some(q) = app.queued.take() {
-        draft = if draft.is_empty() {
-            q
-        } else {
-            format!("{q}\n{draft}")
-        };
+    let stopped = matches!(app.link, Link::Stopped);
+    if cl.cancel_acked {
+        exit.lines.push("The reply was cancelled.".into());
+    } else if (app.running() || cl.reply_started) && !stopped && cl.was_connected {
+        exit.lines
+            .push("Detached. The reply keeps running; run `smiddy` to return to it.".into());
     }
-    match save_draft(&cl.paths, app.session.as_deref(), &draft) {
-        Ok(()) => exit.draft_saved = !draft.is_empty(),
-        Err(e) => exit
-            .warnings
-            .push(format!("Your draft could not be saved: {e}")),
+    if !app.composer.text.trim().is_empty() {
+        exit.lines.push("Your unsent draft was discarded.".into());
     }
     Ok(exit)
 }
 
+/// The start of a prompt, on one line, for messages in the shell.
+fn preview(text: &str) -> String {
+    let one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = one_line.chars().take(60).collect();
+    if out.len() < one_line.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
     match msg {
-        // Once detaching, keys and pastes are no longer acted on.
-        Msg::Key(_) | Msg::Paste(_) if cl.quitting => {}
-        Msg::Key(k) => match app.key(k) {
-            Action::Quit => cl.quitting = true,
-            Action::Submit(text) => {
-                if text.len() > MAX_PROMPT_BYTES {
-                    Client::give_back(
-                        app,
-                        text,
-                        format!(
-                            "This prompt is over the {} KiB limit; shorten it and send again.",
-                            MAX_PROMPT_BYTES / 1024
-                        ),
-                        NoticeKind::Sticky,
-                    );
-                    return;
+        Msg::Key(k) => {
+            // While finishing, only Ctrl+Q acts: it leaves at once.
+            if cl.quit == Quit::Finishing {
+                if app.key(k) == Action::Quit {
+                    cl.quit = Quit::Now;
                 }
-                app.queued = Some(text);
-                cl.pump(app);
+                return;
             }
-            Action::Cancel => {
-                if let Some(s) = app.session.clone() {
-                    cl.track("cancel", Request::Cancel { session: s });
+            let action = app.key(k);
+            if action != Action::Quit && cl.quit == Quit::Confirm {
+                cl.quit = Quit::No;
+                app.clear_sticky();
+            }
+            match action {
+                Action::Quit => {
+                    let draft = !app.composer.text.trim().is_empty();
+                    if draft && cl.quit == Quit::No {
+                        cl.quit = Quit::Confirm;
+                        app.notify(
+                            "Unsent text is not kept after quitting. Ctrl+Q again quits; any other key keeps editing.",
+                            NoticeKind::Sticky,
+                        );
+                    } else if cl.busy_with_commands(app) && cl.can_progress() {
+                        cl.quit = Quit::Finishing;
+                        app.notify(
+                            "Sending before detaching... Ctrl+Q again quits now.",
+                            NoticeKind::Sticky,
+                        );
+                    } else {
+                        cl.quit = Quit::Now;
+                    }
                 }
-            }
-            Action::Retry(turn) => {
-                if let Some(s) = app.session.clone() {
-                    cl.track(
-                        "retry",
-                        Request::Retry {
-                            command_id: new_id("c"),
-                            session: s,
-                            turn,
-                        },
-                    );
+                Action::Submit(text) => {
+                    if text.len() > MAX_PROMPT_BYTES {
+                        cl.give_back(
+                            app,
+                            text,
+                            format!(
+                                "This prompt is over the {} KiB limit; shorten it and send again.",
+                                MAX_PROMPT_BYTES / 1024
+                            ),
+                            NoticeKind::Sticky,
+                        );
+                        return;
+                    }
+                    app.queued = Some(text);
+                    cl.pump(app);
                 }
+                Action::Cancel => {
+                    if let Some(s) = app.session.clone() {
+                        cl.track(app, "cancel", Request::Cancel { session: Some(s) });
+                    }
+                }
+                Action::Retry(turn) => {
+                    if let Some(s) = app.session.clone() {
+                        cl.track(
+                            app,
+                            "retry",
+                            Request::Retry {
+                                command_id: new_id("c"),
+                                session: s,
+                                turn,
+                            },
+                        );
+                    }
+                }
+                Action::None => {}
             }
-            Action::None => {}
-        },
-        Msg::Paste(s) => app.paste(&s),
+        }
+        Msg::Paste(_) if cl.quit == Quit::Finishing => {}
+        Msg::Paste(s) => {
+            if cl.quit == Quit::Confirm {
+                cl.quit = Quit::No;
+                app.clear_sticky();
+            }
+            app.paste(&s)
+        }
         Msg::Resize => {}
-        Msg::InputClosed => cl.quitting = true,
+        // The terminal is gone: nobody can confirm, so finish what is on its
+        // way and leave.
+        Msg::InputClosed => cl.quit = Quit::Finishing,
         Msg::Connected(c, session) => {
+            cl.connecting = false;
+            cl.was_connected = true;
             cl.reconnect_delay = Duration::from_millis(100);
             if !matches!(app.link, Link::Stopping { .. }) {
                 app.link = Link::Connected {
                     build: c.daemon_build.clone(),
                     pid: c.daemon_pid,
                 };
-            }
-            if app.session.as_deref() != Some(session.as_str()) {
-                let saved = take_drafts(&cl.paths, &session);
-                if !saved.is_empty() {
-                    app.restore_drafts(saved);
-                }
             }
             app.session = Some(session.clone());
             spawn_watch(c.clone(), session, app.cursor_seq, cl.tx.clone());
@@ -504,37 +601,49 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
         }
         Msg::ConnectFailed {
             error,
-            retry,
+            unreachable,
             stopping,
         } => {
-            if cl.stop_requested && !stopping {
+            cl.connecting = false;
+            if stopping {
+                // A stopping daemon takes no new attachments; the message
+                // says how to cancel what it still runs.
+                cl.stop_seen = true;
+                app.link = Link::Failed(error);
+            } else if cl.was_connected && unreachable {
+                // The daemon went away. Look again later, but never start one.
                 app.link = Link::Stopped;
-            } else if stopping {
-                // A draining daemon with nothing for this client: wait for it
-                // to finish without starting another one.
-                cl.stop_requested = true;
-                app.link = Link::Stopping { running: 0 };
-                cl.reconnect(app);
-            } else if retry {
+                if !cl.stop_seen {
+                    cl.connect_again(app);
+                }
+            } else if cl.was_connected {
                 app.link = Link::Reconnecting(error);
-                cl.reconnect(app);
+                cl.connect_again(app);
             } else {
                 app.link = Link::Failed(error);
             }
         }
-        Msg::Event(e) => app.apply(&e),
+        Msg::Event(e) => {
+            if matches!(
+                e.kind.as_str(),
+                "attempt.settled" | "attempt.failed" | "attempt.cancelled" | "attempt.interrupted"
+            ) {
+                cl.reply_started = false;
+            }
+            app.apply(&e)
+        }
         Msg::Stopping(n) => {
-            cl.stop_requested = true;
+            cl.stop_seen = true;
             app.link = Link::Stopping { running: n };
         }
         Msg::WatchEnded(reason) => {
             cl.conn = None;
-            if cl.stop_requested {
+            if cl.stop_seen {
                 // The daemon finished draining; do not start a new one.
                 app.link = Link::Stopped;
             } else {
                 app.link = Link::Reconnecting(reason);
-                cl.reconnect(app);
+                cl.connect_again(app);
             }
         }
         Msg::Submitted { command_id, result } => {
@@ -545,18 +654,20 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
             match result {
                 Ok(Response::Admitted { .. }) => {
                     cl.unacked = None;
+                    cl.cancel_acked = false;
+                    cl.reply_started = true;
                     app.clear_sticky();
                 }
                 // Refused for a reason that describes the current state
                 // (busy, too large, invalid inputs): give it back.
                 Ok(Response::Error { code, message }) if code != "storage" => {
                     cl.unacked = None;
-                    Client::give_back(app, u.text, message, NoticeKind::Transient);
+                    cl.give_back(app, u.text, message, NoticeKind::Transient);
                 }
                 // Never left this process: give it back as well.
                 Err(RequestError::NotSent(message)) => {
                     cl.unacked = None;
-                    Client::give_back(app, u.text, message, NoticeKind::Sticky);
+                    cl.give_back(app, u.text, message, NoticeKind::Sticky);
                 }
                 // Storage trouble or a lost answer: the outcome is unknown.
                 // Ask on this connection soon; reconnecting asks too.
@@ -583,11 +694,13 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
             match result {
                 Ok(Response::Admitted { .. }) => {
                     cl.unacked = None;
+                    cl.cancel_acked = false;
+                    cl.reply_started = true;
                     app.clear_sticky();
                 }
                 Ok(Response::Unknown { .. }) => {
                     cl.unacked = None;
-                    Client::give_back(
+                    cl.give_back(
                         app,
                         u.text,
                         "the daemon never received your prompt; press Enter to send it again"
@@ -601,11 +714,24 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
             }
             cl.pump(app);
         }
-        Msg::Reply { id, result } => {
+        Msg::Reply { id, what, result } => {
             cl.in_flight.retain(|(i, _)| *i != id);
             match result {
-                Ok(Response::Error { message, .. }) => app.notify(message, NoticeKind::Transient),
-                Err(e) => app.notify(e, NoticeKind::Transient),
+                Ok(Response::Cancelled { .. }) => {
+                    cl.cancel_acked = true;
+                    cl.reply_started = false;
+                }
+                Ok(Response::Admitted { .. }) => {
+                    cl.cancel_acked = false;
+                    cl.reply_started = true;
+                }
+                Ok(Response::Error { message, .. }) => {
+                    cl.outcome(app, format!("The {what} did not happen: {message}"))
+                }
+                Err(e) => cl.outcome(
+                    app,
+                    format!("The {what} may not have reached the daemon: {e}"),
+                ),
                 Ok(_) => {}
             }
         }

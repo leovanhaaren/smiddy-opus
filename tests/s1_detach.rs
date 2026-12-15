@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -93,4 +94,56 @@ fn events_after_cursor_continue_without_gaps_or_duplicates() {
     let page = second
         .call(serde_json::json!({"type": "events", "session": s, "after": cursor, "limit": 1000}));
     assert_eq!(page["events"].as_array().unwrap().len(), rest.len());
+}
+
+#[test]
+fn a_watch_opened_after_a_stop_gets_the_notice_at_once() {
+    // A stop that lands between open and watch: the watch still learns of it.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("w", &s, "slow #words=30 #delay=50");
+    let mut stopper = Client::connect(&home);
+    assert_eq!(stopper.call(json!({"type": "stop"}))["type"], "stopping");
+    let mut w = Client::connect(&home);
+    w.send(json!({"type": "watch", "session": s, "after": 0}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = w.read();
+        if m["type"] == "stopping" {
+            assert_eq!(m["running"][0]["turn"], 1, "{m}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no stop notice");
+    }
+}
+
+#[test]
+fn a_client_that_stops_reading_does_not_hold_the_daemon_up() {
+    // A watcher that never reads fills its queue; the stop notice cannot be
+    // delivered to it, and the daemon still exits once nothing runs.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("big", &s, "big #big=6000000");
+    c.watch_until(&s, 0, Duration::from_secs(60), is_terminal);
+    // A watcher that asks for everything and never reads.
+    let mut stalled = Client::connect(&home);
+    stalled.send(json!({"type": "watch", "session": s, "after": 0}));
+    std::thread::sleep(Duration::from_millis(500));
+    let mut stopper = Client::connect(&home);
+    assert_eq!(stopper.call(json!({"type": "stop"}))["type"], "stopping");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while d.0.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a stalled reader kept the daemon from exiting"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stalled);
 }

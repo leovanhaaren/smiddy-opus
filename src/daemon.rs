@@ -183,6 +183,8 @@ pub fn run() -> Result<i32, String> {
         // Explicit stop drains: no new admissions, but clients can still
         // attach, watch and cancel until nothing runs.
         let mut draining = false;
+        // When the drain had nothing left but stop notices to deliver.
+        let mut idle_since: Option<tokio::time::Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         loop {
             tokio::select! {
@@ -197,12 +199,20 @@ pub fn run() -> Result<i32, String> {
                     draining = true;
                 }
                 _ = tick.tick(), if draining => {
-                    // Done when nothing runs, no admission is between the
-                    // gate and its attempt, and attached watches had a
-                    // chance to send the stop notice.
-                    if daemon.running.lock().unwrap().is_empty()
-                        && daemon.admitting.load(Ordering::SeqCst) == 0
-                        && daemon.notices_pending.load(Ordering::SeqCst) == 0
+                    // Done when nothing runs and no admission is between the
+                    // gate and its attempt. Stop notices get a short grace
+                    // period to be written; a client that stopped reading
+                    // never holds the daemon up (clients never restart a
+                    // daemon on their own, so a lost notice is harmless).
+                    let idle = daemon.running.lock().unwrap().is_empty()
+                        && daemon.admitting.load(Ordering::SeqCst) == 0;
+                    if !idle {
+                        idle_since = None;
+                        continue;
+                    }
+                    let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                    if daemon.notices_pending.load(Ordering::SeqCst) == 0
+                        || since.elapsed() >= NOTICE_GRACE
                     {
                         break;
                     }
@@ -383,6 +393,9 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     let _ = writer.await;
 }
 
+/// How long a drained daemon waits for stop notices to be written.
+const NOTICE_GRACE: Duration = Duration::from_secs(2);
+
 /// Marks a queued stop notice inside the connection; cleared before writing.
 /// Client request ids never reach this bit.
 const NOTICE_BIT: u64 = 1 << 63;
@@ -407,8 +420,22 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
     let refuse_new = d.stopping.load(Ordering::SeqCst) || d.store.faulted();
     match req {
         Request::Hello { .. } => Response::error("invalid", "already greeted"),
-        // While draining, existing sessions still open so a client can
-        // watch and cancel; only creating a new one is refused.
+        // While stopping, nothing new attaches; `smiddy cancel` (or a client
+        // attached before the stop) can still cancel what runs.
+        Request::Open { .. } if d.stopping.load(Ordering::SeqCst) => {
+            let running = running_turns(d);
+            let message = if running.is_empty() {
+                "the daemon is stopping; run smiddy again once it has stopped".to_string()
+            } else {
+                format!(
+                    "the daemon is stopping after {} running repl{}; run `smiddy cancel` to cancel {}, then run smiddy again",
+                    running.len(),
+                    if running.len() == 1 { "y" } else { "ies" },
+                    if running.len() == 1 { "it" } else { "them" },
+                )
+            };
+            Response::error("stopping", message)
+        }
         Request::Open { session } => session::open(d, session, !refuse_new).await,
         Request::Submit {
             command_id,
@@ -418,6 +445,10 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
             let Some(_gate) = Admitting::enter(d).filter(|_| !d.store.faulted()) else {
                 return unavailable(d);
             };
+            let hold = crate::hooks::hooks().admission_delay_ms;
+            if hold > 0 {
+                tokio::time::sleep(Duration::from_millis(hold)).await;
+            }
             session::submit(d, command_id, session, text).await
         }
         Request::Retry {

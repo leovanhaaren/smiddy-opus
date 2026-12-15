@@ -8,7 +8,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 
 use crate::store::Event;
 
-pub const PROTOCOL: u32 = 1;
+/// 2: running replies are identified as {session, turn, attempt}; stop
+/// refuses new attachments; `cancel` without a session cancels everything.
+pub const PROTOCOL: u32 = 2;
 /// Upper bound for one message; larger values are paged by later stories.
 pub const MAX_LINE: u64 = 4 << 20;
 
@@ -33,8 +35,10 @@ pub enum Request {
     Query {
         command_id: String,
     },
+    /// Cancel the running reply of a session, or of every session.
     Cancel {
-        session: String,
+        #[serde(default)]
+        session: Option<String>,
     },
     Retry {
         command_id: String,
@@ -78,6 +82,10 @@ pub enum Response {
         command_id: String,
     },
     Ok,
+    /// The replies a cancel marked; each ends as cancelled.
+    Cancelled {
+        cancelled: Vec<RunningTurn>,
+    },
     Events {
         events: Vec<Event>,
         high_water: i64,

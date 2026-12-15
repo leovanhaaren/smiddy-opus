@@ -5,6 +5,7 @@ const USAGE: &str = "usage: smiddy [command]
   (none)    open the conversation, starting the daemon if needed
   status    show whether the daemon is running
   stop      stop the daemon after running replies finish
+  cancel    cancel every running reply (also while the daemon is stopping)
   daemon    run the daemon in the foreground (normally started for you)
   version   print the build
 
@@ -15,8 +16,9 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         None => smiddy::client::run().map(|_| 0),
         Some("daemon") => smiddy::daemon::run(),
-        Some("status") => status(false),
-        Some("stop") => status(true),
+        Some("status") => control(Control::Status),
+        Some("stop") => control(Control::Stop),
+        Some("cancel") => control(Control::Cancel),
         Some("version" | "--version" | "-V") => {
             println!(
                 "smiddy {} (protocol {})",
@@ -43,7 +45,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn status(stop: bool) -> Result<i32, String> {
+#[derive(PartialEq)]
+enum Control {
+    Status,
+    Stop,
+    Cancel,
+}
+
+fn control(what: Control) -> Result<i32, String> {
+    let stop = what == Control::Stop;
     use smiddy::client::conn::{Conn, ConnectError};
     use smiddy::protocol::{Request, Response};
     let paths = smiddy::paths::Paths::resolve()?;
@@ -56,7 +66,7 @@ fn status(stop: bool) -> Result<i32, String> {
             Ok(c) => c,
             Err(ConnectError::Unreachable(_)) => {
                 println!("daemon: not running");
-                return Ok(if stop { 0 } else { 3 });
+                return Ok(if what == Control::Status { 3 } else { 0 });
             }
             Err(ConnectError::Fatal(m)) => return Err(m),
         };
@@ -71,6 +81,25 @@ fn status(stop: bool) -> Result<i32, String> {
                 )),
             }
         };
+        if what == Control::Cancel {
+            return match ask(Request::Cancel { session: None }).await? {
+                Response::Cancelled { cancelled } => {
+                    for r in &cancelled {
+                        println!(
+                            "cancelled: session {} turn {} attempt {}",
+                            r.session, r.turn, r.attempt
+                        );
+                    }
+                    Ok(0)
+                }
+                Response::Error { code, .. } if code == "idle" => {
+                    println!("nothing is running");
+                    Ok(0)
+                }
+                Response::Error { message, .. } => Err(message),
+                other => Err(format!("unexpected reply {other:?}")),
+            };
+        }
         if stop {
             return match ask(Request::Stop).await? {
                 Response::Stopping { running } if running.is_empty() => {
@@ -88,7 +117,7 @@ fn status(stop: bool) -> Result<i32, String> {
                     for r in &running {
                         println!("  session {} turn {} attempt {}", r.session, r.turn, r.attempt);
                     }
-                    println!("to stop sooner, open smiddy and cancel them with Ctrl+C");
+                    println!("to stop sooner, cancel them with `smiddy cancel`");
                     Ok(0)
                 }
                 other => Err(format!("unexpected reply {other:?}")),

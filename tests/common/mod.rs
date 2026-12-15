@@ -144,120 +144,104 @@ impl Home {
         panic!("daemon did not become ready");
     }
 
-    /// The pid of the daemon answering on this home's socket, from the
-    /// kernel's peer credentials of a live connection, never from a file.
-    /// The answer must also carry the pid in its hello and the pid file must
-    /// agree. `Absent` only when nothing listens (connection refused or no
-    /// socket); anything unexpected is `Unknown`, and callers fail closed.
-    pub fn daemon_identity(&self) -> DaemonIdentity {
+    /// Whether this home's `run/` may be trusted at all: a real directory
+    /// (not a symlink) owned by us. Anything else is never acted on.
+    fn run_dir_is_ours(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(self.path.join("run")) {
+            Ok(m) => m.file_type().is_dir() && m.uid() == unsafe { libc::geteuid() },
+            Err(_) => false,
+        }
+    }
+
+    /// What answers on this home's socket. Informational only: nothing in
+    /// these helpers ever signals a pid learned from a file, a hello or the
+    /// kernel's peer credentials.
+    pub fn daemon_state(&self) -> DaemonState {
+        if !self.run_dir_is_ours() {
+            return match std::fs::symlink_metadata(self.path.join("run")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonState::Absent,
+                _ => DaemonState::Unknown("run/ is not a private directory".into()),
+            };
+        }
         let socket = self.socket();
         match std::fs::symlink_metadata(&socket) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DaemonIdentity::Absent,
-            Err(e) => return DaemonIdentity::Unknown(format!("socket: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DaemonState::Absent,
+            Err(e) => return DaemonState::Unknown(format!("socket: {e}")),
             Ok(_) => {}
         }
         let stream = match UnixStream::connect(&socket) {
             Ok(s) => s,
-            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
-                return DaemonIdentity::Absent
-            }
-            Err(e) => return DaemonIdentity::Unknown(format!("connect: {e}")),
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => return DaemonState::Absent,
+            Err(e) => return DaemonState::Unknown(format!("connect: {e}")),
         };
-        let peer = match peer_pid(&stream) {
-            Some(p) if p > 1 => p,
-            other => return DaemonIdentity::Unknown(format!("peer pid {other:?}")),
-        };
-        let hello = match hello_on(stream) {
-            Ok(h) => h,
-            Err(e) => return DaemonIdentity::Unknown(format!("hello: {e}")),
-        };
-        if hello["pid"].as_i64() != Some(peer as i64) || self.daemon_pid() != Some(peer) {
-            return DaemonIdentity::Unknown(format!(
-                "peer {peer}, hello {}, pid file {:?}",
-                hello["pid"],
-                self.daemon_pid()
-            ));
-        }
-        DaemonIdentity::Running(peer)
-    }
-
-    /// The verified daemon pid, `None` when no daemon runs. Panics when the
-    /// state cannot be established, rather than guessing.
-    pub fn verified_daemon_pid(&self) -> Option<i32> {
-        match self.daemon_identity() {
-            DaemonIdentity::Running(p) => Some(p),
-            DaemonIdentity::Absent => None,
-            DaemonIdentity::Unknown(why) => {
-                panic!("cannot verify the daemon of {}: {why}", self.path.display())
-            }
+        match hello_on(stream) {
+            Ok(h) => match h["pid"].as_i64() {
+                Some(p) => DaemonState::Answering(p as i32),
+                None => DaemonState::Unknown(format!("hello without pid: {h}")),
+            },
+            Err(e) => DaemonState::Unknown(format!("hello: {e}")),
         }
     }
 
-    /// True when no daemon of ours serves this home: nothing listens, or
-    /// what listens is not a smiddy daemon whose pid file names it.
+    /// The pid a daemon on this home reports in its hello, for comparing
+    /// daemons in assertions. Panics when something unexpected answers.
+    pub fn answering_pid(&self) -> Option<i32> {
+        match self.daemon_state() {
+            DaemonState::Answering(p) => Some(p),
+            DaemonState::Absent => None,
+            DaemonState::Unknown(why) => panic!("unexpected daemon state: {why}"),
+        }
+    }
+
+    /// True when no smiddy daemon answers on this home's socket.
     pub fn no_daemon(&self) -> bool {
-        !matches!(self.daemon_identity(), DaemonIdentity::Running(_))
+        !matches!(self.daemon_state(), DaemonState::Answering(_))
     }
 
-    /// Wait until `pid` exited. A daemon this home spawned is reaped through
-    /// its Child handle (a zombie still answers `kill(pid, 0)`); others are
-    /// polled. Returns whether it is gone.
-    pub fn wait_gone(&self, pid: i32, timeout: Duration) -> bool {
+    /// Wait until nothing listens on this home's socket any more.
+    pub fn wait_no_daemon(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            {
-                let mut owned = self.owned.lock().unwrap();
-                if let Some(pos) = owned.iter().position(|d| d.pid() == pid) {
-                    if owned[pos].0.try_wait().unwrap().is_some() {
-                        owned.remove(pos);
-                        return true;
-                    }
-                } else if !alive(pid) {
-                    return true;
-                }
+            if matches!(self.daemon_state(), DaemonState::Absent) {
+                return true;
             }
             if Instant::now() > deadline {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// Signal the daemon serving this home and wait until it is gone. Only a
-    /// pid verified through the live socket (see `daemon_identity`) is ever
-    /// signalled; a daemon held as a Child is reaped through its handle.
-    /// When ownership cannot be verified nothing is signalled.
-    pub fn kill_daemon(&self, signal: i32) {
-        let pid = match self.daemon_identity() {
-            DaemonIdentity::Running(p) => p,
-            DaemonIdentity::Absent => return,
-            DaemonIdentity::Unknown(why) => {
-                eprintln!(
-                    "not signalling any daemon for {}: {why}",
-                    self.path.display()
-                );
-                return;
-            }
-        };
-        let mut owned = self.owned.lock().unwrap();
-        if let Some(pos) = owned.iter().position(|d| d.pid() == pid) {
-            let mut d = owned.remove(pos);
-            drop(owned);
-            unsafe { libc::kill(pid, signal) };
-            let _ = d.0.wait();
-            return;
-        }
-        drop(owned);
-        unsafe { libc::kill(pid, signal) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && alive(pid) {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// Kill a daemon this test holds directly and reap it.
-    pub fn kill_owned(&self, d: Daemon) {
-        drop(d);
+    /// Stop a daemon this test did not spawn itself (one the client
+    /// auto-started) the way a user would: `smiddy cancel` then `smiddy
+    /// stop`, over this home's own socket, which the binary refuses to use
+    /// unless the home and `run/` are private and not symlinks. No process
+    /// is signalled. Returns whether the socket stopped answering in time.
+    pub fn stop_detached_daemon(&self, timeout: Duration) -> bool {
+        if !self.run_dir_is_ours() {
+            return matches!(self.daemon_state(), DaemonState::Absent);
+        }
+        if matches!(self.daemon_state(), DaemonState::Absent) {
+            return true;
+        }
+        for verb in ["cancel", "stop"] {
+            let mut cmd = self.command();
+            cmd.arg(verb)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Our own Child, unreaped: its pid cannot have been reused.
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.wait_no_daemon(timeout)
     }
 
     /// Run a command with a deadline; kill and reap it if it hangs.
@@ -341,21 +325,28 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        // Daemons held as Children first, then a client-started one that the
-        // live socket identifies; nothing else is signalled.
+        // Daemons held as Children are killed through their handles. A
+        // client-started daemon is asked to stop over this home's socket;
+        // no pid is ever signalled.
         self.owned.lock().unwrap().clear();
-        self.kill_daemon(libc::SIGKILL);
+        if !self.stop_detached_daemon(Duration::from_secs(10)) {
+            eprintln!(
+                "warning: the daemon of {} did not stop; nothing was signalled",
+                self.path.display()
+            );
+        }
+        // remove_dir_all removes a symlinked run/ as a link, never its target.
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub enum DaemonIdentity {
-    /// Nothing listens on the socket.
+pub enum DaemonState {
+    /// Nothing listens on the socket (or there is no socket or run/).
     Absent,
-    /// Verified: peer credentials, hello and pid file agree.
-    Running(i32),
-    /// Could not be established; never act on it.
+    /// A smiddy daemon answered its hello with this pid.
+    Answering(i32),
+    /// Something unexpected; never act on it.
     Unknown(String),
 }
 
@@ -364,7 +355,8 @@ fn hello_on(mut stream: UnixStream) -> Result<Value, String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| e.to_string())?;
-    let req = json!({"id": 1, "type": "hello", "protocol": 1, "build": "test"});
+    let req =
+        json!({"id": 1, "type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "test"});
     writeln!(stream, "{req}").map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(stream.take(64 * 1024))
@@ -376,24 +368,6 @@ fn hello_on(mut stream: UnixStream) -> Result<Value, String> {
     } else {
         Err(v.to_string())
     }
-}
-
-/// Pid of the process at the other end of a connected Unix socket, from
-/// the kernel (SO_PEERCRED on Linux, LOCAL_PEERPID on macOS).
-pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
-    // A clone shares the file status flags; restore blocking mode after.
-    let s = stream.try_clone().ok()?;
-    s.set_nonblocking(true).ok()?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-        .ok()?;
-    let pid = rt.block_on(async move {
-        let t = tokio::net::UnixStream::from_std(s).ok()?;
-        t.peer_cred().ok()?.pid()
-    });
-    stream.set_nonblocking(false).ok()?;
-    pid
 }
 
 /// A daemon this test started; killed and reaped through its own handle on
@@ -424,7 +398,18 @@ pub struct Client {
 
 impl Client {
     pub fn try_connect(home: &Home) -> std::io::Result<Client> {
-        let stream = UnixStream::connect(home.socket())?;
+        Client::try_connect_path(&home.path)
+    }
+
+    /// Connect to the home at `path`, for use from another thread.
+    pub fn connect_path(path: &Path) -> Client {
+        let mut c = Client::try_connect_path(path).expect("daemon socket");
+        c.hello().expect("hello");
+        c
+    }
+
+    fn try_connect_path(path: &Path) -> std::io::Result<Client> {
+        let stream = UnixStream::connect(path.join("run/smiddy.sock"))?;
         stream.set_read_timeout(Some(Duration::from_secs(15)))?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Client {
@@ -443,7 +428,9 @@ impl Client {
     }
 
     pub fn hello(&mut self) -> Result<Value, String> {
-        let r = self.call(json!({"type": "hello", "protocol": 1, "build": "test"}));
+        let r = self.call(
+            json!({"type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "test"}),
+        );
         if r["type"] == "hello" {
             Ok(r)
         } else {
@@ -575,6 +562,12 @@ impl Pty {
             )
         };
         assert_eq!(rc, 0, "openpty failed");
+        // Neither end may leak into other children spawned meanwhile (tests
+        // spawn clients from several threads); a leaked master keeps a
+        // client's terminal open after its test is gone.
+        for fd in [master, slave] {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
         let slave_fd = unsafe { OwnedFd::from_raw_fd(slave) };
         cmd.stdin(Stdio::from(slave_fd.try_clone().unwrap()))
             .stdout(Stdio::from(slave_fd.try_clone().unwrap()))
@@ -709,10 +702,4 @@ pub fn daemon_log_pids(home: &Home) -> (Vec<i32>, Vec<i32>) {
         }
     }
     (winners, losers)
-}
-
-/// True while a process that is not our child runs (daemons started by a
-/// client are not our children). Never reaps, so it cannot race the owner.
-pub fn alive(pid: i32) -> bool {
-    pid > 1 && unsafe { libc::kill(pid, 0) == 0 }
 }

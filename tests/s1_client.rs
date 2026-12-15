@@ -1,7 +1,8 @@
-//! Client behaviour through the real binary in a terminal: drafts survive
-//! detach, notices follow state, pasted newlines never send, a prompt sent
-//! right before detaching still arrives, `smiddy stop` drains visibly and is
-//! not undone by an attached client, and a broken watch recovers.
+//! Client behaviour through the real binary in a terminal: quitting with
+//! unsent text asks first, notices follow state, pasted newlines never send,
+//! a prompt or cancel sent right before detaching still arrives and is
+//! reported truthfully, `smiddy stop` drains visibly and no client starts a
+//! daemon again, and a broken watch recovers.
 
 mod common;
 
@@ -9,28 +10,6 @@ use common::*;
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(20);
-
-#[test]
-fn an_unsent_draft_survives_detach_and_reattach() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    let mut pty = Pty::spawn(home.command(), 24, 120);
-    pty.wait_for("connected", T);
-    pty.type_text("first #words=200 #delay=20\r");
-    pty.wait_for("word2", T);
-    pty.type_text("my follow-up draft");
-    pty.wait_for("my follow-up draft", T);
-    assert!(pty.quit().success());
-
-    let pty = Pty::spawn(home.command(), 24, 120);
-    pty.wait_for("Restored your unsent draft", T);
-    let screen = pty.wait_for_fn(T, |s| s.contains("my follow-up draft"));
-    // It is back in the composer (below the prompt rule), not sent.
-    let composer = screen.rsplit(" prompt \u{2500}").next().unwrap_or("");
-    assert!(composer.contains("my follow-up draft"), "{screen}");
-    assert_eq!(fixture.requests().len(), 1);
-    assert!(pty.quit().success());
-}
 
 #[test]
 fn the_busy_notice_clears_when_the_reply_ends() {
@@ -86,46 +65,6 @@ fn enter_then_immediate_detach_still_sends_the_prompt() {
 }
 
 #[test]
-fn stop_drains_visibly_and_attached_clients_do_not_restart_the_daemon() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    let mut pty = Pty::spawn(home.command(), 24, 140);
-    pty.wait_for("connected", T);
-    let pid = home.verified_daemon_pid().unwrap();
-    pty.type_text("long #words=60 #delay=30\r");
-    pty.wait_for("word2", T);
-
-    let mut stop = home.command();
-    stop.arg("stop");
-    let out = home.output_within(stop, T);
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("stopping after 1 running reply finishes"),
-        "{text}"
-    );
-    // The attached client shows the drain and how to cut it short.
-    pty.wait_for("daemon stopping, 1 running · Ctrl+C to cancel", T);
-    // A second stop forces nothing.
-    let mut again = home.command();
-    again.arg("stop");
-    assert!(home.output_within(again, T).status.success());
-    // The reply still finishes; then the daemon exits and stays stopped.
-    home.wait_for_kind("attempt.settled", 1, T);
-    pty.wait_for("daemon stopped", T);
-    let deadline = std::time::Instant::now() + T;
-    while alive(pid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!alive(pid));
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        home.verified_daemon_pid().is_none(),
-        "the client must not start a new daemon after an explicit stop"
-    );
-    assert!(pty.quit().success());
-}
-
-#[test]
 fn cancel_during_drain_lets_the_daemon_stop() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
@@ -155,91 +94,6 @@ fn a_watch_that_fails_is_reopened_from_the_cursor() {
     pty.wait_for("You said: after the error.", T);
     pty.wait_for("word3.", T);
     assert!(pty.quit().success());
-}
-
-#[test]
-fn a_draft_typed_before_connecting_survives_an_immediate_detach() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    let mut cmd = home.command();
-    cmd.env("SMIDDY_TEST_CONNECT_DELAY_MS", "3000");
-    let mut pty = Pty::spawn(cmd, 24, 120);
-    pty.wait_for("starting smiddy daemon", T);
-    pty.type_text("typed before connecting");
-    pty.wait_for("typed before connecting", T);
-    pty.type_text("\x11");
-    assert!(pty.wait_exit(T).success());
-
-    let pty = Pty::spawn(home.command(), 24, 120);
-    pty.wait_for("Restored your unsent draft", T);
-    pty.wait_for("typed before connecting", T);
-    assert!(fixture.requests().is_empty());
-    assert!(pty.quit().success());
-}
-
-#[test]
-fn two_clients_keep_each_others_drafts() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    let mut a = Pty::spawn(home.command(), 24, 120);
-    a.wait_for("connected", T);
-    let b = Pty::spawn(home.command(), 24, 120);
-    b.wait_for("connected", T);
-    a.type_text("draft from a");
-    a.wait_for("draft from a", T);
-    assert!(a.quit().success());
-    // B exits with an empty composer; A's draft must survive.
-    assert!(b.quit().success());
-    let mut c = Pty::spawn(home.command(), 24, 120);
-    c.wait_for("draft from a", T);
-    c.type_text(" and more");
-    assert!(c.quit().success());
-    let d = Pty::spawn(home.command(), 24, 120);
-    d.wait_for("draft from a and more", T);
-    assert!(d.quit().success());
-}
-
-#[test]
-fn a_symlinked_drafts_directory_is_never_followed() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    let outside = Home::new();
-    std::fs::write(outside.path.join("keep.txt"), "keep").unwrap();
-    std::os::unix::fs::symlink(&outside.path, home.path.join("drafts")).unwrap();
-    let mut pty = Pty::spawn(home.command(), 24, 120);
-    pty.wait_for("connected", T);
-    pty.type_text("some text");
-    pty.wait_for("some text", T);
-    pty.type_text("\x11");
-    pty.wait_exit(T);
-    assert_eq!(
-        std::fs::read_dir(&outside.path).unwrap().count(),
-        1,
-        "nothing written or removed outside the home"
-    );
-    assert_eq!(
-        std::fs::read_to_string(outside.path.join("keep.txt")).unwrap(),
-        "keep"
-    );
-}
-
-#[test]
-fn cancel_then_immediate_detach_still_cancels() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    let mut pty = Pty::spawn(home.command(), 24, 120);
-    pty.wait_for("connected", T);
-    pty.type_text("long #words=300 #delay=20\r");
-    pty.wait_for("word2", T);
-    // Ctrl+C and Ctrl+Q in one write, then keys that must be ignored.
-    pty.type_text("\x03\x11ignored\r");
-    assert!(pty.wait_exit(T).success());
-    home.wait_for_kind("attempt.cancelled", 1, T);
-    assert_eq!(
-        fixture.requests().len(),
-        1,
-        "nothing typed after Ctrl+Q was sent"
-    );
 }
 
 #[test]
@@ -280,57 +134,6 @@ fn an_oversized_prompt_is_given_back_not_lost() {
 }
 
 #[test]
-fn a_fresh_client_can_cancel_a_hung_reply_during_drain() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    let mut pty = Pty::spawn(home.command(), 24, 140);
-    pty.wait_for("connected", T);
-    pty.type_text("forever #words=5 #hang\r");
-    pty.wait_for("word1", T);
-    assert!(pty.quit().success());
-    let pid = home.verified_daemon_pid().unwrap();
-    let mut stop = home.command();
-    stop.arg("stop");
-    let out = home.output_within(stop, T);
-    let text = String::from_utf8_lossy(&out.stdout);
-    // The running turn is named, not just counted.
-    assert!(text.contains("turn 1 attempt 1"), "{text}");
-    // A new client attaches to the draining daemon and cancels.
-    let mut pty = Pty::spawn(home.command(), 24, 140);
-    pty.wait_for("daemon stopping, 1 running", T);
-    pty.type_text("\x03");
-    home.wait_for_kind("attempt.cancelled", 1, T);
-    pty.wait_for("daemon stopped", T);
-    assert!(home.wait_gone(pid, T));
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        home.daemon_identity(),
-        DaemonIdentity::Absent,
-        "no new daemon"
-    );
-    assert!(pty.quit().success());
-}
-
-#[test]
-fn stopping_an_idle_daemon_never_restarts_it() {
-    let fixture = FixtureProvider::start().unwrap();
-    let home = Home::with_fixture(&fixture);
-    for _ in 0..5 {
-        let pty = Pty::spawn(home.command(), 24, 140);
-        pty.wait_for("connected", T);
-        let pid = home.verified_daemon_pid().unwrap();
-        let mut stop = home.command();
-        stop.arg("stop");
-        assert!(home.output_within(stop, T).status.success());
-        pty.wait_for("daemon stopped", T);
-        assert!(home.wait_gone(pid, T));
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(home.daemon_identity(), DaemonIdentity::Absent);
-        assert!(pty.quit().success());
-    }
-}
-
-#[test]
 fn a_watch_that_fails_mid_reply_resumes_from_its_cursor() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
@@ -345,4 +148,208 @@ fn a_watch_that_fails_mid_reply_resumes_from_its_cursor() {
     assert_eq!(screen.matches("word7 ").count(), 1, "{screen}");
     assert_eq!(screen.matches("You said: resume.").count(), 1, "{screen}");
     assert!(pty.quit().success());
+}
+
+#[test]
+fn quitting_with_unsent_text_asks_first_and_keeps_nothing_on_disk() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("connected", T);
+    pty.type_text("my draft");
+    pty.wait_for("my draft", T);
+    // The first Ctrl+Q only warns; typing goes on editing.
+    pty.type_text("\x11");
+    pty.wait_for("Ctrl+Q again quits", T);
+    pty.type_text(" more");
+    pty.wait_for("my draft more", T);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(pty.child.try_wait().unwrap().is_none(), "still running");
+    // Ctrl+Q twice quits and says the draft is gone.
+    pty.type_text("\x11");
+    pty.wait_for("Ctrl+Q again quits", T);
+    pty.type_text("\x11");
+    assert!(pty.wait_exit(T).success());
+    pty.wait_for("Your unsent draft was discarded.", T);
+    assert!(!home.path.join("drafts").exists(), "no draft files");
+    assert!(fixture.requests().is_empty());
+    // A new client starts with an empty composer.
+    let pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("connected", T);
+    assert!(!pty.contents().contains("my draft"));
+    assert!(pty.quit().success());
+}
+
+#[test]
+fn enter_then_quit_before_connecting_sends_the_prompt() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut cmd = home.command();
+    cmd.env("SMIDDY_TEST_CONNECT_DELAY_MS", "1500");
+    let mut pty = Pty::spawn(cmd, 24, 140);
+    pty.wait_for("starting smiddy daemon", T);
+    // Enter and Ctrl+Q before the client has connected.
+    pty.type_text("early prompt #words=2\r\x11");
+    assert!(pty.wait_exit(T).success());
+    home.wait_for_kind("attempt.settled", 1, T);
+    assert_eq!(fixture.requests().len(), 1);
+    assert_eq!(fixture.requests()[0].last_user(), "early prompt #words=2");
+    let screen = pty.contents();
+    assert!(!screen.contains("discarded"), "{screen}");
+    assert!(!screen.contains("not sent"), "{screen}");
+    assert!(!home.path.join("drafts").exists());
+}
+
+#[test]
+fn cancel_then_immediate_detach_cancels_and_says_so() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut pty = Pty::spawn(home.command(), 24, 120);
+    pty.wait_for("connected", T);
+    pty.type_text("long #words=300 #delay=20\r");
+    pty.wait_for("word2", T);
+    // Ctrl+C and Ctrl+Q in one write, then keys that must be ignored.
+    pty.type_text("\x03\x11ignored\r");
+    assert!(pty.wait_exit(T).success());
+    home.wait_for_kind("attempt.cancelled", 1, T);
+    let screen = pty.wait_for("The reply was cancelled.", T);
+    let _ = screen;
+    assert!(
+        !pty.contents().contains("keeps running"),
+        "{}",
+        pty.contents()
+    );
+    assert_eq!(
+        fixture.requests().len(),
+        1,
+        "nothing typed after Ctrl+Q was sent"
+    );
+}
+
+#[test]
+fn a_cancel_that_cannot_be_sent_is_reported() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let d = home.start_daemon();
+    let mut pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("connected", T);
+    pty.type_text("forever #words=5 #hang\r");
+    pty.wait_for("word1", T);
+    // The daemon dies (our own Child, killed through its handle).
+    drop(d);
+    pty.wait_for("daemon stopped", T);
+    pty.type_text("\x03");
+    pty.wait_for("cancel was not sent", T);
+    assert!(pty.quit().success());
+}
+
+#[test]
+fn stop_drains_visibly_and_attached_clients_do_not_restart_the_daemon() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("connected", T);
+    pty.type_text("long #words=60 #delay=30\r");
+    pty.wait_for("word2", T);
+
+    let mut stop = home.command();
+    stop.arg("stop");
+    let out = home.output_within(stop, T);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("stopping after 1 running reply finishes"),
+        "{text}"
+    );
+    assert!(text.contains("smiddy cancel"), "{text}");
+    // The attached client shows the drain and how to cut it short.
+    pty.wait_for("daemon stopping, 1 running · Ctrl+C to cancel", T);
+    // A second stop forces nothing.
+    let mut again = home.command();
+    again.arg("stop");
+    assert!(home.output_within(again, T).status.success());
+    // The reply still finishes; then the daemon exits and stays stopped.
+    home.wait_for_kind("attempt.settled", 1, T);
+    pty.wait_for("daemon stopped", T);
+    assert!(home.wait_no_daemon(T));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        home.no_daemon(),
+        "the client must not start a new daemon after an explicit stop"
+    );
+    assert!(pty.quit().success());
+}
+
+#[test]
+fn a_new_client_during_drain_is_refused_and_smiddy_cancel_ends_it() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("connected", T);
+    pty.type_text("forever #words=5 #hang\r");
+    pty.wait_for("word1", T);
+    assert!(pty.quit().success());
+    let mut stop = home.command();
+    stop.arg("stop");
+    let out = home.output_within(stop, T);
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The running turn is named, not just counted.
+    assert!(text.contains("turn 1 attempt 1"), "{text}");
+    // A new client is refused, told how to cancel, and starts nothing.
+    let pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("smiddy cancel", T);
+    assert!(!home.no_daemon(), "still draining");
+    let mut cancel = home.command();
+    cancel.arg("cancel");
+    let out = home.output_within(cancel, T);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("cancelled: session"), "{text}");
+    assert!(text.contains("turn 1 attempt 1"), "{text}");
+    home.wait_for_kind("attempt.cancelled", 1, T);
+    assert!(home.wait_no_daemon(T));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(home.no_daemon(), "no new daemon");
+    assert!(pty.quit().success());
+    // With nothing running, cancel says so.
+    let mut cancel = home.command();
+    cancel.arg("cancel");
+    let out = home.output_within(cancel, T);
+    assert!(out.status.success());
+}
+
+#[test]
+fn stopping_an_idle_daemon_never_restarts_it() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    for _ in 0..5 {
+        let pty = Pty::spawn(home.command(), 24, 140);
+        pty.wait_for("connected", T);
+        let mut stop = home.command();
+        stop.arg("stop");
+        assert!(home.output_within(stop, T).status.success());
+        pty.wait_for("daemon stopped", T);
+        assert!(home.wait_no_daemon(T));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(home.no_daemon());
+        assert!(pty.quit().success());
+    }
+}
+
+#[test]
+fn a_daemon_that_goes_away_without_notice_is_not_restarted() {
+    // No stop notice at all: the daemon is killed (our own Child). Attached
+    // clients must not start a new daemon on their own.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let d = home.start_daemon();
+    let a = Pty::spawn(home.command(), 24, 140);
+    a.wait_for("connected", T);
+    let b = Pty::spawn(home.command(), 24, 140);
+    b.wait_for("connected", T);
+    drop(d);
+    a.wait_for("daemon stopped", T);
+    b.wait_for("daemon stopped", T);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(home.no_daemon(), "an attached client restarted the daemon");
+    assert!(a.quit().success());
+    assert!(b.quit().success());
 }

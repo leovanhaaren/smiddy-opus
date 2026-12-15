@@ -105,7 +105,7 @@ fn ten_racing_clients_all_attach_to_one_daemon() {
     for p in &ptys {
         p.wait_for("connected", T);
     }
-    let pid = home.verified_daemon_pid().unwrap();
+    let pid = home.answering_pid().unwrap();
     // Every original client reports the same daemon pid on its own screen.
     for p in &ptys {
         p.wait_for(&format!("pid {pid}"), T);
@@ -115,14 +115,14 @@ fn ten_racing_clients_all_attach_to_one_daemon() {
     for p in ptys {
         assert!(p.quit().success());
     }
-    assert!(alive(pid));
+    assert_eq!(home.answering_pid(), Some(pid));
 }
 
 #[test]
 fn a_contender_waits_out_the_lock_and_never_touches_the_socket() {
     let home = Home::new();
     let d = home.start_daemon();
-    let pid = home.verified_daemon_pid().unwrap();
+    let pid = d.pid();
     let inode = std::fs::symlink_metadata(home.socket()).unwrap();
     // A second daemon while the first holds the lock: it exits, socket kept.
     let out = run(&home, &["daemon"]);
@@ -166,13 +166,13 @@ fn a_lock_held_by_someone_else_keeps_even_a_stale_socket() {
 fn stale_socket_is_replaced_after_lock_is_won() {
     let home = Home::new();
     let d = home.start_daemon();
-    let first = home.verified_daemon_pid().unwrap();
+    let first = d.pid();
     // SIGKILL through the held Child, then reap it.
     drop(d);
     assert!(home.socket().exists(), "SIGKILL leaves the socket behind");
     assert_eq!(run(&home, &["status"]).status.code(), Some(3));
-    let _d2 = home.start_daemon();
-    let second = home.verified_daemon_pid().unwrap();
+    let d2 = home.start_daemon();
+    let second = d2.pid();
     assert_ne!(first, second);
 }
 
@@ -362,7 +362,7 @@ fn incompatible_daemon(home: &Home) -> (Arc<AtomicBool>, std::thread::JoinHandle
             let mut line = String::new();
             if r.read_line(&mut line).unwrap_or(0) > 0 {
                 let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let reply = serde_json::json!({"re": v["id"], "type": "hello", "protocol": 2, "build": "9.9.9", "pid": 4242});
+                let reply = serde_json::json!({"re": v["id"], "type": "hello", "protocol": 1, "build": "0.0.1", "pid": 4242});
                 let _ = writeln!(w, "{reply}");
             }
         }
@@ -377,14 +377,15 @@ fn an_incompatible_daemon_is_refused_without_fallback() {
     let out = run(&home, &["status"]);
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("protocol 2"), "{err}");
+    assert!(err.contains("speaks protocol 1"), "{err}");
     // The advice names something that works with the old daemon.
     assert!(err.contains("kill 4242"), "{err}");
 
     // The TUI client also refuses and does not start its own daemon.
     let pty = Pty::spawn(home.command(), 24, 120);
-    pty.wait_for("protocol 2", T);
-    assert!(home.no_daemon(), "no daemon was started");
+    pty.wait_for("speaks protocol 1", T);
+    let (started, _) = daemon_log_pids(&home);
+    assert!(started.is_empty(), "no daemon was started: {started:?}");
     assert!(pty.quit().success());
     stop.store(true, Ordering::SeqCst);
     handle.join().unwrap();
@@ -466,12 +467,13 @@ fn cleanup_never_signals_a_pid_taken_only_from_a_file() {
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        assert_eq!(home.daemon_identity(), DaemonIdentity::Absent);
-        home.kill_daemon(libc::SIGKILL);
-        // A live socket served by something whose pid disagrees is Unknown.
+        assert_eq!(home.daemon_state(), DaemonState::Absent);
+        assert!(home.stop_detached_daemon(T));
+        // A live listener that is not a smiddy daemon is Unknown, and
+        // cleanup leaves it and everything else alone.
         let _listener = UnixListener::bind(home.socket()).unwrap();
-        assert!(matches!(home.daemon_identity(), DaemonIdentity::Unknown(_)));
-        home.kill_daemon(libc::SIGKILL);
+        assert!(matches!(home.daemon_state(), DaemonState::Unknown(_)));
+        assert!(!home.stop_detached_daemon(Duration::from_millis(300)));
         drop(lock);
         // Home drops here and runs its cleanup as well.
     }
@@ -484,17 +486,43 @@ fn cleanup_never_signals_a_pid_taken_only_from_a_file() {
 }
 
 #[test]
-fn a_client_started_daemon_is_identified_through_its_socket() {
+fn cleanup_of_a_home_with_a_symlinked_run_dir_leaves_the_other_daemon_alone() {
+    // Another home's live daemon, which we hold through its Child handle.
+    let fixture = FixtureProvider::start().unwrap();
+    let other = Home::with_fixture(&fixture);
+    let mut other_daemon = other.start_daemon();
+    let other_pid = other_daemon.pid();
+    {
+        // A home whose run/ points at the other home's run/: socket, hello
+        // and pid file all name the other daemon.
+        let home = Home::new();
+        std::os::unix::fs::symlink(other.path.join("run"), home.path.join("run")).unwrap();
+        assert!(matches!(home.daemon_state(), DaemonState::Unknown(_)));
+        assert!(!home.stop_detached_daemon(Duration::from_millis(300)));
+        // Home drops here and runs its cleanup as well.
+    }
+    assert!(
+        other_daemon.0.try_wait().unwrap().is_none(),
+        "the other home's daemon was stopped or signalled"
+    );
+    assert_eq!(other.answering_pid(), Some(other_pid));
+    assert!(
+        other.path.join("run/smiddy.sock").exists(),
+        "target untouched"
+    );
+}
+
+#[test]
+fn a_client_started_daemon_is_stopped_over_its_socket_without_signals() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
     let pty = Pty::spawn(home.command(), 24, 120);
     pty.wait_for("connected", T);
-    let DaemonIdentity::Running(pid) = home.daemon_identity() else {
-        panic!("expected a verified daemon");
-    };
-    assert_eq!(home.daemon_pid(), Some(pid));
+    assert!(home.answering_pid().is_some());
     assert!(pty.quit().success());
-    home.kill_daemon(libc::SIGKILL);
-    assert!(!alive(pid));
-    assert_eq!(home.daemon_identity(), DaemonIdentity::Absent);
+    assert!(
+        home.stop_detached_daemon(T),
+        "the daemon stopped on request"
+    );
+    assert_eq!(home.daemon_state(), DaemonState::Absent);
 }

@@ -15,8 +15,6 @@ pub struct Paths {
     pub data: PathBuf,
     pub logs: PathBuf,
     pub prompts: PathBuf,
-    /// Unsent composer drafts the client keeps across detach, per session.
-    pub drafts: PathBuf,
     pub socket: PathBuf,
     pub lock: PathBuf,
     pub pid: PathBuf,
@@ -62,7 +60,6 @@ impl Paths {
             config: home.join("config.json"),
             system_prompt: prompts.join("system.md"),
             secrets: home.join("secrets.json"),
-            drafts: home.join("drafts"),
             home,
             run,
             data,
@@ -268,104 +265,6 @@ pub fn open_private(path: &Path, truncate: bool) -> Result<fs::File, String> {
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(f)
-}
-
-/// Directory for one session's saved drafts, or the `pending` slot for
-/// drafts typed before any session was known. `None` for an id that is not a
-/// plain name.
-fn draft_dir(paths: &Paths, session: Option<&str>) -> Option<PathBuf> {
-    let name = session.unwrap_or("pending");
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    ok.then(|| paths.drafts.join(name))
-}
-
-/// Save a draft as a new file of its own, owner-only. An empty draft saves
-/// nothing and deletes nothing, so one client never removes another's.
-pub fn save_draft(paths: &Paths, session: Option<&str>, text: &str) -> Result<(), String> {
-    use std::io::Write;
-    if text.is_empty() {
-        return Ok(());
-    }
-    let Some(dir) = draft_dir(paths, session) else {
-        return Err("cannot save the draft: unexpected session id".into());
-    };
-    ensure_dir(&paths.drafts, true)?;
-    ensure_dir(&dir, true)?;
-    let path = dir.join(format!("{}.txt", crate::ids::new_id("d")));
-    let mut f = open_new_private(&path)?;
-    f.write_all(text.as_bytes())
-        .map_err(|e| format!("cannot save the draft: {e}"))
-}
-
-/// Take every saved draft for a session (and the pending slot), oldest
-/// first, removing each file only after it was read. Files that are not
-/// regular files we own are left alone; so are unsafe directories.
-pub fn take_drafts(paths: &Paths, session: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if check_dir(&paths.drafts, true).is_err() {
-        return out;
-    }
-    for dir in [draft_dir(paths, None), draft_dir(paths, Some(session))]
-        .into_iter()
-        .flatten()
-    {
-        if check_dir(&dir, true).is_err() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let meta = fs::symlink_metadata(e.path()).ok()?;
-                (meta.is_file() && meta.uid() == euid())
-                    .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
-            })
-            .collect();
-        files.sort();
-        for (_, path) in files {
-            if let Ok(text) = read_private(&path) {
-                if fs::remove_file(&path).is_ok() && !text.is_empty() {
-                    out.push(text);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn read_private(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.uid() != euid() {
-        return Err("not a regular file you own".into());
-    }
-    let mut text = String::new();
-    f.read_to_string(&mut text).map_err(|e| e.to_string())?;
-    Ok(text)
-}
-
-/// Create a new private file; fails if anything exists at the path.
-fn open_new_private(path: &Path) -> Result<fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))
 }
 
 /// Device and inode of a path, without following links.

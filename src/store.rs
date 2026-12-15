@@ -105,27 +105,30 @@ fn schema_version(conn: &Connection) -> rusqlite::Result<Option<String>> {
 }
 
 /// Check the version before touching anything, then create the schema in
-/// one transaction, so an unsupported database is never modified.
+/// one transaction, so a database of another version is never modified.
+/// There is no migration: earlier versions were pre-release builds.
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    let empty: bool =
+        conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
+            r.get(0)
+        })?;
     let found = schema_version(conn)?;
     match found.as_deref() {
-        None | Some("1") | Some("2") => {}
-        Some(v) => {
+        Some(v) if v == SCHEMA_VERSION.to_string() => {}
+        None if empty => {}
+        other => {
+            let what = match other {
+                Some(v) => format!("schema version {v}"),
+                None => "an unrecognised layout".into(),
+            };
             return Err(rusqlite::Error::InvalidParameterName(format!(
-            "database schema version {v} is not supported by this build (expects {SCHEMA_VERSION})"
-        )))
+                "the event log has {what}, and this build reads only version {SCHEMA_VERSION}; \
+                 earlier versions were pre-release builds without a migration. \
+                 Use the build that wrote it, or move the data/ directory aside to start fresh"
+            )));
         }
     }
     let tx = conn.transaction()?;
-    if found.as_deref() == Some("1") {
-        // v1 -> v2: cancel intent column. Admission digests recorded by v1
-        // used another encoding; they stay as they are, so a retried command
-        // ID from a v1 client conflicts instead of being taken for new input.
-        tx.execute_batch(
-            "ALTER TABLE turns ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
-             UPDATE meta SET value = '2' WHERE key = 'schema_version';",
-        )?;
-    }
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS events (
@@ -630,49 +633,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// The database as it is on disk, byte for byte, with its sidecars.
+    fn snapshot(path: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+        ["", "-wal", "-shm", "-journal"]
+            .iter()
+            .map(|ext| {
+                let p = format!("{}{ext}", path.display());
+                (p.clone(), std::fs::read(&p).ok())
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_version_1_database_is_migrated_and_keeps_its_history() {
-        let path = temp_db("v1");
-        {
-            // The v1 layout as published: turns without cancel_requested.
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(
+    fn pre_release_databases_are_refused_byte_for_byte_unchanged() {
+        // Version 1 in both shapes the pre-release builds wrote (with and
+        // without cancel_requested), and a non-empty file without meta.
+        let layouts = [
+            (
+                "v1",
                 "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO meta VALUES ('schema_version', '1');
-                 CREATE TABLE turns (
-                     session TEXT NOT NULL, turn INTEGER NOT NULL, command_id TEXT NOT NULL,
-                     text TEXT NOT NULL, system_rev TEXT NOT NULL, config_rev TEXT NOT NULL,
-                     status TEXT NOT NULL, attempts INTEGER NOT NULL,
-                     PRIMARY KEY (session, turn));
-                 INSERT INTO turns VALUES ('s', 1, 'c', 'hi', 'r1', 'r2', 'done', 1);",
-            )
-            .unwrap();
+                    INSERT INTO meta VALUES ('schema_version', '1');
+                    CREATE TABLE turns (session TEXT, turn INTEGER, status TEXT);",
+            ),
+            (
+                "v1c",
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO meta VALUES ('schema_version', '1');
+                    CREATE TABLE turns (session TEXT, turn INTEGER, status TEXT,
+                        cancel_requested INTEGER NOT NULL DEFAULT 0);",
+            ),
+            ("nometa", "CREATE TABLE other (x);"),
+        ];
+        for (name, sql) in layouts {
+            let path = temp_db(name);
+            {
+                let c = Connection::open(&path).unwrap();
+                c.execute_batch(sql).unwrap();
+            }
+            let before = snapshot(&path);
+            let err = Store::open(&path).err().unwrap();
+            assert!(err.contains("reads only version 2"), "{name}: {err}");
+            assert!(err.contains("data/"), "{err}");
+            assert_eq!(snapshot(&path), before, "{name}: file changed");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
-        rt().block_on(async {
-            let store = Store::open(&path).unwrap();
-            let (v, cancel): (String, i64) = store
-                .read(|c| {
-                    Ok((
-                        c.query_row(
-                            "SELECT value FROM meta WHERE key='schema_version'",
-                            [],
-                            |r| r.get(0),
-                        )?,
-                        c.query_row(
-                            "SELECT cancel_requested FROM turns WHERE turn = 1",
-                            [],
-                            |r| r.get(0),
-                        )?,
-                    ))
-                })
-                .await
-                .unwrap();
-            assert_eq!(v, "2");
-            assert_eq!(cancel, 0);
-        });
-        // Opening again is a no-op.
-        drop(Store::open(&path).unwrap());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -703,8 +707,10 @@ mod tests {
                 .unwrap()
         };
         let (before, mode_before) = (tables(), mode());
+        let bytes = snapshot(&path);
         let err = Store::open(&path).err().unwrap();
         assert!(err.contains("schema version 99"), "{err}");
+        assert_eq!(snapshot(&path), bytes);
         assert_eq!(tables(), before);
         assert_eq!(mode(), mode_before, "journal mode untouched");
         assert_ne!(mode_before, "wal");

@@ -13,6 +13,10 @@
 //! - `terminal_delay_ms=N`: wait N ms before recording the end of an
 //!   attempt (the stream has already ended).
 //! - `watch_error_at=N`: the Nth event scan (counted over all watches) fails.
+//! - `cancel_signal_delay_ms=N`: wait N ms between recording a cancel and
+//!   signalling the attempt it marked.
+//! - `admission_delay_ms=N`: wait N ms after a submit passed the admission
+//!   gate, before it is written.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -25,6 +29,8 @@ pub struct Hooks {
     fail_commit: AtomicBool,
     pub fail_terminal: bool,
     pub terminal_delay_ms: u64,
+    pub cancel_signal_delay_ms: u64,
+    pub admission_delay_ms: u64,
     watch_error_at: u64,
     watch_scans: AtomicU64,
 }
@@ -40,6 +46,8 @@ impl Hooks {
                 "fail_commit" => h.fail_commit.store(true, Ordering::SeqCst),
                 "fail_terminal" => h.fail_terminal = true,
                 "terminal_delay_ms" => h.terminal_delay_ms = value.parse().unwrap_or(0),
+                "cancel_signal_delay_ms" => h.cancel_signal_delay_ms = value.parse().unwrap_or(0),
+                "admission_delay_ms" => h.admission_delay_ms = value.parse().unwrap_or(0),
                 "watch_error_at" => h.watch_error_at = value.parse().unwrap_or(0),
                 _ => {
                     crate::ids::log_line(&format!("ignoring unknown test hook {name}"));

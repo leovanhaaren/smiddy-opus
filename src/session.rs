@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use crate::config::{load_inputs, resolve_credential, Config, Inputs};
 use crate::daemon::Daemon;
 use crate::ids::{new_id, now_ms, sha256_hex};
-use crate::protocol::Response;
+use crate::protocol::{Response, RunningTurn};
 use crate::providers::chat::{ChatDecoder, Delta, Settled};
 use crate::providers::{request_body, request_digest, send, Message};
 use crate::store::{append, Event, NewEvent};
@@ -362,42 +362,59 @@ pub fn spawn_attempt(d: Arc<Daemon>, session: String, turn: i64, attempt: i64) {
 }
 
 /// Record the cancel durably, then signal the running attempt. A daemon
-/// that dies after the acknowledgment never starts the turn again.
-pub async fn cancel(d: &Arc<Daemon>, session: String) -> Response {
-    let sess = session.clone();
+/// that dies after the acknowledgment never starts the turn again. Without
+/// a session, every running reply is cancelled. Answers with the replies it
+/// marked.
+pub async fn cancel(d: &Arc<Daemon>, session: Option<String>) -> Response {
     let marked = d
         .store
         .write(move |tx| {
-            let target: Option<(i64, i64)> = tx
-                .query_row(
-                    &format!(
-                        "SELECT turn, attempts FROM turns WHERE session = ?1 AND status IN ({ACTIVE})"
-                    ),
-                    [&sess],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
+            let sql = format!(
+                "SELECT session, turn, attempts FROM turns
+                 WHERE status IN ({ACTIVE}) AND (?1 IS NULL OR session = ?1)
+                 ORDER BY session, turn"
+            );
+            let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
+            let targets: Vec<RunningTurn> = stmt
+                .query_map([&session], |r| {
+                    Ok(RunningTurn {
+                        session: r.get(0)?,
+                        turn: r.get(1)?,
+                        attempt: r.get(2)?,
+                    })
+                })
+                .and_then(|rows| rows.collect())
                 .map_err(|e| e.to_string())?;
-            if let Some((turn, _)) = target {
+            drop(stmt);
+            for t in &targets {
                 tx.execute(
                     "UPDATE turns SET cancel_requested = 1 WHERE session = ?1 AND turn = ?2",
-                    params![sess, turn],
+                    params![t.session, t.turn],
                 )
                 .map_err(|e| e.to_string())?;
             }
-            Ok((target, vec![]))
+            Ok((targets, vec![]))
         })
         .await;
     match marked {
-        Ok(None) => Response::error("idle", "nothing is running in this session"),
-        Ok(Some((turn, attempt))) => {
-            // Signal only the attempt that was marked, never a newer one.
-            if let Some((t, a, tx)) = d.running.lock().unwrap().get(&session) {
-                if *t == turn && *a == attempt {
-                    let _ = tx.send(true);
+        Ok(targets) if targets.is_empty() => {
+            Response::error("idle", "nothing is running in this session")
+        }
+        Ok(targets) => {
+            let hold = crate::hooks::hooks().cancel_signal_delay_ms;
+            if hold > 0 {
+                tokio::time::sleep(Duration::from_millis(hold)).await;
+            }
+            // Signal only the attempts that were marked, never a newer one.
+            let running = d.running.lock().unwrap();
+            for target in &targets {
+                if let Some((t, a, tx)) = running.get(&target.session) {
+                    if *t == target.turn && *a == target.attempt {
+                        let _ = tx.send(true);
+                    }
                 }
             }
-            Response::Ok
+            Response::Cancelled { cancelled: targets }
         }
         Err(e) => Response::error("storage", e),
     }
@@ -669,23 +686,24 @@ impl<'a> FrameBuffer<'a> {
     }
 
     async fn push(&mut self, delta: Delta) -> Result<(), String> {
-        // Split large text so no single chunk, and so no frame, can exceed
-        // the protocol's message limit.
+        // Split large text by its encoded size (JSON escapes included), so
+        // no chunk is larger than CHUNK_TEXT_MAX once recorded and a frame
+        // stays within FRAME_BYTES.
         match delta {
-            Delta::Text(t) if t.len() > CHUNK_TEXT_MAX => {
-                for piece in split_at_chars(&t, CHUNK_TEXT_MAX) {
+            Delta::Text(t) if escaped_len(&t) > CHUNK_TEXT_MAX => {
+                for piece in split_escaped(&t, CHUNK_TEXT_MAX) {
                     self.push_one(Delta::Text(piece.to_string())).await?;
                 }
                 Ok(())
             }
-            Delta::Reasoning(t) if t.len() > CHUNK_TEXT_MAX => {
-                for piece in split_at_chars(&t, CHUNK_TEXT_MAX) {
+            Delta::Reasoning(t) if escaped_len(&t) > CHUNK_TEXT_MAX => {
+                for piece in split_escaped(&t, CHUNK_TEXT_MAX) {
                     self.push_one(Delta::Reasoning(piece.to_string())).await?;
                 }
                 Ok(())
             }
-            Delta::Comment(t) if t.len() > CHUNK_TEXT_MAX => {
-                for piece in split_at_chars(&t, CHUNK_TEXT_MAX) {
+            Delta::Comment(t) if escaped_len(&t) > CHUNK_TEXT_MAX => {
+                for piece in split_escaped(&t, CHUNK_TEXT_MAX) {
                     self.push_one(Delta::Comment(piece.to_string())).await?;
                 }
                 Ok(())
@@ -695,9 +713,9 @@ impl<'a> FrameBuffer<'a> {
                 id,
                 name,
                 arguments,
-            } if arguments.len() > CHUNK_TEXT_MAX => {
+            } if escaped_len(&arguments) > CHUNK_TEXT_MAX => {
                 let mut first = true;
-                for piece in split_at_chars(&arguments, CHUNK_TEXT_MAX) {
+                for piece in split_escaped(&arguments, CHUNK_TEXT_MAX) {
                     self.push_one(Delta::ToolCall {
                         index,
                         id: if first { id.clone() } else { None },
@@ -738,10 +756,11 @@ impl<'a> FrameBuffer<'a> {
             Delta::Comment(c) => (json!({"o": o, "k": "comment", "t": c}), false, false),
             Delta::Done => (json!({"o": o, "k": "done"}), false, true),
         };
-        // Serialized size, escapes included: control characters can grow
-        // six-fold, so one chunk stays far below the protocol limit.
+        // Serialized size, escapes included. Text was split to at most
+        // CHUNK_TEXT_MAX encoded bytes and other fields are capped, so a
+        // chunk always fits in one frame with room to spare.
         let size = chunk.to_string().len();
-        if size > FRAME_BYTES * 2 {
+        if size > CHUNK_TEXT_MAX + FIELD_MAX + 256 {
             return Err(format!(
                 "a provider chunk of {size} bytes is too large to record"
             ));
@@ -838,20 +857,49 @@ fn check_fields(delta: &Delta) -> Result<(), String> {
     }
 }
 
-/// Split `s` into pieces of at most `max` bytes at character boundaries.
-fn split_at_chars(s: &str, max: usize) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    while rest.len() > max {
-        let mut cut = max;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.push(&rest[..cut]);
-        rest = &rest[cut..];
+/// Length of `s` once encoded as a JSON string body (without quotes).
+fn escaped_len(s: &str) -> usize {
+    s.chars().map(escaped_char_len).sum()
+}
+
+fn escaped_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
     }
-    out.push(rest);
+}
+
+/// Split `s` into pieces whose encoded length is at most `max` bytes, at
+/// character boundaries.
+fn split_escaped(s: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut size = 0;
+    for (i, c) in s.char_indices() {
+        let n = escaped_char_len(c);
+        if size + n > max && i > start {
+            out.push(&s[start..i]);
+            start = i;
+            size = 0;
+        }
+        size += n;
+    }
+    out.push(&s[start..]);
     out
+}
+
+/// Keep a failure description to a readable size on a char boundary.
+fn bounded_error(e: String) -> String {
+    const MAX: usize = 1024;
+    if e.len() <= MAX {
+        return e;
+    }
+    let mut cut = MAX;
+    while !e.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &e[..cut])
 }
 
 /// Record the one terminal transition of an attempt.
@@ -913,7 +961,11 @@ async fn terminal(
                         (ev_data, Some(s)),
                     )
                 }
-                Outcome::Failed(e) => ("attempt.failed", "failed", (json!({ "error": e }), None)),
+                Outcome::Failed(e) => (
+                    "attempt.failed",
+                    "failed",
+                    (json!({ "error": bounded_error(e) }), None),
+                ),
                 Outcome::Cancelled => ("attempt.cancelled", "cancelled", (json!({}), None)),
             };
             let (data, settled) = data;
@@ -1097,12 +1149,29 @@ mod tests {
     }
 
     #[test]
-    fn splits_on_char_boundaries() {
-        let s = "a\u{e9}\u{1f600}b".repeat(10);
-        for max in 1..9 {
-            let pieces = split_at_chars(&s, max.max(4));
+    fn splits_on_char_boundaries_by_encoded_size() {
+        let s = "a\u{e9}\u{1f600}b\"\u{0}".repeat(10);
+        for max in 6..14 {
+            let pieces = split_escaped(&s, max);
             assert_eq!(pieces.concat(), s);
-            assert!(pieces.iter().all(|p| p.len() <= max.max(4)));
+            for p in &pieces {
+                // The real encoding, quotes removed, is within the limit.
+                let enc = serde_json::to_string(p).unwrap().len() - 2;
+                assert_eq!(enc, escaped_len(p));
+                assert!(enc <= max, "{p:?} encodes to {enc} > {max}");
+            }
         }
+    }
+
+    #[test]
+    fn control_characters_split_to_frame_sized_chunks() {
+        // 16 KiB of NUL encodes to 96 KiB: split into ~6 KiB-raw pieces.
+        let s = "\u{0}".repeat(16 * 1024);
+        let pieces = split_escaped(&s, CHUNK_TEXT_MAX);
+        assert!(pieces.len() >= 6);
+        for p in pieces {
+            assert!(serde_json::to_string(p).unwrap().len() <= CHUNK_TEXT_MAX + 2);
+        }
+        assert!(bounded_error("x".repeat(5000)).len() < 1100);
     }
 }

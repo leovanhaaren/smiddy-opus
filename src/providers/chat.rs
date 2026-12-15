@@ -79,6 +79,29 @@ pub struct Pushed {
     pub error: Option<DecodeError>,
 }
 
+/// Longest finish reason kept; real ones are short words such as `stop`.
+pub const FINISH_MAX: usize = 64;
+/// Deepest usage record kept: object or array nesting levels. Real usage
+/// records are two or three levels deep.
+pub const USAGE_DEPTH_MAX: usize = 8;
+
+/// Nesting depth of a JSON value (a scalar is 0), stopping early once over
+/// `limit` so a hostile value cannot make this expensive.
+fn depth_over(v: &Value, limit: usize) -> bool {
+    fn walk(v: &Value, left: usize) -> bool {
+        let children: Box<dyn Iterator<Item = &Value>> = match v {
+            Value::Array(a) => Box::new(a.iter()),
+            Value::Object(o) => Box::new(o.values()),
+            _ => return false,
+        };
+        if left == 0 {
+            return true;
+        }
+        children.into_iter().any(|c| walk(c, left - 1))
+    }
+    walk(v, limit)
+}
+
 /// Describe a provider error with fixed text only. Provider messages and
 /// codes can echo request data, the credential included, so nothing the
 /// provider sent is kept verbatim: a code is recognised only as a three-digit
@@ -217,6 +240,11 @@ impl ChatDecoder {
                 self.delta(delta, out)?;
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                // Checked before anything else uses it, conflict reports
+                // included, so no provider-sized text reaches a record.
+                if reason.len() > FINISH_MAX {
+                    return Err(DecodeError::Malformed("finish reason too long".into()));
+                }
                 if reason == "error" {
                     return Err(DecodeError::Provider(
                         "the provider ended the reply with an error".into(),
@@ -238,6 +266,11 @@ impl ChatDecoder {
             }
         }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
+            if depth_over(usage, USAGE_DEPTH_MAX) {
+                return Err(DecodeError::Malformed(
+                    "usage record nested too deeply".into(),
+                ));
+            }
             self.usage = Some(usage.clone());
             out.push(Delta::Usage(usage.clone()));
         }
@@ -546,6 +579,39 @@ mod tests {
         assert!(d.push(b"data: {oops}\n\n").error.is_some());
         assert!(d.push(b"data: [DONE]\n\n").error.is_some());
         assert!(d.finish().is_err());
+    }
+
+    #[test]
+    fn an_overlong_conflicting_finish_fails_without_keeping_it() {
+        let mut d = ChatDecoder::new();
+        assert!(d
+            .push(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            )
+            .error
+            .is_none());
+        let frame = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}]}}\n\n",
+            "z".repeat(1 << 20)
+        );
+        let err = d.push(frame.as_bytes()).error.unwrap();
+        assert!(matches!(err, DecodeError::Malformed(_)), "{err:?}");
+        assert!(err.to_string().len() < 200);
+    }
+
+    #[test]
+    fn deeply_nested_usage_fails() {
+        let deep = format!("{}1{}", "[".repeat(124), "]".repeat(124));
+        let mut d = ChatDecoder::new();
+        let frame = format!("data: {{\"choices\":[],\"usage\":{deep}}}\n\n");
+        assert!(matches!(
+            d.push(frame.as_bytes()).error,
+            Some(DecodeError::Malformed(_))
+        ));
+        // Ordinary usage passes.
+        let mut d = ChatDecoder::new();
+        let ok = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"details\":{\"cached\":[0]}}}\n\n";
+        assert!(d.push(ok).error.is_none());
     }
 
     #[test]
