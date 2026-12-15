@@ -1,0 +1,9 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-fixture-3","object":"chat.completion.chunk",
+data: "choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-3","choices":[{"index":0,"delta":{"content":", world"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

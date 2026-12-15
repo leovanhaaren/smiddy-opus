@@ -1,0 +1,32 @@
+[package]
+name = "smiddy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A small coding-agent harness: a terminal client and a persistent local daemon."
+publish = false
+
+[dependencies]
+crossterm = "0.29"
+libc = "0.2"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros", "signal"] }
+unicode-width = "0.2"
+
+[dev-dependencies]
+vt100 = "0.16"
+
+
+[[example]]
+name = "startup_bench"
+path = "bench/startup.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

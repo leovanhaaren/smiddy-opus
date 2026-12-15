@@ -1,0 +1,6 @@
+data: {"id":"gen-fixture-6","choices":[{"index":0,"delta":{"content":"A"},"finish_reason":"stop"}]}
+
+data: {"id":"gen-fixture-6","choices":[{"index":0,"delta":{"content":""},"finish_reason":"length"}]}
+
+data: [DONE]
+

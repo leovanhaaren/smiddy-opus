@@ -1,0 +1,4 @@
+data: {"id":"gen-fixture-4","choices":[{"index":0,"delta":{"content":"Cut off"},"finish_reason":null}]}
+
+data: {"id":"gen-fixture-4","choices":[{"index":0,"delta":{"content":" here"},"finish_reason":"stop"}]}
+
