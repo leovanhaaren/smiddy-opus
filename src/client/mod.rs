@@ -435,10 +435,10 @@ enum Quit {
 #[derive(Clone, Debug, PartialEq)]
 enum Last {
     None,
-    /// A prompt or retry was admitted as this attempt.
-    Started(i64, i64),
+    /// A prompt or retry was admitted as this attempt of this session.
+    Started(String, i64, i64),
     /// This client's cancel of this attempt was acknowledged.
-    Cancelled(i64, i64),
+    Cancelled(String, i64, i64),
 }
 
 struct Client {
@@ -793,9 +793,34 @@ async fn run_loop(
         .turns
         .last()
         .map(|t| (t.turn, t.attempt, t.state.clone()));
-    if !uncertain && cl.was_connected {
+    // The attempt this client last acted on may belong to a session no
+    // longer shown: judge it by that session's summary instead.
+    let elsewhere = match &cl.last {
+        Last::Started(s, ..) | Last::Cancelled(s, ..) if app.session.as_ref() != Some(s) => {
+            Some(s.clone())
+        }
+        _ => None,
+    };
+    if let (false, true, Some(s)) = (uncertain, cl.was_connected, elsewhere) {
+        let summary = app.workspace.get(&s);
+        match &cl.last {
+            Last::Cancelled(..) if summary.is_some_and(|x| x.status == "cancelled") => {
+                exit.lines.push("The reply was cancelled.".into())
+            }
+            Last::Started(_, t, _)
+                if !matches!(app.link, Link::Stopped)
+                    && summary.is_none_or(|x| x.running() || x.turns < *t) =>
+            {
+                exit.lines.push(
+                    "Detached. A reply you started in another session keeps running; run `smiddy` to return to it."
+                        .into(),
+                )
+            }
+            _ => {}
+        }
+    } else if !uncertain && cl.was_connected {
         match (&cl.last, latest) {
-            (Last::Cancelled(t, a), Some((lt, la, _))) if (*t, *a) == (lt, la) => {
+            (Last::Cancelled(_, t, a), Some((lt, la, _))) if (*t, *a) == (lt, la) => {
                 exit.lines.push("The reply was cancelled.".into())
             }
             (last, latest) if !matches!(app.link, Link::Stopped) => {
@@ -807,7 +832,7 @@ async fn run_loop(
                 // arrived yet: the local view still shows the turn (or its
                 // previous attempt) as ended.
                 let started_unseen = match (last, &latest) {
-                    (Last::Started(t, a), Some((lt, la, _))) => (*t, *a) != (*lt, *la),
+                    (Last::Started(_, t, a), Some((lt, la, _))) => (*t, *a) != (*lt, *la),
                     (Last::Started(..), None) => true,
                     _ => false,
                 };
@@ -1172,9 +1197,14 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 return;
             }
             match result {
-                Ok(Response::Admitted { turn, attempt, .. }) => {
+                Ok(Response::Admitted {
+                    session,
+                    turn,
+                    attempt,
+                    ..
+                }) => {
                     cl.unacked = None;
-                    cl.last = Last::Started(turn, attempt);
+                    cl.last = Last::Started(session, turn, attempt);
                     app.clear_sticky();
                 }
                 // Refused for a reason that describes the current state
@@ -1211,9 +1241,14 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 return;
             }
             match result {
-                Ok(Response::Admitted { turn, attempt, .. }) => {
+                Ok(Response::Admitted {
+                    session,
+                    turn,
+                    attempt,
+                    ..
+                }) => {
                     cl.unacked = None;
-                    cl.last = Last::Started(turn, attempt);
+                    cl.last = Last::Started(session, turn, attempt);
                     app.clear_sticky();
                 }
                 Ok(Response::Unknown { .. }) => {
@@ -1238,11 +1273,16 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
             match result {
                 Ok(Response::Cancelled { cancelled }) => {
                     if let Some(c) = cancelled.last() {
-                        cl.last = Last::Cancelled(c.turn, c.attempt);
+                        cl.last = Last::Cancelled(c.session.clone(), c.turn, c.attempt);
                     }
                 }
-                Ok(Response::Admitted { turn, attempt, .. }) => {
-                    cl.last = Last::Started(turn, attempt);
+                Ok(Response::Admitted {
+                    session,
+                    turn,
+                    attempt,
+                    ..
+                }) => {
+                    cl.last = Last::Started(session, turn, attempt);
                 }
                 Ok(Response::Error { message, .. }) => {
                     cl.outcome(app, format!("The {what} did not happen: {message}"))
