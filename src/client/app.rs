@@ -157,6 +157,9 @@ pub struct App {
     pub queued: Option<String>,
     pub notice: Option<(String, NoticeKind)>,
     pub cursor_seq: i64,
+    /// Earlier turns still to be paged in, before this turn; kept across
+    /// reconnects so a lost connection does not lose older history.
+    pub backfill_before: Option<i64>,
     /// Where the transcript view starts, in wrapped rows from the top, when
     /// the user scrolled away from the end; `None` follows the latest text.
     pub anchor: Option<usize>,
@@ -266,6 +269,7 @@ impl App {
             cursor_seq: 0,
             anchor: None,
             view: std::cell::Cell::new((0, 0, 0)),
+            backfill_before: None,
             confirming_quit: false,
             inspector: None,
             view_width: std::cell::Cell::new(80),
@@ -296,10 +300,15 @@ impl App {
             .collect();
         earlier.append(&mut self.turns);
         self.turns = earlier;
+        // Everything measured in rows from the top moves down with what was
+        // added above: the anchor and the last drawn viewport, which keys
+        // pressed before the next draw (PageUp, Ctrl+O) start from.
+        let added = self.rows_with_owners().0.len().saturating_sub(rows_before);
         if let Some(a) = self.anchor {
-            let added = self.rows_with_owners().0.len().saturating_sub(rows_before);
             self.anchor = Some(a + added);
         }
+        let (top, height, bottom) = self.view.get();
+        self.view.set((top + added, height, bottom + added));
         self.sync_heads();
     }
     fn heads(&self) -> Vec<TurnHead> {
@@ -348,9 +357,23 @@ impl App {
 
     /// A trace request failed or was lost; it is asked again on the next
     /// key or reconnect. Ignored when it answers an older request.
-    pub fn trace_failed(&mut self, turn: i64, token: u64) {
-        if let Some(ins) = &mut self.inspector {
-            ins.page_failed(turn, token);
+    /// A trace request failed; returns whether it was this Inspector's
+    /// current request (only then is the failure worth telling).
+    pub fn trace_failed(&mut self, turn: i64, token: u64) -> bool {
+        self.inspector
+            .as_mut()
+            .is_some_and(|ins| ins.page_failed(turn, token))
+    }
+
+    /// The daemon refused a trace request: told only when it was this
+    /// Inspector's current request, since an earlier one's answer says
+    /// nothing about what is shown now.
+    pub fn trace_error(&mut self, turn: i64, token: u64, message: &str) {
+        if self.trace_failed(turn, token) {
+            self.notify(
+                format!("Cannot load the trace: {message}"),
+                NoticeKind::Transient,
+            );
         }
     }
 
@@ -838,7 +861,10 @@ impl App {
                 parts.push(n.clone());
             }
             parts.push(self.status_text());
-            ins.draw(f, area, &parts.join(" · "));
+            let urgent = self.confirming_quit
+                || matches!(&self.notice, Some((_, NoticeKind::Sticky)))
+                || !matches!(self.link, Link::Connected { .. });
+            ins.draw(f, area, &parts.join(" · "), urgent);
             return;
         }
         let inner_w = area.width.max(1) as usize;

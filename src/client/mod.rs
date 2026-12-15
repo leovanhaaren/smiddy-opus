@@ -410,7 +410,9 @@ impl Client {
         match (&self.conn, &app.session) {
             (Some(c), Some(s)) => spawn_trace(c.clone(), s.clone(), req, self.tx.clone()),
             // Not connected: the request is made again after reconnecting.
-            _ => app.trace_failed(req.0, req.2),
+            _ => {
+                app.trace_failed(req.0, req.2);
+            }
         }
     }
 
@@ -763,6 +765,11 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 spawn_snapshot(c.clone(), session.clone(), None, cl.tx.clone());
             } else {
                 spawn_watch(c.clone(), session.clone(), app.cursor_seq, cl.tx.clone());
+                // Earlier turns that were still being paged in when the
+                // connection went.
+                if let Some(before) = app.backfill_before {
+                    spawn_snapshot(c.clone(), session.clone(), Some(before), cl.tx.clone());
+                }
             }
             // Resolve an uncertain submit by asking, never by resending.
             if let Some(u) = &cl.unacked {
@@ -793,9 +800,7 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     }) if app.cursor_seq == 0 => {
                         let first = turns.first().map(|t| t.turn);
                         app.apply_snapshot(high_water, turns);
-                        if let (true, Some(first)) = (more, first) {
-                            spawn_snapshot(c.clone(), session.clone(), Some(first), cl.tx.clone());
-                        }
+                        app.backfill_before = first.filter(|_| more);
                     }
                     Ok(Response::Error { message, .. }) => {
                         app.notify(message, NoticeKind::Transient);
@@ -803,25 +808,35 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     // A lost connection ends the watch below, which reconnects.
                     _ => {}
                 }
-                spawn_watch(c, session, app.cursor_seq, cl.tx.clone());
+                // The watch first: the daemon answers one connection's
+                // requests in order, so earlier pages must not delay it.
+                spawn_watch(c.clone(), session.clone(), app.cursor_seq, cl.tx.clone());
+                if let Some(first) = app.backfill_before {
+                    spawn_snapshot(c, session, Some(first), cl.tx.clone());
+                }
                 return;
             };
             match result {
-                Ok(Response::Snapshot { turns, more, .. }) => {
+                // Only the page still wanted counts (a reconnect may have
+                // asked for the same page again).
+                Ok(Response::Snapshot { turns, more, .. })
+                    if app.backfill_before == Some(before) =>
+                {
                     let first = turns.first().map(|t| t.turn);
                     app.prepend_turns(before, turns);
-                    if let (true, Some(first)) = (more, first) {
+                    app.backfill_before = first.filter(|_| more);
+                    if let Some(first) = app.backfill_before {
                         spawn_snapshot(c, session, Some(first), cl.tx.clone());
                     }
                 }
-                Ok(Response::Error { message, .. }) => {
+                Ok(Response::Error { message, .. }) if app.backfill_before == Some(before) => {
+                    app.backfill_before = None;
                     app.notify(
                         format!("Earlier turns could not be loaded: {message}"),
                         NoticeKind::Transient,
                     );
                 }
-                // Lost with the connection; earlier turns stay unloaded
-                // until the next attach.
+                // Lost with the connection: asked again after reconnecting.
                 _ => {}
             }
         }
@@ -837,15 +852,11 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     cl.fetch(app, (turn, after, token));
                 }
             }
-            Ok(Response::Error { message, .. }) => {
-                app.notify(
-                    format!("Cannot load the trace: {message}"),
-                    NoticeKind::Transient,
-                );
+            Ok(Response::Error { message, .. }) => app.trace_error(turn, token, &message),
+            // Lost with the connection; asked again after reconnect.
+            _ => {
                 app.trace_failed(turn, token);
             }
-            // Lost with the connection; asked again after reconnect.
-            _ => app.trace_failed(turn, token),
         },
         Msg::ConnectFailed {
             error,

@@ -15,11 +15,19 @@ You can now try:
 - Run `smiddy stop`, start `smiddy` again and find the same chunk at the same address with the same time.
 - Run `smiddy replay` to replay the latest turn offline through the runner with a simulated provider, at its original timing or `--speed 10`.
   It checks the request digest, the chunk order and the end state; `--cut N` rehearses a stream that breaks off, which ends interrupted.
-  A recorded cancel replays as a cancel at the same time; `--save FILE` writes the recording to a new file and `--from FILE` replays one.
+  A recorded cancel or interruption replays as one at the same time, after every recorded chunk; a recorded end the chunks cannot produce is refused.
+  `--save FILE` writes the recording to a new file and `--from FILE` replays one.
+  Replay reads the event log through a consistent SQLite snapshot, so it works while the daemon runs.
 
 The client now attaches with turn summaries and loads a turn's full trace only when you open it in the Inspector.
 A client that stops reading is disconnected instead of buffered without bound; on reconnect it continues after the last event it received.
 The protocol is now version 3; a daemon from S1 refuses an S2 client with a message to stop it first, and the reverse.
+
+Changes to S1 behaviour:
+
+- `config.json` now limits the selected provider, provider names, models and base URLs to 1,024 bytes each, for new turns. A retry still runs with the configuration its turn pinned.
+- A pinned configuration that cannot start a request now fails that attempt (retryable) instead of stopping new admissions until a restart.
+- SSE comment lines lose exactly one leading space, as SSE field values do, instead of all leading whitespace. Every recorded S1 fixture decodes as before.
 
 ### S1 - Leave a reply running
 

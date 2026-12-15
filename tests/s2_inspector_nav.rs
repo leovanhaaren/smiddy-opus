@@ -711,3 +711,275 @@ fn inspector_keys_stay_visible_at_80_columns() {
         assert!(footer(&app).contains(want), "{}", footer(&app));
     }
 }
+
+/// A finished history of `n` turns, each admitted, started, one text
+/// chunk, settled.
+fn finished_turns(n: i64) -> Vec<Event> {
+    let mut out = Vec::new();
+    for t in 1..=n {
+        let q = (t - 1) * 4;
+        out.push(ev(
+            q + 1,
+            "turn.admitted",
+            t,
+            None,
+            None,
+            json!({"text": format!("p{t}")}),
+        ));
+        out.push(ev(q + 2, "attempt.started", t, Some(1), Some(0), json!({})));
+        out.push(text(q + 3, t, 2, &format!("reply {t}")));
+        out.push(ev(
+            q + 4,
+            "attempt.settled",
+            t,
+            Some(1),
+            Some(3),
+            json!({"finish": "stop"}),
+        ));
+    }
+    out
+}
+
+#[test]
+fn end_before_a_finished_turns_trace_loads_keeps_following() {
+    let events = finished_turns(2);
+    let mut app = app_with(&events);
+    // Ctrl+O on the finished latest turn; End before its trace arrives.
+    let first = app.key(ctrl('o'));
+    let a = app.key(key(KeyCode::End));
+    assert_eq!(a, Action::None, "the fetch is already on its way");
+    serve(&mut app, first, &events);
+    assert!(following(&app), "End is not undone by the landing");
+    assert_eq!(cursor(&app), Key::Event(8));
+    // A turn started elsewhere is followed.
+    let mut all = events.clone();
+    all.push(ev(9, "turn.admitted", 3, None, None, json!({"text": "p3"})));
+    let a = app.apply_event(&all[8]);
+    serve(&mut app, a, &all);
+    assert_eq!(cursor(&app), Key::Event(9));
+}
+
+#[test]
+fn a_page_arriving_above_the_cursor_keeps_its_screen_row() {
+    let events = finished_turns(3);
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    // Expand turn 1; its trace stays pending while the reader moves on.
+    press(&mut app, key(KeyCode::Home), &events);
+    let pending = app.key(key(KeyCode::Right));
+    let Action::Fetch {
+        turn: 1,
+        after,
+        token,
+    } = pending
+    else {
+        panic!("{pending:?}")
+    };
+    down_to(&mut app, &Key::Event(10), &events);
+    let row = cursor_row(&app, 80, 24);
+    // Turn 1's page arrives: four rows appear above the cursor.
+    let a = app.trace_page(1, token, page(&events, 1, after, 10));
+    serve(&mut app, a, &events);
+    assert!(app.inspector.as_ref().unwrap().loaded(1), "turn 1 loaded");
+    assert_eq!(
+        cursor_row(&app, 80, 24),
+        row,
+        "the cursor did not move on screen"
+    );
+}
+
+#[test]
+fn end_loads_the_newest_turn_even_when_an_older_one_failed() {
+    let events = finished_turns(3);
+    let mut app = app_with(&events);
+    // Scrolled to the top, Ctrl+O opens turn 1; its trace fails.
+    for _ in 0..10 {
+        screen(&app, 60, 4);
+        app.key(key(KeyCode::PageUp));
+    }
+    let a = app.key(ctrl('o'));
+    let Action::Fetch { turn: 1, token, .. } = a else {
+        panic!("{a:?}")
+    };
+    assert!(app.trace_failed(1, token));
+    // End: turn 3 comes first; once it is loaded, turn 1 is not retried in
+    // a loop, and the Inspector shows turn 3's latest node.
+    let a = app.key(key(KeyCode::End));
+    assert!(matches!(a, Action::Fetch { turn: 3, .. }), "{a:?}");
+    serve(&mut app, a, &events);
+    assert!(app.inspector.as_ref().unwrap().loaded(3));
+    assert_eq!(cursor(&app), Key::Event(12));
+    assert!(following(&app));
+}
+
+#[test]
+fn urgent_notices_win_over_key_hints_at_80_columns() {
+    let events = history();
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    // An unsent draft and Ctrl+Q: the confirmation must be read whole.
+    app.inspector = None;
+    for c in "draft".chars() {
+        app.key(key(KeyCode::Char(c)));
+    }
+    press(&mut app, ctrl('o'), &events);
+    app.confirming_quit = true;
+    app.notify(
+        "Your draft is not sent. Ctrl+Q again quits.",
+        smiddy::client::app::NoticeKind::Sticky,
+    );
+    let footer = screen(&app, 80, 24).lines().nth(23).unwrap().to_string();
+    assert!(footer.contains("Ctrl+Q again quits."), "{footer}");
+    // A daemon draining: its cancel hint is whole too.
+    app.confirming_quit = false;
+    app.notice = None;
+    app.link = Link::Stopping { running: 1 };
+    let footer = screen(&app, 80, 24).lines().nth(23).unwrap().to_string();
+    assert!(footer.contains("Ctrl+C to cancel"), "{footer}");
+}
+
+#[test]
+fn end_then_up_before_a_draw_moves_from_the_end() {
+    let mut events = history();
+    let long: String = (0..200).map(|i| format!("row {i}\n")).collect();
+    events.push(ev(
+        10,
+        "stream.frame",
+        2,
+        Some(1),
+        Some(8),
+        json!({"chunks": [{"o": 8, "k": "reasoning", "t": format!("{long}THE END")}]}),
+    ));
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    press(&mut app, key(KeyCode::Enter), &events);
+    screen(&app, 80, 24);
+    // End, then Up and PageUp, with no draw in between.
+    app.key(key(KeyCode::End));
+    app.key(key(KeyCode::Up));
+    app.key(key(KeyCode::PageUp));
+    let s = screen(&app, 80, 24);
+    assert!(!s.contains("THE END") && !s.contains("row 199"), "{s}");
+    assert!(s.contains("row 180"), "{s}");
+}
+
+#[test]
+fn a_stale_trace_error_shows_no_notice() {
+    let events = history();
+    let mut app = app_with(&events);
+    let Action::Fetch { turn, token, .. } = app.key(ctrl('o')) else {
+        panic!()
+    };
+    app.key(key(KeyCode::Esc));
+    let reopened = app.key(ctrl('o'));
+    app.trace_error(turn, token, "storage");
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    // The current request's error is told.
+    let Action::Fetch { turn, token, .. } = reopened else {
+        panic!()
+    };
+    app.trace_error(turn, token, "storage");
+    assert!(app.notice.as_ref().unwrap().0.contains("Cannot load"));
+}
+
+#[test]
+fn every_opened_turn_loads_after_a_reconnect() {
+    let events = finished_turns(3);
+    let mut app = app_with(&events);
+    for _ in 0..10 {
+        screen(&app, 60, 4);
+        app.key(key(KeyCode::PageUp));
+    }
+    let Action::Fetch { turn: 1, token, .. } = app.key(ctrl('o')) else {
+        panic!()
+    };
+    assert!(app.trace_failed(1, token), "lost with the connection");
+    // Turn 2 is opened and its fetch is lost too.
+    let a = app.key(key(KeyCode::Down));
+    let Action::Fetch { turn: 1, token, .. } = a else {
+        panic!("{a:?}")
+    };
+    assert!(app.trace_failed(1, token));
+    let a = app.key(key(KeyCode::Right));
+    let Action::Fetch { turn: 1, token, .. } = a else {
+        panic!("{a:?}")
+    };
+    assert!(app.trace_failed(1, token));
+    // Reconnected: one retry, and both turns end up loaded.
+    let a = app.trace_retry();
+    serve(&mut app, a, &events);
+    let ins = app.inspector.as_ref().unwrap();
+    assert!(ins.loaded(1) && ins.loaded(2));
+}
+
+#[test]
+fn the_json_hint_shows_only_where_j_works() {
+    let events = history();
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    let footer = |app: &App| screen(app, 80, 24).lines().nth(23).unwrap().to_string();
+    assert!(footer(&app).contains("j JSON"));
+    press(&mut app, key(KeyCode::Home), &events);
+    assert!(!footer(&app).contains("j JSON"), "{}", footer(&app));
+}
+
+#[test]
+fn control_bytes_in_a_text_chunk_are_escaped_in_the_conversation_too() {
+    let mut events = history();
+    let bad = "bad\u{1b}[2J\u{7}\u{7f}\u{9b}31m\rend";
+    events.push(ev(
+        10,
+        "stream.frame",
+        2,
+        Some(1),
+        Some(8),
+        json!({"chunks": [{"o": 8, "k": "text", "t": bad}]}),
+    ));
+    let mut app = app_with(&events);
+    let convo = screen(&app, 120, 40);
+    press(&mut app, ctrl('o'), &events);
+    let tree = screen(&app, 120, 40);
+    press(&mut app, key(KeyCode::Esc), &events);
+    let back = screen(&app, 120, 40);
+    for s in [&convo, &tree, &back] {
+        for c in ['\u{1b}', '\u{7}', '\u{7f}', '\u{9b}', '\r'] {
+            assert!(!s.contains(c), "raw {c:?} on screen:\n{s}");
+        }
+    }
+    assert!(convo.contains("Part onebad"), "{convo}");
+    assert!(tree.contains("bad\\u{1b}[2J"), "{tree}");
+}
+
+#[test]
+fn prepended_turns_move_the_view_for_keys_before_the_next_draw() {
+    use smiddy::protocol::TurnSummary;
+    let summary = |t: i64| TurnSummary {
+        turn: t,
+        prompt: format!("p{t}"),
+        attempt: 1,
+        status: "done".into(),
+        reply: (0..10).map(|i| format!("t{t} line {i}\n")).collect(),
+        reasoning_bytes: 0,
+        error: None,
+        superseded: vec![],
+        cut_bytes: 0,
+        cut_attempts: 0,
+    };
+    let mut app = app_with(&[]);
+    app.apply_snapshot(100, (20..=24).map(summary).collect());
+    screen(&app, 60, 12);
+    app.key(key(KeyCode::PageUp));
+    screen(&app, 60, 12);
+    let shown = screen(&app, 60, 12);
+    // Earlier turns arrive, then PageUp and Ctrl+O before any draw.
+    app.prepend_turns(20, (1..20).map(summary).collect());
+    app.key(key(KeyCode::PageUp));
+    let a = app.key(ctrl('o'));
+    let Action::Fetch { turn, .. } = a else {
+        panic!("{a:?}")
+    };
+    assert!(
+        turn >= 22,
+        "opened turn {turn}, near what was shown:\n{shown}"
+    );
+}

@@ -58,11 +58,13 @@ fn replay(home: &Home, args: &[&str]) -> (Output, String) {
 }
 
 fn scratch_dirs(home: &Home) -> Vec<PathBuf> {
-    std::fs::read_dir(scratch_parent(home))
+    let mut v: Vec<PathBuf> = std::fs::read_dir(scratch_parent(home))
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .collect()
+        .collect();
+    v.sort();
+    v
 }
 
 /// Replay with `--keep` and return (output, kept store dir, timings).
@@ -102,10 +104,11 @@ fn events_in(db: &Path) -> Vec<Value> {
 fn a_recorded_turn_replays_offline_on_its_schedule_at_1x_and_10x() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
-    // Three bursts 150 ms apart: interior gaps the schedule must keep.
+    // Three bursts 600 ms apart: interior gaps the schedule must keep,
+    // still 60 ms at 10x (more than the lateness allowed below).
     run_turns(
         &home,
-        &["warm up #words=3 #delay=0", "bursts #groups=3.3.3 #gap=150"],
+        &["warm up #words=3 #delay=0", "bursts #groups=3.3.3 #gap=600"],
     );
     let requests_before = fixture.requests().len();
     let recorded = home.events();
@@ -149,13 +152,27 @@ fn a_recorded_turn_replays_offline_on_its_schedule_at_1x_and_10x() {
             assert!(at - due < 50.0, "chunk {i} late: {at} vs {due}");
         }
     }
-    // The bursts' gaps survive: at 1x a 150 ms gap, at 10x 15 ms.
-    let gap = |t: &[(f64, f64)], i: usize| t[i].0 - t[i - 1].0;
-    let widest = (1..offsets.len())
-        .max_by(|a, b| gap(&t1, *a).total_cmp(&gap(&t1, *b)))
-        .unwrap();
-    assert!(gap(&t1, widest) >= 140.0, "1x gap {}", gap(&t1, widest));
-    assert!((gap(&t10, widest) - gap(&t1, widest) / 10.0).abs() < 0.01);
+    // The bursts' gaps survive as observed, not just as scheduled: at 1x
+    // about 600 ms, at 10x about 60 ms. A replay that sent a burst late and
+    // together with the next would show a collapsed gap.
+    let observed = |t: &[(f64, f64)], i: usize| t[i].1 - t[i - 1].1;
+    let scheduled = |i: usize| offsets[i] - offsets[i - 1];
+    let gaps: Vec<usize> = (1..offsets.len())
+        .filter(|i| scheduled(*i) >= 500.0)
+        .collect();
+    assert!(gaps.len() >= 2, "gaps between the bursts: {offsets:?}");
+    for i in gaps {
+        assert!(
+            observed(&t1, i) >= scheduled(i) - 10.0,
+            "1x gap {i}: {}",
+            observed(&t1, i)
+        );
+        assert!(
+            observed(&t10, i) >= scheduled(i) / 10.0 - 10.0,
+            "10x gap {i}: {}",
+            observed(&t10, i)
+        );
+    }
 
     // The runner really produced the replayed events in the kept store.
     let replayed = events_in(&dir.join("data/events.sqlite"));
@@ -183,12 +200,28 @@ fn truncated_recordings_end_interrupted_not_successful() {
     run_turns(&home, &["cut me #words=10 #delay=0"]);
 
     // An abrupt end injected into a good recording.
+    // No file of the replay is left in the recorded home (the snapshot is
+    // private; SQLite's own WAL files of a reader are not ours), and the
+    // log is unchanged.
+    let ours = |p: &Path| {
+        let mut v: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with("events.sqlite"))
+            .collect();
+        v.sort();
+        v
+    };
+    let data = home.path.join("data");
+    let (before, db) = (ours(&data), std::fs::read(home.db()).unwrap());
     let (out, text) = replay(&home, &["--speed", "10", "--cut", "6"]);
+    assert_eq!(ours(&data), before);
+    assert_eq!(std::fs::read(home.db()).unwrap(), db);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("end: attempt.interrupted"), "{text}");
     assert!(
-        text.contains("since the recording ends before [DONE]"),
-        "{text}"
+        text.contains("since --cut 6 kept only the first 6 chunks"),
+        "the deliberate cut is named: {text}"
     );
 
     // A stream truncated on the wire, recorded as failed.
@@ -198,7 +231,10 @@ fn truncated_recordings_end_interrupted_not_successful() {
     assert!(out.status.success(), "{text}");
     assert!(text.contains("end: attempt.interrupted"), "{text}");
     assert!(text.contains("recorded attempt.failed"), "{text}");
-    assert!(text.contains("since a failure"), "explained: {text}");
+    assert!(
+        text.contains("since a failure's cause"),
+        "explained: {text}"
+    );
 }
 
 #[test]
@@ -217,7 +253,9 @@ fn a_cancelled_turn_replays_as_cancelled_at_its_recorded_time() {
     c.watch_until(&s, 0, T, is_terminal);
     let out = home.output_within(home.command_with("stop"), T);
     assert!(out.status.success());
+    let deadline = Instant::now() + T;
     while d.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
         std::thread::sleep(Duration::from_millis(10));
     }
     let terminal_o = home
@@ -238,6 +276,65 @@ fn a_cancelled_turn_replays_as_cancelled_at_its_recorded_time() {
         "{text}"
     );
     assert!(took >= Duration::from_millis(terminal_o as u64), "{took:?}");
+    // At 10x every recorded chunk still comes before the cancel.
+    let (out, text) = replay(&home, &["--speed", "10"]);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("chunk order: same"), "{text}");
+    assert!(text.contains("end: attempt.cancelled"), "{text}");
+
+    // Without a recorded end offset the cancel is due exactly when the
+    // last chunk is: it must still come after that chunk, not race it.
+    let dir = home.path.join("saved");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("rec.json");
+    let (out, text) = replay(&home, &["--speed", "10", "--save", file.to_str().unwrap()]);
+    assert!(out.status.success(), "{text}");
+    let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    rec.as_object_mut().unwrap().remove("terminal_o");
+    let n = rec["chunks"].as_array().unwrap().len();
+    let p = dir.join("no-end-offset.json");
+    std::fs::write(&p, rec.to_string()).unwrap();
+    for speed in ["10", "1000"] {
+        let (out, text) = replay(&home, &["--from", p.to_str().unwrap(), "--speed", speed]);
+        assert!(out.status.success(), "{speed}x: {text}");
+        assert!(
+            text.contains(&format!("chunk order: same ({n} chunks)")),
+            "{speed}x: {text}"
+        );
+        assert!(text.contains("end: attempt.cancelled"), "{speed}x: {text}");
+    }
+}
+
+#[test]
+fn a_pause_after_done_keeps_its_length_at_a_slower_speed() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    // The provider keeps the connection open after [DONE]; the live runner
+    // gives up after its 2 s drain, so the end is recorded ~2 s later.
+    run_turns(&home, &["linger #words=3 #delay=0 #linger"]);
+    let ev = home.events();
+    let done_o = ev
+        .iter()
+        .filter(|e| e["kind"] == "stream.frame")
+        .flat_map(|e| e["data"]["chunks"].as_array().unwrap().clone())
+        .find(|c| c["k"] == "done")
+        .unwrap()["o"]
+        .as_i64()
+        .unwrap();
+    let end_o = ev.iter().find(|e| e["kind"] == "attempt.settled").unwrap()["offset_ms"]
+        .as_i64()
+        .unwrap();
+    assert!(end_o - done_o >= 1900, "{done_o} {end_o}");
+    // At half speed that pause takes twice as long, not the live 2 s cap.
+    let started = Instant::now();
+    let (out, text) = replay(&home, &["--speed", "0.5"]);
+    let took = started.elapsed();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("end: attempt.settled"), "{text}");
+    assert!(
+        took >= Duration::from_millis((end_o * 2) as u64),
+        "{took:?} for {end_o} ms at 0.5x"
+    );
 }
 
 #[test]
@@ -275,33 +372,88 @@ fn diverging_order_digest_and_end_are_reported_as_mismatches() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("request digest: DIFFERS"), "{text}");
 
-    // A recorded chunk the runner would never produce in that place: the
-    // replay records the chunks it actually got, so the order differs.
+    // A repeated finish reason: the decoder reports it once, so the replay
+    // records one chunk fewer and the order differs (the end is the same).
     let (out, text) = variant(&|v| {
         let cs = v["chunks"].as_array_mut().unwrap();
-        let done = cs.iter().position(|c| c["k"] == "done").unwrap();
-        let o = cs[done]["o"].clone();
-        cs.insert(
-            done + 1,
-            serde_json::json!({"o": o, "k": "text", "t": "after done"}),
-        );
+        let fin = cs.iter().position(|c| c["k"] == "finish").unwrap();
+        let dup = cs[fin].clone();
+        cs.insert(fin + 1, dup);
     });
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("chunk order: DIFFERS"), "{text}");
+    assert!(text.contains("end: attempt.settled"), "{text}");
 
-    // A recording that claims to have settled without [DONE] cannot match a
-    // settled end.
+    // The runner ending differently is a mismatch: here recording the end
+    // fails (a test hook), so the replay has no end while one was expected.
+    let p = save_dir.join("as-saved.json");
+    std::fs::write(&p, rec.to_string()).unwrap();
+    let mut cmd = home.command_with("replay");
+    cmd.args(["--from", p.to_str().unwrap(), "--speed", "10"])
+        .env("SMIDDY_REPLAY_SCRATCH", scratch_parent(&home))
+        .env("SMIDDY_TEST_HOOKS", "fail_terminal");
+    let out = home.output_within(cmd, T);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("request digest: same"), "{text}");
+    assert!(text.contains("chunk order: same"), "{text}");
+    assert!(
+        text.contains("end: none (recorded attempt.settled, expected attempt.settled)"),
+        "{text}"
+    );
+    assert!(text.contains("verdict: MISMATCH"), "{text}");
+
+    // A recorded end its chunks cannot produce is refused up front: a
+    // settle without [DONE].
     let (out, text) = variant(&|v| {
         v["chunks"]
             .as_array_mut()
             .unwrap()
             .retain(|c| c["k"] != "done");
     });
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("not one its chunks produce"), "{text}");
+
+    // Ends the chunks do produce replay as recorded: a failure that is
+    // reproducible ([DONE] without a finish reason), and an interruption
+    // after [DONE] (the daemon stopped while draining).
+    let (out, text) = variant(&|v| {
+        v["chunks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["k"] != "finish");
+        v["terminal"] = "attempt.failed".into();
+    });
     assert!(out.status.success(), "{text}");
     assert!(
-        text.contains("end: attempt.interrupted (recorded attempt.settled"),
+        text.contains("end: attempt.failed (recorded attempt.failed, expected attempt.failed)"),
         "{text}"
     );
+    let (out, text) = variant(&|v| v["terminal"] = "attempt.interrupted".into());
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains(
+            "end: attempt.interrupted (recorded attempt.interrupted, expected attempt.interrupted)"
+        ),
+        "{text}"
+    );
+
+    // An end offset at the largest number replays (at a speed that brings
+    // it within the limit) and finishes: no offset means "never".
+    let (out, text) = {
+        let mut v = rec.clone();
+        v["chunks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["k"] != "done");
+        v["terminal"] = "attempt.interrupted".into();
+        v["terminal_o"] = i64::MAX.into();
+        let p = save_dir.join("max.json");
+        std::fs::write(&p, v.to_string()).unwrap();
+        replay(&home, &["--from", p.to_str().unwrap(), "--speed", "1e19"])
+    };
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("end: attempt.interrupted"), "{text}");
 }
 
 #[test]
@@ -346,6 +498,14 @@ fn unsupported_versions_redaction_gaps_and_unsafe_input_fail_exact_replay() {
             "provider id",
         ),
         (&|v| v["terminal"] = "attempt.exploded".into(), "end state"),
+        (
+            &|v| {
+                let mut c: Value = serde_json::from_str(v["config"].as_str().unwrap()).unwrap();
+                c["provider"] = "\u{1b}]0;owned\u{7}".into();
+                v["config"] = c.to_string().into();
+            },
+            "recorded config cannot be used",
+        ),
         (&|v| v["extra"] = true.into(), "malformed"),
     ];
     for (mutate, want) in cases {
@@ -356,6 +516,18 @@ fn unsupported_versions_redaction_gaps_and_unsafe_input_fail_exact_replay() {
             "{want}: {text}"
         );
     }
+
+    // A pinned config naming a missing provider is quoted escaped.
+    let (out, text) = variant(&|v| {
+        let mut c: Value = serde_json::from_str(v["config"].as_str().unwrap()).unwrap();
+        c["provider"] = "\u{1b}]0;owned\u{7}".into();
+        v["config"] = c.to_string().into();
+    });
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}'),
+        "{text:?}"
+    );
 
     // Recorded metadata is printed escaped, never raw: an unknown field's
     // name reaches the error only escaped, and a bad session id is refused.
@@ -412,7 +584,40 @@ fn a_frame_without_readable_chunks_and_an_unknown_schema_are_refused() {
     drop(conn);
     let (out, text) = replay(&home, &["--speed", "10"]);
     assert_eq!(out.status.code(), Some(2), "{text}");
-    assert!(text.contains("has no readable chunks"), "{text}");
+    assert!(text.contains("redaction gap: frame"), "{text}");
+
+    // An empty frame marked as omitted is a gap too.
+    let home = Home::with_fixture(&fixture);
+    run_turns(&home, &["gap #words=4 #delay=0"]);
+    let conn = rusqlite::Connection::open(home.db()).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER events_no_update;
+         UPDATE events SET data = '{\"chunks\":[],\"omitted\":true,\"text_start\":0,\"text_end\":0}'
+           WHERE seq = (SELECT MAX(seq) FROM events WHERE kind = 'stream.frame'
+                        AND seq < (SELECT MAX(seq) FROM events WHERE kind = 'stream.frame'));",
+    )
+    .unwrap();
+    drop(conn);
+    let (out, text) = replay(&home, &["--speed", "10"]);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("redaction gap: frame"), "{text}");
+
+    // An attempt event of a kind this build does not write (a newer
+    // build's end, say) is refused, not read as still running.
+    let home = Home::with_fixture(&fixture);
+    run_turns(&home, &["gap #words=4 #delay=0 #truncate"]);
+    let conn = rusqlite::Connection::open(home.db()).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER events_no_update;
+         UPDATE events SET kind = 'attempt.vanished' WHERE kind = 'attempt.failed';",
+    )
+    .unwrap();
+    drop(conn);
+    let (out, text) = replay(&home, &["--speed", "10"]);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("a kind this build does not know"), "{text}");
+    let home = Home::with_fixture(&fixture);
+    run_turns(&home, &["gap #words=4 #delay=0"]);
 
     // A log of another schema version is refused before it is read, and
     // left exactly as it was.
@@ -467,6 +672,24 @@ fn save_writes_only_a_new_private_file() {
     }
     assert_eq!(std::fs::read_to_string(&keep).unwrap(), "precious");
     assert_eq!(std::fs::read(home.db()).unwrap(), db_before);
+
+    // An invalid speed is refused before anything is written or announced.
+    let later = dir.join("later.json");
+    let (out, text) = replay(&home, &["--speed", "0", "--save", later.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("--speed must be") && !text.contains("replaying"),
+        "{text}"
+    );
+    assert!(!later.exists(), "nothing saved");
+
+    // A FIFO given as a recording is refused at once, not waited on.
+    let fifo = dir.join("fifo");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (out, text) = replay(&home, &["--from", fifo.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("not a regular file"), "{text}");
 
     // A symlink is not followed, even to a file that does not exist yet.
     let link = dir.join("link.json");

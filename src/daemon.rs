@@ -331,42 +331,52 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     let mut attached_before_stop = false;
     let mut greeted = false;
     let mut watches: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    // Set once a watch found this client too slow. Every wait of the
-    // request loop below, reads and sends alike, ends on it.
-    let (laggard, mut lag) = watch::channel(false);
+    // Set once a watch found this client too slow. Every wait on the
+    // client below, reads and sends alike, ends on it; a request already
+    // read is still handled to the end, so an accepted mutation is never
+    // abandoned halfway (only its answer is not sent).
+    let (laggard, lag) = watch::channel(false);
     let laggard = Arc::new(laggard);
     let serve = async {
         loop {
-            let line = match read_line(&mut reader).await {
-                Ok(Some(l)) => l,
+            let line = match unless_lagged(&lag, read_line(&mut reader)).await {
+                Some(Ok(Some(l))) => l,
                 _ => break,
             };
             let env: RequestEnvelope = match serde_json::from_slice(&line) {
                 Ok(e) => e,
                 Err(_) => {
-                    let _ = tx
-                        .send(ResponseEnvelope {
+                    let _ = send_or_lag(
+                        &tx,
+                        &lag,
+                        ResponseEnvelope {
                             re: 0,
                             body: Response::error("invalid", "malformed request"),
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     break;
                 }
             };
             let id = env.id;
             if !greeted {
                 let Request::Hello { protocol, .. } = env.body else {
-                    let _ = tx
-                        .send(ResponseEnvelope {
+                    let _ = send_or_lag(
+                        &tx,
+                        &lag,
+                        ResponseEnvelope {
                             re: id,
                             body: Response::error("hello_required", "send hello first"),
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     break;
                 };
                 if protocol != PROTOCOL {
-                    let _ = tx
-                        .send(ResponseEnvelope {
+                    let _ = send_or_lag(
+                        &tx,
+                        &lag,
+                        ResponseEnvelope {
                             re: id,
                             body: Response::error(
                                 "incompatible",
@@ -374,26 +384,37 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                                     "daemon speaks protocol {PROTOCOL}, client sent {protocol}"
                                 ),
                             ),
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     break;
                 }
                 greeted = true;
-                let _ = tx
-                    .send(ResponseEnvelope {
+                let _ = send_or_lag(
+                    &tx,
+                    &lag,
+                    ResponseEnvelope {
                         re: id,
                         body: Response::Hello {
                             protocol: PROTOCOL,
                             build: BUILD.to_string(),
                             pid: std::process::id(),
                         },
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 continue;
             }
             if crate::hooks::hooks().log_requests {
+                // Request shape only (cursors, never content).
                 let what = match &env.body {
                     Request::Trace { turn, .. } => format!("trace turn {turn}"),
+                    Request::Snapshot {
+                        before: Some(b), ..
+                    } => format!("snapshot before {b}"),
+                    Request::Watch { after, filter, .. } => {
+                        format!("watch after {after} {filter:?}")
+                    }
                     other => serde_json::to_value(other)
                         .ok()
                         .and_then(|v| v["type"].as_str().map(str::to_string))
@@ -409,7 +430,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             {
                 if d.stopping.load(Ordering::SeqCst) && !attached_before_stop {
                     let body = stopping_refusal(&d);
-                    if tx.send(ResponseEnvelope { re: id, body }).await.is_err() {
+                    if !send_or_lag(&tx, &lag, ResponseEnvelope { re: id, body }).await {
                         break;
                     }
                     continue;
@@ -430,27 +451,52 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             if opening && matches!(body, Response::Session { .. }) {
                 attached_before_stop = true;
             }
-            if tx.send(ResponseEnvelope { re: id, body }).await.is_err() {
+            if !send_or_lag(&tx, &lag, ResponseEnvelope { re: id, body }).await {
                 break;
             }
         }
     };
-    let lagged = tokio::select! {
-        _ = serve => false,
-        _ = lag.wait_for(|l| *l) => {
-            crate::ids::log_line("disconnecting a client that stopped reading its watch");
-            true
-        }
-    };
+    serve.await;
+    let lagged = *lag.borrow();
     for w in watches {
         w.abort();
     }
     drop(tx);
     // A laggard's writer may be stuck on a full socket; do not wait for it.
-    if lagged {
+    // A client that half-closed while not reading gets the same time to
+    // take what is queued as a slow one.
+    let mut writer = writer;
+    if lagged
+        || tokio::time::timeout(slow_client_limit(), &mut writer)
+            .await
+            .is_err()
+    {
         writer.abort();
+        let _ = writer.await;
     }
-    let _ = writer.await;
+    // Test hook: this connection's task ended.
+    crate::hooks::hooks().mark("conn_closed");
+}
+
+/// `f`, unless the connection is found too slow first.
+async fn unless_lagged<F: std::future::Future>(
+    lag: &watch::Receiver<bool>,
+    f: F,
+) -> Option<F::Output> {
+    let mut lag = lag.clone();
+    tokio::select! {
+        r = f => Some(r),
+        _ = lag.wait_for(|l| *l) => None,
+    }
+}
+
+/// Queue a message for the client; false when it is gone or too slow.
+async fn send_or_lag(
+    tx: &mpsc::Sender<ResponseEnvelope>,
+    lag: &watch::Receiver<bool>,
+    msg: ResponseEnvelope,
+) -> bool {
+    matches!(unless_lagged(lag, tx.send(msg)).await, Some(Ok(())))
 }
 
 /// Messages queued per connection before its producers wait.
@@ -587,6 +633,9 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
             if !valid_session_id(&session) {
                 return Response::error("invalid", "not a session id");
             }
+            if before.is_some() {
+                crate::hooks::hooks().barrier("snapshot_before").await;
+            }
             match d.store.snapshot(session.clone(), before, PAGE_BYTES).await {
                 Ok(page) => Response::Snapshot {
                     session,
@@ -661,7 +710,9 @@ impl Watcher {
             Ok(Ok(())) => true,
             Ok(Err(_)) => false,
             Err(_) => {
-                self.laggard.send_replace(true);
+                if !self.laggard.send_replace(true) {
+                    crate::ids::log_line("disconnecting a client that stopped reading its watch");
+                }
                 false
             }
         }

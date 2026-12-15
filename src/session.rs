@@ -468,7 +468,7 @@ impl Body {
                 .await
                 .map(|c| c.map(|b| b.to_vec()))
                 .map_err(|e| crate::providers::describe_transport(&e)),
-            Body::Sim(s) => Ok(s.next().await),
+            Body::Sim(s) => s.next().await,
         }
     }
 }
@@ -492,9 +492,12 @@ pub async fn run_attempt(
             return;
         }
         Err(e) => {
-            // The turn stays admitted in the log; refuse new work rather
-            // than leave an active turn nothing will run.
-            d.store.set_fault(&format!("cannot start attempt: {e}"));
+            // The pinned inputs could not start a request (a pinned config
+            // this build cannot use, or a request too large to record):
+            // the attempt fails and stays retryable. Only when even that
+            // cannot be recorded is the store faulted (by `terminal`).
+            let e = format!("cannot start attempt: {e}");
+            terminal(d, session, turn, attempt, Outcome::Failed(e), None).await;
             return;
         }
     };
@@ -533,7 +536,7 @@ async fn begin_attempt(
                     .map_err(|e| format!("missing pinned revision {id}: {e}"))
             };
             let system = rev(&system_rev)?;
-            let config = Config::parse(&rev(&config_rev)?)?;
+            let config = Config::parse_pinned(&rev(&config_rev)?)?;
             let mut messages = vec![Message {
                 role: "system",
                 content: system,
@@ -664,11 +667,16 @@ async fn stream(
                 if let Some(e) = pushed.error {
                     return Outcome::Failed(e.to_string());
                 }
-                if decoder.is_done() && drain_until.is_none() {
+                // A simulated stream ends at its recorded time, however long
+                // after `[DONE]` that was; only a live provider is cut off.
+                if decoder.is_done() && drain_until.is_none() && !simulated {
                     drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_DONE);
                 }
             }
             Ok(None) => return settle(decoder, simulated),
+            // A simulated stream breaks off where the recorded attempt was
+            // interrupted (the daemon stopped), not as a provider failure.
+            Err(e) if simulated => return Outcome::Interrupted(e),
             Err(e) => return Outcome::Failed(e),
         }
     }
@@ -918,7 +926,8 @@ fn check_fields(delta: &Delta) -> Result<(), String> {
 }
 
 /// Length of `s` once encoded as a JSON string body (without quotes).
-fn escaped_len(s: &str) -> usize {
+/// Length of `s` once JSON-encoded: what chunk size limits measure.
+pub fn escaped_len(s: &str) -> usize {
     s.chars().map(escaped_char_len).sum()
 }
 

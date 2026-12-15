@@ -25,7 +25,7 @@ The first `smiddy` starts the daemon in the background; later ones attach to it.
 | Ctrl+O | Open the Inspector at the latest activity, or at the turn you scrolled to; Ctrl+O again closes it |
 
 In the Inspector, Up/Down move, Right or Enter drill in (on a chunk: expand it, then show its event JSON; `j` jumps to the JSON), Left collapses, End follows the latest activity (chunk or event) and Esc goes back one level.
-Ctrl+C still cancels the running reply; typing and pasting wait until the Inspector is closed.
+Ctrl+C still cancels the running reply; the composer ignores typing and pasting while the Inspector is open (a paste says so).
 Each chunk shows its address (session, turn, step, attempt, seq, ordinal) and its time as the attempt's start plus an offset, the same after a restart.
 
 `smiddy replay` replays the latest turn offline with a simulated provider in a temporary store and reports whether the request digest, chunk order and end state match; see `smiddy replay --help`.

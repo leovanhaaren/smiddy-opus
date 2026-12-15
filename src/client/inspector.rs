@@ -276,7 +276,13 @@ pub struct Inspector {
     /// First shown row of the detail and JSON views, each its own, clamped
     /// to the content at every draw; logical offsets, not 16-bit scrolls.
     scroll: std::cell::Cell<[usize; 2]>,
+    /// The largest offset of each view at its last draw, so keys pressed
+    /// before the next draw (End then Up) move from a real position.
+    scroll_max: std::cell::Cell<[usize; 2]>,
     tree_height: std::cell::Cell<usize>,
+    /// The cursor and its screen row at the last draw: while the cursor
+    /// stays put it keeps that row when rows are inserted above it.
+    drawn_cursor: std::cell::RefCell<Option<(Key, usize)>>,
     /// Identifies this Inspector's requests; answers with another token
     /// are dropped.
     next_token: u64,
@@ -301,7 +307,9 @@ impl Inspector {
             top: std::cell::Cell::new(0),
             top_key: std::cell::RefCell::new(None),
             scroll: std::cell::Cell::new([0, 0]),
+            scroll_max: std::cell::Cell::new([usize::MAX, usize::MAX]),
             tree_height: std::cell::Cell::new(10),
+            drawn_cursor: std::cell::RefCell::new(None),
             next_token: 0,
         };
         ins.expanded.insert(Key::Turn(turn));
@@ -317,8 +325,11 @@ impl Inspector {
         self.next_token
     }
 
-    /// The next fetch needed: the first expanded turn whose trace is not
-    /// loaded and not being fetched.
+    /// The next expanded turn whose trace is neither loaded nor being
+    /// fetched (failed ones are asked again); the turn being followed comes
+    /// first. One fetch runs at a time: the next is asked for when a trace
+    /// completes, so a turn that keeps failing is retried on the reader's
+    /// next key or reconnect, never in a loop.
     pub fn wanted(&mut self) -> Option<(i64, i64, u64)> {
         let mut turns: Vec<i64> = self
             .expanded
@@ -329,6 +340,12 @@ impl Inspector {
             })
             .collect();
         turns.sort();
+        if let Some(n) = self.newest().filter(|_| self.follow) {
+            if let Some(i) = turns.iter().position(|t| *t == n) {
+                let t = turns.remove(i);
+                turns.insert(0, t);
+            }
+        }
         for t in turns {
             let state = self.turns.entry(t).or_default().load.clone();
             if matches!(state, Load::Idle | Load::Failed) {
@@ -348,10 +365,13 @@ impl Inspector {
     }
 
     /// A trace request failed or was lost; it is asked again later. Ignored
-    /// unless it answers the current request.
-    pub fn page_failed(&mut self, turn: i64, token: u64) {
+    /// unless it answers the current request; returns whether it did.
+    pub fn page_failed(&mut self, turn: i64, token: u64) -> bool {
         if self.current(turn, token) {
             self.turns.get_mut(&turn).unwrap().load = Load::Failed;
+            true
+        } else {
+            false
         }
     }
 
@@ -390,7 +410,11 @@ impl Inspector {
         } else if self.follow && self.newest() == Some(turn) {
             self.move_to_latest(turn);
         }
-        Outcome::None
+        // Other opened turns may still wait for their trace.
+        match self.wanted() {
+            Some((turn, after, token)) => Outcome::Fetch { turn, after, token },
+            None => Outcome::None,
+        }
     }
 
     fn newest(&self) -> Option<i64> {
@@ -654,7 +678,7 @@ impl Inspector {
     fn set_scroll(&self, focus: Focus, f: impl FnOnce(usize) -> usize) {
         let mut s = self.scroll.get();
         let i = Self::scroll_slot(focus);
-        s[i] = f(s[i]);
+        s[i] = f(s[i]).min(self.scroll_max.get()[i]);
         self.scroll.set(s);
     }
 
@@ -741,10 +765,12 @@ impl Inspector {
                 }
             }
             KeyCode::End => {
-                // Follow the latest activity of the newest turn.
+                // Follow the latest activity of the newest turn; End owns
+                // the cursor now, so a pending landing must not undo it.
                 if let Some(t) = self.newest() {
                     self.expanded.insert(Key::Turn(t));
                     self.follow = true;
+                    self.landing = None;
                     if self.loaded(t) {
                         self.move_to_latest(t);
                     } else {
@@ -947,7 +973,9 @@ impl Inspector {
             .collect()
     }
 
-    pub fn draw(&self, f: &mut Frame, area: Rect, status: &str) {
+    /// `urgent` is a status the reader must see whole (a quit confirmation,
+    /// a daemon going away): it then comes before the key hints.
+    pub fn draw(&self, f: &mut Frame, area: Rect, status: &str, urgent: bool) {
         let focus = self.focus();
         let [header, body, footer] = Layout::vertical([
             Constraint::Length(1),
@@ -964,15 +992,30 @@ impl Inspector {
             )),
             header,
         );
-        // Keys first: they are what a reader needs; the status gets the rest.
+        // Keys first: they are what a reader needs; the status gets the
+        // rest, unless it is urgent, when the hints get what is left.
         let hints = match focus {
-            Focus::Tree => "→ open · ← close · End follow · j JSON · Esc back",
+            Focus::Tree if matches!(self.cursor, Key::Chunk(..) | Key::Event(..)) => {
+                "→ open · ← close · End follow · j JSON · Esc back"
+            }
+            Focus::Tree => "→ open · ← close · End follow · Esc back",
             Focus::Detail => "↑↓ scroll · Enter JSON · Esc back",
             Focus::Json => "↑↓ scroll · Esc back",
         };
         let width = footer.width as usize;
-        let room = width.saturating_sub(hints.width() + 2);
-        let status = truncate(status, room);
+        let (status, hints) = if urgent {
+            let status = truncate(status, width);
+            let room = width.saturating_sub(status.width() + 2);
+            let hints = if hints.width() <= room {
+                hints.to_string()
+            } else {
+                String::new()
+            };
+            (status, hints)
+        } else {
+            let room = width.saturating_sub(hints.width() + 2);
+            (truncate(status, room), hints.to_string())
+        };
         let pad = width.saturating_sub(status.width() + hints.width());
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1020,6 +1063,9 @@ impl Inspector {
             rows.extend(wrap_line(line, width));
         }
         let max = rows.len().saturating_sub(area.height as usize);
+        let mut m = self.scroll_max.get();
+        m[Self::scroll_slot(view)] = max;
+        self.scroll_max.set(m);
         self.set_scroll(view, |s| s.min(max));
         let top = self.scroll.get()[Self::scroll_slot(view)];
         let shown: Vec<Line> = rows
@@ -1038,14 +1084,20 @@ impl Inspector {
             .iter()
             .position(|(k, _)| *k == self.cursor)
             .unwrap_or(0);
-        // Keep the first visible row where it was when rows were added or
-        // removed elsewhere; then keep the cursor in view.
-        let mut top = match self.top_key.borrow().as_ref() {
-            Some(k) => rows
+        // A cursor that has not moved keeps its screen row, whatever was
+        // inserted or removed above it; otherwise the first visible row
+        // stays where it was. Then the cursor is kept in view.
+        let same_cursor = match self.drawn_cursor.borrow().as_ref() {
+            Some((k, row)) if *k == self.cursor => Some(*row),
+            _ => None,
+        };
+        let mut top = match (same_cursor, self.top_key.borrow().as_ref()) {
+            (Some(row), _) => idx.saturating_sub(row),
+            (None, Some(k)) => rows
                 .iter()
                 .position(|(r, _)| r == k)
                 .unwrap_or(self.top.get()),
-            None => self.top.get(),
+            (None, None) => self.top.get(),
         }
         .min(rows.len().saturating_sub(1));
         if idx < top {
@@ -1081,6 +1133,7 @@ impl Inspector {
         f.render_widget(Paragraph::new(lines), area);
         self.top.set(top);
         *self.top_key.borrow_mut() = rows.get(top).map(|(k, _)| k.clone());
+        *self.drawn_cursor.borrow_mut() = Some((self.cursor.clone(), idx - top));
     }
 }
 
@@ -1176,7 +1229,7 @@ fn quoted_preview(s: &str, max: usize) -> String {
     format!("\"{}\"", preview(s, max))
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub fn truncate(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }

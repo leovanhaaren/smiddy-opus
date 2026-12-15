@@ -87,7 +87,7 @@ pub const USAGE_DEPTH_MAX: usize = 8;
 
 /// Nesting depth of a JSON value (a scalar is 0), stopping early once over
 /// `limit` so a hostile value cannot make this expensive.
-fn depth_over(v: &Value, limit: usize) -> bool {
+pub fn depth_over(v: &Value, limit: usize) -> bool {
     fn walk(v: &Value, left: usize) -> bool {
         let children: Box<dyn Iterator<Item = &Value>> = match v {
             Value::Array(a) => Box::new(a.iter()),

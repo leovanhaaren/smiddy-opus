@@ -192,20 +192,36 @@ fn record_in(
         .as_str()
         .ok_or_else(|| Refusal::Inexact("the recorded attempt has no request digest".into()))?
         .to_string();
-    let mut chunks = Vec::new();
-    for e in events.iter().filter(|e| e.kind == "stream.frame") {
-        // A frame without a readable chunk list lost content: refuse.
-        let Some(cs) = e.data.get("chunks").and_then(Value::as_array) else {
+    // Every event of the attempt must be one this build writes: anything
+    // else (a newer build's terminal, a redaction marker) is refused rather
+    // than read as "still running".
+    for e in &events {
+        let known = matches!(
+            e.kind.as_str(),
+            "turn.admitted" | "attempt.retry_admitted" | "attempt.started" | "stream.frame"
+        ) || TERMINALS[..4].contains(&e.kind.as_str());
+        if !known {
             return Err(Refusal::Inexact(format!(
-                "redaction gap: frame #{} has no readable chunks",
-                e.seq
+                "event #{} has a kind this build does not know ({})",
+                e.seq,
+                show(&crate::client::inspector::truncate(&e.kind, 40))
             )));
-        };
-        chunks.extend(cs.iter().cloned());
+        }
     }
-    let end = events
+    let ends: Vec<&Event> = events
         .iter()
-        .find(|e| TERMINALS[..4].contains(&e.kind.as_str()));
+        .filter(|e| TERMINALS[..4].contains(&e.kind.as_str()))
+        .collect();
+    if ends.len() > 1 {
+        return Err(Refusal::Inexact("the attempt has more than one end".into()));
+    }
+    let end = ends.first().copied();
+    let mut chunks = Vec::new();
+    // The text offset the next frame must start at.
+    let mut text_at: u64 = 0;
+    for e in events.iter().filter(|e| e.kind == "stream.frame") {
+        chunks.extend(frame_chunks(e, &mut text_at)?);
+    }
     Ok(Recording {
         format: FORMAT.into(),
         version: FORMAT_VERSION,
@@ -223,6 +239,47 @@ fn record_in(
         provider_id: end.and_then(|e| e.data["provider_id"].as_str().map(str::to_string)),
         chunks,
     })
+}
+
+/// The chunks of one recorded frame, checked as the live writer wrote it:
+/// only its own fields, at least one chunk, and a text range that starts
+/// where the previous frame ended and covers exactly its text chunks.
+/// Anything else lost or changed content: refused.
+fn frame_chunks(e: &Event, text_at: &mut u64) -> Result<Vec<Value>, Refusal> {
+    let gap = |why: &str| Refusal::Inexact(format!("redaction gap: frame #{} {why}", e.seq));
+    let Some(m) = e.data.as_object() else {
+        return Err(gap("is not an object"));
+    };
+    if m.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "chunks" | "text_start" | "text_end" | "closed_o"
+        )
+    }) {
+        return Err(gap("carries fields this build does not write"));
+    }
+    let Some(cs) = m.get("chunks").and_then(Value::as_array) else {
+        return Err(gap("has no readable chunks"));
+    };
+    if cs.is_empty() {
+        return Err(gap("has no chunks"));
+    }
+    let (Some(start), Some(end)) = (
+        m.get("text_start").and_then(Value::as_u64),
+        m.get("text_end").and_then(Value::as_u64),
+    ) else {
+        return Err(gap("has no text range"));
+    };
+    let text: u64 = cs
+        .iter()
+        .filter(|c| c["k"] == "text")
+        .map(|c| c["t"].as_str().map_or(0, str::len) as u64)
+        .sum();
+    if start != *text_at || end != start + text {
+        return Err(gap("does not cover the text it should"));
+    }
+    *text_at = end;
+    Ok(cs.clone())
 }
 
 /// Refuse recordings that cannot be replayed exactly. Everything is checked
@@ -281,20 +338,40 @@ pub fn check(rec: &Recording) -> Result<(), Refusal> {
             return inexact(format!("chunk {i} goes back in time"));
         }
         last = o;
-        let t_ok = |max: usize| c["t"].as_str().is_some_and(|t| t.len() <= max);
-        let text_max = crate::session::CHUNK_TEXT_MAX;
+        // The limits the live runner holds a stream to, no stricter.
+        let text_ok = || {
+            c["t"]
+                .as_str()
+                .is_some_and(|t| crate::session::escaped_len(t) <= crate::session::CHUNK_TEXT_MAX)
+        };
         let field_max = crate::session::FIELD_MAX;
         let ok = match c["k"].as_str() {
-            Some("text" | "reasoning" | "comment") => t_ok(text_max),
+            Some("text" | "reasoning" | "comment") => text_ok(),
             Some("tool_call") => {
-                t_ok(text_max)
+                let part = |v: &Value| match v {
+                    Value::Null => Some(0),
+                    Value::String(s) => Some(s.len()),
+                    _ => None,
+                };
+                text_ok()
                     && c["index"].is_u64()
-                    && [&c["id"], &c["name"]]
-                        .iter()
-                        .all(|v| v.is_null() || v.as_str().is_some_and(|s| s.len() <= 256))
+                    && matches!(
+                        (part(&c["id"]), part(&c["name"])),
+                        (Some(a), Some(b)) if a + b <= field_max
+                    )
             }
-            Some("finish") => t_ok(crate::providers::chat::FINISH_MAX),
-            Some("usage") => c["usage"].is_object() && c["usage"].to_string().len() <= field_max,
+            Some("finish") => c["t"]
+                .as_str()
+                .is_some_and(|t| t.len() <= crate::providers::chat::FINISH_MAX),
+            Some("usage") => {
+                let u = &c["usage"];
+                !u.is_null()
+                    && u.to_string().len() <= field_max
+                    && !crate::providers::chat::depth_over(
+                        u,
+                        crate::providers::chat::USAGE_DEPTH_MAX,
+                    )
+            }
             Some("done") => true,
             _ => false,
         };
@@ -304,6 +381,11 @@ pub fn check(rec: &Recording) -> Result<(), Refusal> {
             ));
         }
     }
+    // The pinned config must be one the runner can start from; its errors
+    // quote recorded text, so they are shown escaped.
+    crate::config::Config::parse_pinned(&rec.config).map_err(|e| {
+        Refusal::Inexact(format!("the recorded config cannot be used: {}", show(&e)))
+    })?;
     Ok(())
 }
 
@@ -359,13 +441,25 @@ fn encode(c: &Value, id: &str) -> Vec<u8> {
     }
 }
 
-/// When the simulated stream ends after its last chunk.
+/// How the simulated stream ends after its last chunk, at an offset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ending {
-    /// The connection closes at this offset.
+    /// The connection closes (the provider finished or broke off).
     Close(i64),
-    /// The client cancels at this offset (a recorded cancellation).
+    /// The client cancels (a recorded cancellation): the stream stays open
+    /// and tells the replay to cancel, after every chunk was delivered.
     Cancel(i64),
+    /// The connection breaks (the recorded attempt was interrupted, for
+    /// example by a daemon stop, even after `[DONE]`).
+    Break(i64),
+}
+
+impl Ending {
+    fn at(self) -> i64 {
+        match self {
+            Ending::Close(o) | Ending::Cancel(o) | Ending::Break(o) => o,
+        }
+    }
 }
 
 /// The simulated provider: one recorded stream, served at its offsets
@@ -380,6 +474,9 @@ pub struct SimProvider {
     pub timings: Arc<Mutex<Vec<(f64, f64)>>>,
     /// Requests the runner made: exactly one for a replay.
     pub requests: std::sync::atomic::AtomicUsize,
+    /// Told when a recorded cancellation is due; the stream has delivered
+    /// every chunk by then, on the same clock as the chunks.
+    cancel_due: Arc<tokio::sync::Notify>,
 }
 
 impl SimProvider {
@@ -395,6 +492,7 @@ impl SimProvider {
             observed_digest: Mutex::new(None),
             timings: Arc::default(),
             requests: Default::default(),
+            cancel_due: Arc::default(),
         }
     }
 
@@ -408,27 +506,20 @@ impl SimProvider {
             .unwrap()
             .take()
             .ok_or("the recording was already replayed")?;
-        let end = match self.ending {
-            Ending::Close(o) => o,
-            // The runner cancels on its own clock; the stream stays open.
-            Ending::Cancel(_) => i64::MAX,
-        };
         Ok(SimStream {
             chunks: chunks.into_iter().peekable(),
             id: self.id.clone(),
-            end,
+            ending: self.ending,
             started: Instant::now(),
             speed: self.speed,
             timings: self.timings.clone(),
+            cancel_due: self.cancel_due.clone(),
         })
     }
 
-    /// When the runner should cancel, from the start of the stream.
-    pub fn cancel_after(&self) -> Option<Duration> {
-        match self.ending {
-            Ending::Cancel(o) => Some(due(o, self.speed)),
-            Ending::Close(_) => None,
-        }
+    /// Resolves when a recorded cancellation is due.
+    pub async fn cancel_due(&self) {
+        self.cancel_due.notified().await
     }
 }
 
@@ -440,34 +531,44 @@ fn due(o: i64, speed: f64) -> Duration {
 pub struct SimStream {
     chunks: std::iter::Peekable<std::vec::IntoIter<Value>>,
     id: String,
-    /// Offset at which the connection closes after the last chunk.
-    end: i64,
+    ending: Ending,
     started: Instant,
     speed: f64,
     timings: Arc<Mutex<Vec<(f64, f64)>>>,
+    cancel_due: Arc<tokio::sync::Notify>,
 }
 
 impl SimStream {
     /// Cancel-safe: the runner drops this future when its frame timer fires
     /// first, so a chunk is taken only after its due time has passed.
-    pub async fn next(&mut self) -> Option<Vec<u8>> {
+    /// The runner asks for more only after it handled the previous chunk,
+    /// so when the stream reaches its end every chunk has been recorded.
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
         let Some(o) = self.chunks.peek().map(|c| c["o"].as_i64().unwrap_or(0)) else {
-            // Hold the connection open until the recorded end.
-            if self.end == i64::MAX {
-                std::future::pending::<()>().await;
-            }
-            tokio::time::sleep_until((self.started + due(self.end, self.speed)).into()).await;
-            return None;
+            let at = self.started + due(self.ending.at(), self.speed);
+            tokio::time::sleep_until(at.into()).await;
+            return match self.ending {
+                Ending::Close(_) => Ok(None),
+                Ending::Break(_) => Err("the recorded attempt was interrupted here".into()),
+                Ending::Cancel(_) => {
+                    // `notify_one` keeps the permit if the replay is not
+                    // waiting yet; the stream stays open until cancelled.
+                    self.cancel_due.notify_one();
+                    std::future::pending().await
+                }
+            };
         };
         let at = due(o, self.speed);
         tokio::time::sleep_until((self.started + at).into()).await;
-        let c = self.chunks.next()?;
+        let Some(c) = self.chunks.next() else {
+            return Ok(None);
+        };
         let actual = self.started.elapsed().as_secs_f64() * 1000.0;
         self.timings
             .lock()
             .unwrap()
             .push((at.as_secs_f64() * 1000.0, actual));
-        Some(encode(&c, &self.id))
+        Ok(Some(encode(&c, &self.id)))
     }
 }
 
@@ -482,7 +583,7 @@ pub struct Verdict {
     pub recorded_terminal: String,
     pub expected_terminal: String,
     /// Why the expected end differs from the recorded one, if it does.
-    pub expected_because: Option<&'static str>,
+    pub expected_because: Option<String>,
     pub replayed_terminal: String,
     pub chunks: usize,
     pub replayed_chunks: usize,
@@ -507,30 +608,82 @@ impl Verdict {
     }
 }
 
-/// What the replay must end in, and why when that differs from the record:
-/// - a settled recording drained through `[DONE]` settles;
-/// - a cancelled one is cancelled again, at its recorded offset;
-/// - everything else ends where the recording ends, as the runner sees a
-///   stream that breaks off: interrupted. Provider error text is never
-///   recorded (it can echo the request), so a failure replays this way too.
-pub fn expected_terminal(rec: &Recording) -> (String, Option<&'static str>) {
-    let complete = rec.chunks.iter().any(|c| c["k"] == "done");
+/// What the recorded chunks end in when a runner reads them to their end
+/// and the connection closes: decoded exactly as the runner decodes them.
+fn decoded_end(chunks: &[Value]) -> &'static str {
+    use crate::providers::chat::{ChatDecoder, DecodeError};
+    let mut d = ChatDecoder::new();
+    for c in chunks {
+        if d.push(&encode(c, "gen-replay")).error.is_some() {
+            return "attempt.failed";
+        }
+    }
+    match d.finish() {
+        Ok(_) => "attempt.settled",
+        Err(DecodeError::Truncated) => "attempt.interrupted",
+        Err(_) => "attempt.failed",
+    }
+}
+
+/// How the simulated stream ends: as the recorded attempt did.
+pub fn ending(rec: &Recording) -> Ending {
+    let at = span(rec);
     match rec.terminal.as_str() {
-        "attempt.settled" if complete => ("attempt.settled".into(), None),
-        "attempt.settled" => (
-            "attempt.interrupted".into(),
-            Some("the recording ends before [DONE]"),
-        ),
-        "attempt.cancelled" => ("attempt.cancelled".into(), None),
-        "attempt.failed" => (
-            "attempt.interrupted".into(),
-            Some("a failure's provider message is not recorded, so its stream replays as breaking off"),
-        ),
-        "attempt.interrupted" => ("attempt.interrupted".into(), None),
-        _ => (
-            "attempt.interrupted".into(),
-            Some("the recorded attempt had not ended"),
-        ),
+        "attempt.cancelled" => Ending::Cancel(at),
+        "attempt.interrupted" | "running" => Ending::Break(at),
+        _ => Ending::Close(at),
+    }
+}
+
+/// What the replay must end in, and why when that differs from the record.
+/// Cancelled and interrupted attempts end so again (cancel or break at the
+/// recorded time). A settled or failed one ends as its chunks decode; a
+/// failure whose provider message was not recorded breaks off instead.
+/// `cut` is the `--cut N` the user asked for. A recorded end the chunks
+/// cannot produce is refused: the replay could only report a mismatch.
+pub fn expected_terminal(
+    rec: &Recording,
+    cut: Option<usize>,
+) -> Result<(String, Option<String>), Refusal> {
+    let recorded = rec.terminal.as_str();
+    let expected = match recorded {
+        "attempt.cancelled" | "attempt.interrupted" => recorded,
+        "running" => "attempt.interrupted",
+        _ => decoded_end(&rec.chunks),
+    };
+    let because = if expected == recorded {
+        None
+    } else if let Some(n) = cut {
+        Some(format!("--cut {n} kept only the first {n} chunks"))
+    } else if recorded == "running" {
+        Some("the recorded attempt had not ended".to_string())
+    } else if recorded == "attempt.failed" && expected == "attempt.interrupted" {
+        Some(
+            "a failure's cause is not part of the recording, so its stream replays as breaking off"
+                .to_string(),
+        )
+    } else {
+        return Err(Refusal::Inexact(format!(
+            "the recorded end ({}) is not one its chunks produce ({expected})",
+            show(recorded)
+        )));
+    };
+    Ok((expected.to_string(), because))
+}
+
+/// Whether a speed replays this recording within the time limit.
+pub fn check_speed(rec: &Recording, speed: f64) -> Result<(), String> {
+    let ok = speed.is_finite()
+        && speed > 0.0
+        && Duration::try_from_secs_f64(span(rec) as f64 / speed / 1000.0)
+            .is_ok_and(|d| d <= MAX_REPLAY);
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "--speed must be a positive number that replays this recording within {} hours",
+            MAX_REPLAY.as_secs() / 3600
+        ))
     }
 }
 
@@ -541,23 +694,17 @@ fn span(rec: &Recording) -> i64 {
 }
 
 /// Run one recording through the runner in a fresh store under `scratch`.
-pub fn run(rec: &Recording, speed: f64, scratch: &Path) -> Result<Verdict, String> {
+pub fn run(
+    rec: &Recording,
+    speed: f64,
+    cut: Option<usize>,
+    scratch: &Path,
+) -> Result<Verdict, String> {
     check(rec).map_err(|e| e.to_string())?;
+    check_speed(rec, speed)?;
+    let (expected, because) = expected_terminal(rec, cut).map_err(|e| e.to_string())?;
     let span_ms = span(rec);
-    if !(speed.is_finite() && speed > 0.0)
-        || Duration::try_from_secs_f64(span_ms as f64 / speed / 1000.0)
-            .map_or(true, |d| d > MAX_REPLAY)
-    {
-        return Err(format!(
-            "--speed must be a positive number that replays this recording within {} hours",
-            MAX_REPLAY.as_secs() / 3600
-        ));
-    }
-    let ending = if rec.terminal == "attempt.cancelled" {
-        Ending::Cancel(span_ms)
-    } else {
-        Ending::Close(span_ms)
-    };
+    let ending = ending(rec);
     let paths = Paths::at(scratch.to_path_buf());
     paths.prepare()?;
     let store = Store::open(&paths.db)?;
@@ -576,22 +723,18 @@ pub fn run(rec: &Recording, speed: f64, scratch: &Path) -> Result<Verdict, Strin
         let started = Instant::now();
         let (cancel_tx, rx) = tokio::sync::watch::channel(false);
         let run = crate::session::run_attempt(&d, &rec.session, rec.turn, rec.attempt, rx);
-        match sim.cancel_after() {
-            // A recorded cancel goes through the same path as Ctrl+C: the
-            // durable request first, then the signal.
-            Some(after) => {
-                let cancel = async {
-                    tokio::time::sleep(after).await;
-                    crate::session::mark_cancelled(&d, &rec.session, rec.turn).await?;
-                    let _ = cancel_tx.send(true);
-                    std::future::pending::<Result<(), String>>().await
-                };
-                tokio::select! {
-                    _ = run => {}
-                    r = cancel => r?,
-                }
-            }
-            None => run.await,
+        // A recorded cancel goes through the same path as Ctrl+C (the
+        // durable request first, then the signal), when the stream says it
+        // is due: after every recorded chunk, on the chunks' clock.
+        let cancel = async {
+            sim.cancel_due().await;
+            crate::session::mark_cancelled(&d, &rec.session, rec.turn).await?;
+            let _ = cancel_tx.send(true);
+            std::future::pending::<Result<(), String>>().await
+        };
+        tokio::select! {
+            _ = run => {}
+            r = cancel => r?,
         }
         Ok::<_, String>((d, started.elapsed()))
     });
@@ -631,7 +774,6 @@ pub fn run(rec: &Recording, speed: f64, scratch: &Path) -> Result<Verdict, Strin
         .unwrap_or_default();
     let timings = sim.timings.lock().unwrap().clone();
     let max_late_ms = timings.iter().map(|(due, at)| at - due).fold(0.0, f64::max);
-    let (expected, because) = expected_terminal(rec);
     Ok(Verdict {
         digest_matches: replayed_digest == rec.request_digest,
         recorded_digest: rec.request_digest.clone(),
@@ -751,8 +893,9 @@ pub fn main(args: &[String]) -> Result<i32, String> {
     if from.is_some() && save.is_some() {
         return Err("--save works with a recorded home, not with --from".into());
     }
+    // Refusals can quote recorded text: shown escaped.
     let inexact = |e: &dyn std::fmt::Display| {
-        eprintln!("smiddy: cannot replay exactly: {e}");
+        eprintln!("smiddy: cannot replay exactly: {}", show(&e.to_string()));
         Ok(2)
     };
     let rec = match &from {
@@ -773,22 +916,28 @@ pub fn main(args: &[String]) -> Result<i32, String> {
     let mut rec = rec;
     if let Some(n) = cut {
         rec.chunks.truncate(n);
-        // The end comes right after the last kept chunk.
+        // The stream closes right after the last kept chunk; a cancel that
+        // came later in the recording never happens.
         rec.terminal_o = None;
         if rec.terminal == "attempt.cancelled" {
-            rec.terminal = "attempt.interrupted".into();
+            rec.terminal = "attempt.settled".into();
         }
     }
     if let Err(e) = check(&rec) {
         return match e {
             Refusal::Inexact(e) => inexact(&e),
-            Refusal::Error(e) => Err(e),
+            Refusal::Error(e) => Err(show(&e)),
         };
     }
+    let because = match expected_terminal(&rec, cut) {
+        Ok((_, because)) => because,
+        Err(e) => return inexact(&e),
+    };
+    // Everything is checked before anything is written or announced.
+    check_speed(&rec, speed)?;
     if let Some(p) = &save {
         save_recording(p, &rec)?;
     }
-    let (expected, because) = expected_terminal(&rec);
     println!(
         "replaying turn {} attempt {} of session {} at {}x, offline (recorded span {} ms)...",
         rec.turn,
@@ -798,7 +947,7 @@ pub fn main(args: &[String]) -> Result<i32, String> {
         span(&rec)
     );
     let scratch = scratch_dir()?;
-    let verdict = run(&rec, speed, &scratch);
+    let verdict = run(&rec, speed, cut, &scratch);
     let verdict = match verdict {
         Ok(v) => v,
         Err(e) => {
@@ -824,9 +973,10 @@ pub fn main(args: &[String]) -> Result<i32, String> {
     }
     let why = because.map(|b| format!(", since {b}")).unwrap_or_default();
     println!(
-        "end: {} (recorded {}, expected {expected}{why})",
+        "end: {} (recorded {}, expected {}{why})",
         verdict.replayed_terminal,
         show(&verdict.recorded_terminal),
+        verdict.expected_terminal,
     );
     println!(
         "timing: recorded span {} ms, replay took {:.0} ms, worst chunk {:.1} ms late",
@@ -864,7 +1014,14 @@ fn show(s: &str) -> String {
 fn read_recording(f: &Path) -> Result<Recording, Refusal> {
     use std::io::Read;
     let err = |e: &dyn std::fmt::Display| Refusal::Error(format!("cannot read the recording: {e}"));
-    let file = std::fs::File::open(f).map_err(|e| err(&e))?;
+    // Opened without blocking (a FIFO would wait for a writer), then
+    // checked to be a regular file before anything is read.
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(f)
+        .map_err(|e| err(&e))?;
     let meta = file.metadata().map_err(|e| err(&e))?;
     if !meta.is_file() {
         return Err(Refusal::Error("the recording is not a regular file".into()));
@@ -952,7 +1109,7 @@ mod tests {
             attempt: 1,
             request_digest: "0".repeat(64),
             system: String::new(),
-            config: String::new(),
+            config: r#"{"provider":"p","providers":{"p":{"base_url":"http://x","model":"m","credential":{"env":"K"}}}}"#.into(),
             history: vec![],
             prompt: String::new(),
             terminal: "attempt.settled".into(),
@@ -999,21 +1156,136 @@ mod tests {
     #[test]
     fn tiny_speeds_are_refused_without_panicking() {
         let r = rec(vec![json!({"o": 1000, "k": "text", "t": "a"})]);
-        let dir = std::env::temp_dir();
         for s in [1e-300, 0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(run(&r, s, &dir).is_err(), "{s}");
+            assert!(check_speed(&r, s).is_err(), "{s}");
+        }
+        assert!(check_speed(&r, 1.0).is_ok());
+    }
+
+    fn settled(text: &str, finish: bool, done: bool) -> Vec<Value> {
+        let mut c = vec![json!({"o": 0, "k": "text", "t": text})];
+        if finish {
+            c.push(json!({"o": 1, "k": "finish", "t": "stop"}));
+        }
+        if done {
+            c.push(json!({"o": 2, "k": "done"}));
+        }
+        c
+    }
+
+    #[test]
+    fn expected_ends_follow_what_the_chunks_decode_to() {
+        let mut r = rec(settled("hi", true, true));
+        assert_eq!(
+            expected_terminal(&r, None).unwrap(),
+            ("attempt.settled".into(), None)
+        );
+        r.terminal = "attempt.cancelled".into();
+        assert_eq!(expected_terminal(&r, None).unwrap().0, "attempt.cancelled");
+        // Interrupted after [DONE] (the daemon stopped while draining):
+        // interrupted again, not settled.
+        r.terminal = "attempt.interrupted".into();
+        assert_eq!(
+            expected_terminal(&r, None).unwrap().0,
+            "attempt.interrupted"
+        );
+        assert_eq!(ending(&r), Ending::Break(2));
+        // A reproducible failure: [DONE] without a finish reason fails
+        // again, rather than being expected to break off.
+        let mut f = rec(settled("hi", false, true));
+        f.terminal = "attempt.failed".into();
+        assert_eq!(
+            expected_terminal(&f, None).unwrap(),
+            ("attempt.failed".into(), None)
+        );
+        // A failure whose provider message was not recorded breaks off.
+        let mut g = rec(settled("hi", false, false));
+        g.terminal = "attempt.failed".into();
+        let (t, why) = expected_terminal(&g, None).unwrap();
+        assert_eq!(t, "attempt.interrupted");
+        assert!(why.unwrap().contains("cause is not part of the recording"));
+        // A recorded settle its chunks cannot produce is refused...
+        let mut bad = rec(settled("hi", false, false));
+        bad.terminal = "attempt.settled".into();
+        assert!(matches!(
+            expected_terminal(&bad, None),
+            Err(Refusal::Inexact(_))
+        ));
+        // ...unless the user cut it, which is said.
+        let (t, why) = expected_terminal(&bad, Some(1)).unwrap();
+        assert_eq!(t, "attempt.interrupted");
+        assert!(why.unwrap().contains("--cut 1"));
+    }
+
+    #[test]
+    fn a_recorded_config_is_checked_and_its_error_escaped() {
+        let mut r = rec(vec![json!({"o": 0, "k": "text", "t": "hi"})]);
+        r.config = json!({"provider": "\u{1b}]0;x\u{7}", "providers": {}}).to_string();
+        let Err(Refusal::Inexact(e)) = check(&r) else {
+            panic!("accepted")
+        };
+        assert!(
+            e.contains("recorded config") && !e.contains('\u{1b}'),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn recorded_limits_are_the_live_ones() {
+        let ok = |c: Value| check(&rec(vec![c])).is_ok();
+        // A tool id of 257 bytes and an array usage are accepted live.
+        assert!(ok(
+            json!({"o": 0, "k": "tool_call", "index": 0, "id": "i".repeat(257), "name": "n", "t": ""})
+        ));
+        assert!(ok(json!({"o": 0, "k": "usage", "usage": [1, 2]})));
+        // The combined id and name limit, and usage depth, still hold.
+        let max = crate::session::FIELD_MAX;
+        assert!(!ok(
+            json!({"o": 0, "k": "tool_call", "index": 0, "id": "i".repeat(max), "name": "n", "t": ""})
+        ));
+        let mut deep = json!(1);
+        for _ in 0..12 {
+            deep = json!([deep]);
+        }
+        assert!(!ok(json!({"o": 0, "k": "usage", "usage": deep})));
+    }
+
+    fn frame(seq: i64, data: Value) -> Event {
+        Event {
+            seq,
+            v: EVENT_VERSION,
+            kind: "stream.frame".into(),
+            ts: 0,
+            session: "s-1".into(),
+            turn: Some(1),
+            step: Some(1),
+            attempt: Some(1),
+            offset_ms: Some(0),
+            data,
         }
     }
 
     #[test]
-    fn terminal_expectations_keep_cancellation_distinct() {
-        let mut r = rec(vec![json!({"o": 0, "k": "done"})]);
-        assert_eq!(expected_terminal(&r).0, "attempt.settled");
-        r.terminal = "attempt.cancelled".into();
-        assert_eq!(expected_terminal(&r).0, "attempt.cancelled");
-        r.terminal = "attempt.failed".into();
-        let (t, why) = expected_terminal(&r);
-        assert_eq!(t, "attempt.interrupted");
-        assert!(why.is_some());
+    fn frames_that_lost_content_are_refused() {
+        let good = json!({"chunks": [{"o": 0, "k": "text", "t": "ab"}], "text_start": 0, "text_end": 2, "closed_o": 1});
+        let mut at = 0;
+        assert!(frame_chunks(&frame(1, good), &mut at).is_ok());
+        assert_eq!(at, 2);
+        for bad in [
+            json!({"chunks": [], "text_start": 2, "text_end": 2, "closed_o": 1}),
+            json!({"chunks": [], "omitted": true, "text_start": 2, "text_end": 2}),
+            json!({"chunks": [{"o": 0, "k": "text", "t": "c"}], "text_start": 2, "text_end": 2}),
+            json!({"chunks": [{"o": 0, "k": "text", "t": "c"}], "text_start": 5, "text_end": 6}),
+            json!({"chunks": [{"o": 0, "k": "text", "t": "c"}]}),
+        ] {
+            let mut at = 2;
+            assert!(
+                matches!(
+                    frame_chunks(&frame(2, bad.clone()), &mut at),
+                    Err(Refusal::Inexact(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 }

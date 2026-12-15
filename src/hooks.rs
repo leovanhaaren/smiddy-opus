@@ -15,8 +15,9 @@
 //! - `watch_error_at=N`: the Nth event scan (counted over all watches) fails.
 //! - `slow_client_ms=N`: disconnect a client whose queue stays full N ms
 //!   (default 10 s).
-//! - `log_requests`: log each request's type (and a trace's turn) to the
-//!   daemon log as `request <type>`, never its content.
+//! - `log_requests`: log each request's type and cursors (a trace's turn,
+//!   a snapshot's `before`, a watch's `after` and filter) to the daemon log
+//!   as `request <type> ...`, never its content.
 //! - `gate=DIR`: barriers for race tests. At a named point whose
 //!   `DIR/<point>.hold` file exists, the daemon creates
 //!   `DIR/<point>.reached`, then waits until `DIR/<point>.release` exists;
@@ -25,9 +26,11 @@
 //!   not yet written) and `writer` (a connection's writer is about to write
 //!   its first watch event) and `frame` (an attempt is about to record a
 //!   stream frame; the `.release` file is removed again, so the next frame
-//!   holds too). Marks, which only create `DIR/<name>.reached`:
+//!   holds too) and `snapshot_before` (a request for earlier turns).
+//!   Marks, which only create `DIR/<name>.reached`:
 //!   `queue_full` (a watch found its connection's queue full) and
-//!   `watch_idle` (a watch scanned everything committed and waits).
+//!   `watch_idle` (a watch scanned everything committed and waits) and
+//!   `conn_closed` (a connection's task ended, writer included).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;

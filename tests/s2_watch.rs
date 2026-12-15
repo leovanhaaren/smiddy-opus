@@ -241,28 +241,33 @@ fn heartbeat_rescans_despite_a_stream_of_ignored_hints() {
     let gate = gate_dir(&home);
     let hooks = format!("gate={}", gate.display());
     let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", hooks.as_str())]);
+    let mut busy = Client::connect(&home);
+    let other = busy.open();
+    // The watched session: an empty one beside it (the protocol opens the
+    // latest, so it is created directly).
+    let s = "s-watched".to_string();
+    {
+        let db = rusqlite::Connection::open(home.db()).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute(
+            "INSERT INTO sessions(id, created_ms, last_seq) VALUES (?1, 0, 0)",
+            [&s],
+        )
+        .unwrap();
+    }
     let mut c = Client::connect(&home);
-    let s = c.open();
-    let other = {
-        let mut o = Client::connect(&home);
-        o.call(json!({"type": "open"}));
-        // A second session that keeps streaming: every frame is a hint the
-        // watch below ignores.
-        let id = smiddy::ids::new_id("s");
-        let _ = id;
-        o
-    };
-    drop(other);
+    // Unrelated traffic: the other session streams, so hints keep arriving
+    // that this watch ignores.
+    busy.submit("busy", &other, "noise #words=400 #delay=4");
+    home.wait_for_kind("stream.frame", 2, T);
+
     let h = c.call(json!({"type": "snapshot", "session": s}))["high_water"]
         .as_i64()
         .unwrap();
     let id = c.send(json!({"type": "watch", "session": s, "after": h, "filter": "summary"}));
-    // The initial scan has finished once the watch goes idle.
+    // The initial scan has finished once the watch goes idle; after that,
+    // only ignored hints arrive until the heartbeat.
     wait_file(&gate.join("watch_idle.reached"));
-
-    // Unrelated traffic: frames of this session (filtered out) keep coming.
-    let mut busy = Client::connect(&home);
-    busy.submit("busy", &s, "noise #words=400 #delay=4");
 
     // Commit an event from outside the daemon's writer: no hint for it.
     let db = rusqlite::Connection::open(home.db()).unwrap();
@@ -282,21 +287,26 @@ fn heartbeat_rescans_despite_a_stream_of_ignored_hints() {
     let started = Instant::now();
     loop {
         let r = c.read();
-        if r["re"] == json!(id) && r["type"] == "event" && r["event"]["seq"] == note_seq {
+        if r["re"] == json!(id) && r["type"] == "event" {
+            assert_eq!(
+                r["event"]["seq"], note_seq,
+                "nothing else is in this session"
+            );
             break;
         }
     }
     // Ignored hints arrive every few ms; a timeout reset by each would
-    // never fire while the reply streams (about 1.6 s).
+    // never fire while the other reply streams (about 1.6 s).
     assert!(
         started.elapsed() < Duration::from_millis(1500),
         "found by the heartbeat within its period: {:?}",
         started.elapsed()
     );
-    assert!(
-        !home.kinds().iter().any(|k| k == "attempt.settled"),
-        "the noise was still streaming"
-    );
+    let settled_other = home
+        .events()
+        .iter()
+        .any(|e| e["kind"] == "attempt.settled" && e["session"] == other.as_str());
+    assert!(!settled_other, "the noise was still streaming");
 }
 
 /// Read raw lines until EOF or timeout; a cut-off last line was never
@@ -469,43 +479,334 @@ fn the_client_attaches_with_summaries_and_fetches_a_trace_only_when_a_turn_is_op
     assert_eq!(next["events"][0]["seq"], all[3]);
 }
 
+/// Read a summary watch's events until `stop`, failing on its end.
+fn summary_events(c: &mut Client, id: u64, n: usize) -> Vec<Value> {
+    let mut got = Vec::new();
+    let deadline = Instant::now() + T;
+    while got.len() < n {
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {n} events",
+            got.len()
+        );
+        let r = c.read();
+        if r["re"] == json!(id) && r["type"] == "event" {
+            got.push(r["event"].clone());
+        }
+    }
+    got
+}
+
 #[test]
 fn a_failed_scan_ends_a_filtered_watch_explicitly_and_a_new_one_resumes() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
-    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "watch_error_at=2")]);
+    let gate = gate_dir(&home);
+    // The watch's first scan delivers, its second fails.
+    let hooks = format!("watch_error_at=3,gate={}", gate.display());
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", hooks.as_str())]);
     let mut c = Client::connect(&home);
     let s = c.open();
-    let id = c.send(json!({"type": "watch", "session": s, "after": 0, "filter": "summary"}));
-    let mut got = Vec::new();
+    // Scan 1 belongs to this watch, made before anything else is committed.
+    let mut w = Client::connect(&home);
+    let id = w.send(json!({"type": "watch", "session": s, "after": 0, "filter": "summary"}));
+    wait_file(&gate.join("watch_idle.reached"));
+    // A turn: hints rescan (scan 2 delivers its admission), until scan 3
+    // fails and the watch ends explicitly.
+    c.submit("c1", &s, "first #words=30 #delay=2");
+    let mut got: Vec<Value> = Vec::new();
     let deadline = Instant::now() + T;
     loop {
         assert!(Instant::now() < deadline, "the watch never ended");
-        let r = c.read();
+        let r = w.read();
         if r["re"] != json!(id) {
             continue;
         }
         if r["type"] == "event" {
-            got.push(r["event"]["seq"].as_i64().unwrap());
+            got.push(r["event"].clone());
         } else if r["type"] == "watch_ended" {
             assert!(r["reason"].as_str().unwrap().contains("event log"), "{r}");
             break;
         }
     }
-    // A new watch from the last delivered seq gets what came after.
-    let cursor = got.last().copied().unwrap_or(0);
-    let mut again = Client::connect(&home);
-    again.submit("c1", &s, "after #words=3 #delay=0");
-    let rest = again.watch_until(&s, cursor, T, is_terminal);
+    assert!(
+        !got.is_empty(),
+        "the failed watch delivered before it ended"
+    );
+    assert!(got.iter().all(|e| e["kind"] != "stream.frame"));
+    c.watch_until(&s, 0, T, is_terminal);
+
+    // A new summary watch from the last delivered seq gets exactly the
+    // committed non-frame events after it, in order.
+    let cursor = got.last().unwrap()["seq"].as_i64().unwrap();
     let want: Vec<i64> = committed(&home, &s)
         .iter()
-        .filter(|e| e["seq"].as_i64().unwrap() > cursor)
+        .filter(|e| e["seq"].as_i64().unwrap() > cursor && e["kind"] != "stream.frame")
         .map(|e| e["seq"].as_i64().unwrap())
         .collect();
+    assert!(!want.is_empty());
+    let mut again = Client::connect(&home);
+    let id =
+        again.send(json!({"type": "watch", "session": s, "after": cursor, "filter": "summary"}));
+    let rest = summary_events(&mut again, id, want.len());
     assert_eq!(
         rest.iter()
             .map(|e| e["seq"].as_i64().unwrap())
             .collect::<Vec<_>>(),
         want
     );
+}
+
+fn hooked_daemon(home: &Home, hooks: &str) -> Daemon {
+    let mut cmd = home.command();
+    cmd.arg("daemon")
+        .env("SMIDDY_TEST_HOOKS", hooks)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(home.path.join("dlog")).unwrap());
+    home.spawn_daemon_with(cmd)
+}
+
+fn raw_client(home: &Home, s: &str) -> UnixStream {
+    let mut c = UnixStream::connect(home.socket()).unwrap();
+    for m in [
+        json!({"id": 1, "type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "t"}),
+        json!({"id": 2, "type": "watch", "session": s, "after": 0}),
+    ] {
+        writeln!(c, "{m}").unwrap();
+    }
+    c
+}
+
+#[test]
+fn a_submit_in_flight_when_its_client_is_cut_off_still_runs() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let gate = gate_dir(&home);
+    std::fs::write(gate.join("writer.hold"), b"").unwrap();
+    let _d = hooked_daemon(
+        &home,
+        &format!("slow_client_ms=300,gate={}", gate.display()),
+    );
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    // One frame per word (each is over the 64 KiB group limit).
+    c.submit("c0", &s, "fill #words=300 #pad=70000 #delay=0");
+    home.wait_for_kind("attempt.settled", 1, T);
+
+    // A client whose writer is held fills its queue from history, then
+    // submits; the submit is held at admission while the client is found
+    // too slow and cut off.
+    std::fs::write(gate.join("admission.hold"), b"").unwrap();
+    let mut slow = raw_client(&home, &s);
+    wait_file(&gate.join("queue_full.reached"));
+    writeln!(
+        slow,
+        "{}",
+        json!({"id": 3, "type": "submit", "command_id": "cut", "session": s, "text": "after the cut #words=3 #delay=0"})
+    )
+    .unwrap();
+    wait_file(&gate.join("admission.reached"));
+    wait_log(&home, "stopped reading its watch");
+    std::fs::write(gate.join("admission.release"), b"").unwrap();
+    std::fs::write(gate.join("writer.release"), b"").unwrap();
+
+    // The admitted turn runs to the end: the session is not left busy.
+    home.wait_for_kind("attempt.settled", 2, T);
+    let mut c = Client::connect(&home);
+    let r = c.call(json!({"type": "submit", "command_id": "next", "session": s, "text": "next #words=2 #delay=0"}));
+    assert_eq!(r["type"], "admitted", "{r}");
+    drop(slow);
+}
+
+#[test]
+fn a_slow_client_that_half_closes_is_still_released() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let gate = gate_dir(&home);
+    let _d = hooked_daemon(
+        &home,
+        &format!("slow_client_ms=300,gate={}", gate.display()),
+    );
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("c0", &s, "big #words=300 #pad=70000 #delay=0");
+    home.wait_for_kind("attempt.settled", 1, T);
+    // Watches a large history, never reads, and closes its sending side.
+    let slow = raw_client(&home, &s);
+    wait_file(&gate.join("queue_full.reached"));
+    let _ = std::fs::remove_file(gate.join("conn_closed.reached"));
+    slow.shutdown(std::net::Shutdown::Write).unwrap();
+    // The daemon gives up on its writer: the connection task ends.
+    wait_file(&gate.join("conn_closed.reached"));
+    assert_eq!(
+        Client::connect(&home).call(json!({"type": "status"}))["type"],
+        "status"
+    );
+    drop(slow);
+}
+
+#[test]
+fn a_retry_runs_with_a_pinned_config_that_predates_the_field_limits() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("c1", &s, "breaks #truncate");
+    c.watch_until(&s, 0, T, is_terminal);
+    drop(c);
+    drop(d);
+    // An earlier build pinned a config whose model name is over today's
+    // limit: rewrite the pinned revision as such a build would have left it.
+    let long_model = format!("fixture/{}", "m".repeat(smiddy::config::CONFIG_FIELD_MAX));
+    let mut pinned: Value = serde_json::from_str(&fixture.config_json(KEY_ENV)).unwrap();
+    pinned["providers"]["fixture"]["model"] = long_model.clone().into();
+    let db = rusqlite::Connection::open(home.db()).unwrap();
+    let rev: String = db
+        .query_row(
+            "SELECT config_rev FROM turns WHERE session = ?1",
+            [&s],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE revisions SET content = ?1 WHERE id = ?2",
+        rusqlite::params![pinned.to_string(), rev],
+    )
+    .unwrap();
+    drop(db);
+
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let r = c.call(json!({"type": "retry", "command_id": "r1", "session": s, "turn": 1}));
+    assert_eq!(r["type"], "admitted", "{r}");
+    c.watch_until(&s, 0, T, |e| is_terminal(e) && e["attempt"] == 2);
+    let started = home
+        .events()
+        .into_iter()
+        .find(|e| e["kind"] == "attempt.started" && e["attempt"] == 2)
+        .expect("the retry started");
+    assert_eq!(started["data"]["model"], long_model.as_str());
+    // The store is healthy: new turns are admitted.
+    let r = c.call(json!({"type": "submit", "command_id": "c2", "session": s, "text": "next #words=2 #delay=0"}));
+    assert_eq!(r["type"], "admitted", "{r}");
+}
+
+#[test]
+fn an_oversized_provider_selector_is_explained_not_a_disconnect() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    let mut cfg: Value = serde_json::from_str(&fixture.config_json(KEY_ENV)).unwrap();
+    cfg["provider"] = format!("\u{1b}]0;x{}", "p".repeat(5 << 20)).into();
+    home.write("config.json", &cfg.to_string());
+    let r = c.call(json!({"type": "submit", "command_id": "c1", "session": s, "text": "hi"}));
+    assert_eq!(
+        r["type"],
+        "error",
+        "{}",
+        &r.to_string()[..200.min(r.to_string().len())]
+    );
+    let msg = r["message"].as_str().unwrap();
+    assert!(
+        msg.len() < 4096 && msg.contains("selected provider"),
+        "{}",
+        &msg[..200.min(msg.len())]
+    );
+    assert!(!msg.contains('\u{1b}'));
+    // Still connected.
+    assert_eq!(c.call(json!({"type": "status"}))["type"], "status");
+}
+
+fn requests_logged(home: &Home) -> Vec<String> {
+    std::fs::read_to_string(home.path.join("dlog"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("request "))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn the_client_watches_from_the_snapshot_high_water_and_resumes_paging_after_a_restart() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let gate = gate_dir(&home);
+    let hooks = format!("log_requests,gate={}", gate.display());
+    let d = hooked_daemon(&home, &hooks);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    // Three 1.2 MB turns: the newest snapshot page holds one, the rest
+    // are paged in.
+    for i in 0..3 {
+        c.submit(&format!("c{i}"), &s, &format!("big{i} #big=1200000"));
+        c.watch_until(&s, 0, Duration::from_secs(60), |e| {
+            is_terminal(e) && e["turn"] == i + 1
+        });
+        c = Client::connect(&home);
+    }
+    drop(c);
+    let high_water = home.events().last().unwrap()["seq"].as_i64().unwrap();
+
+    // The client attaches; its first request for earlier turns is held.
+    std::fs::write(gate.join("snapshot_before.hold"), b"").unwrap();
+    let mut pty = Pty::spawn(home.command(), 24, 100);
+    wait_file(&gate.join("snapshot_before.reached"));
+    let deadline = Instant::now() + T;
+    let mut reqs = requests_logged(&home);
+    while !reqs[7..].iter().any(|r| r.starts_with("watch")) {
+        assert!(
+            Instant::now() < deadline,
+            "the client never watched: {reqs:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        reqs = requests_logged(&home);
+    }
+    assert!(
+        reqs.iter()
+            .any(|r| r == &format!("watch after {high_water} All")),
+        "the first watch starts at the snapshot's H={high_water}: {reqs:?}"
+    );
+    assert!(
+        !reqs[7..].iter().any(|r| r.starts_with("watch after 0")),
+        "the client never watches all history: {reqs:?}"
+    );
+
+    // The daemon goes away mid-paging and comes back (a new log).
+    drop(d);
+    let _ = std::fs::remove_file(gate.join("snapshot_before.hold"));
+    let _d = hooked_daemon(&home, &hooks);
+    // Paging resumes where it stopped and continues to the oldest turn:
+    // the reconnected client asks for the page before turn 3, then 2.
+    let deadline = Instant::now() + T;
+    loop {
+        let reqs = requests_logged(&home);
+        if reqs.iter().any(|r| r == "snapshot before 2") {
+            assert!(reqs.iter().any(|r| r == "snapshot before 3"), "{reqs:?}");
+            assert!(
+                !reqs.iter().any(|r| r == "snapshot"),
+                "no fresh attach: {reqs:?}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "paging never resumed: {reqs:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The oldest turn reaches the client: Home in the Inspector selects
+    // it once it is there (a turn arriving above a reader stays above).
+    pty.type_text("\x0f");
+    pty.wait_for("Inspector", T);
+    let deadline = Instant::now() + T;
+    loop {
+        pty.type_text("\x1b[H");
+        std::thread::sleep(Duration::from_millis(50));
+        if pty.contents().contains("turn 1  done  \"big0 ") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "turn 1 never arrived");
+    }
+    assert!(pty.quit().success());
 }
