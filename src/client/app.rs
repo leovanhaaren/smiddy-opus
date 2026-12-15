@@ -1303,7 +1303,7 @@ impl App {
         let draft = !self.composer.text.trim().is_empty();
         let hints = if self.confirming_quit {
             "Ctrl+Q quit · other keys edit"
-        } else if self.running() && draft {
+        } else if self.running() && draft && self.notice.is_none() {
             "Ctrl+C shelve draft · Ctrl+Q detach"
         } else if self.running() && inspect {
             "Ctrl+C cancel · Ctrl+O inspect · Ctrl+Q detach"
@@ -1323,7 +1323,8 @@ impl App {
         let width = status.width as usize;
         // The Workspace key, where the line has room to spare for it.
         let with_p = format!("Ctrl+P sessions · {hints}");
-        let hints: &str = if !self.confirming_quit && width >= with_p.width() + 40 {
+        // It never takes room from a notice: notices are what must be read.
+        let hints: &str = if self.notice.is_none() && width >= with_p.width() + 40 {
             &with_p
         } else {
             hints
