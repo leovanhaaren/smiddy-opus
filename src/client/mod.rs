@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod conn;
+pub mod inspector;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +54,20 @@ enum Msg {
         result: Result<Response, RequestError>,
     },
     Recheck(String),
+    /// A page of turn summaries: the newest on first attach, then earlier
+    /// pages in the background.
+    Snapshot {
+        conn: Arc<Conn>,
+        session: String,
+        before: Option<i64>,
+        result: Result<Response, String>,
+    },
+    /// An Inspector trace page, or why it could not be read.
+    Trace {
+        turn: i64,
+        token: u64,
+        result: Result<Response, String>,
+    },
     /// A cancel or retry finished; `id` matches its tracking entry.
     Reply {
         id: u64,
@@ -222,6 +237,53 @@ fn spawn_watch(conn: Arc<Conn>, session: String, after: i64, tx: mpsc::Unbounded
     });
 }
 
+fn spawn_trace(
+    conn: Arc<Conn>,
+    session: String,
+    (turn, after, token): (i64, i64, u64),
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    tokio::spawn(async move {
+        let result = conn
+            .request(Request::Trace {
+                session,
+                turn,
+                after,
+                limit: inspector::TRACE_PAGE,
+            })
+            .await;
+        let _ = tx.send(Msg::Trace {
+            turn,
+            token,
+            result,
+        });
+    });
+}
+
+/// Ask for a page of turn summaries: the newest (`before` None) or the
+/// turns before `before`.
+fn spawn_snapshot(
+    conn: Arc<Conn>,
+    session: String,
+    before: Option<i64>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    tokio::spawn(async move {
+        let r = conn
+            .request(Request::Snapshot {
+                session: session.clone(),
+                before,
+            })
+            .await;
+        let _ = tx.send(Msg::Snapshot {
+            conn,
+            session,
+            before,
+            result: r,
+        });
+    });
+}
+
 fn submit(
     conn: Arc<Conn>,
     session: String,
@@ -340,6 +402,17 @@ impl Client {
                 self.tx.clone(),
             );
             self.unacked = Some(Unacked { command_id, text });
+        }
+    }
+
+    /// Ask the daemon for an Inspector trace page.
+    fn fetch(&mut self, app: &mut App, req: (i64, i64, u64)) {
+        match (&self.conn, &app.session) {
+            (Some(c), Some(s)) => spawn_trace(c.clone(), s.clone(), req, self.tx.clone()),
+            // Not connected: the request is made again after reconnecting.
+            _ => {
+                app.trace_failed(req.0, req.2);
+            }
         }
     }
 
@@ -656,6 +729,7 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                         );
                     }
                 }
+                Action::Fetch { turn, after, token } => cl.fetch(app, (turn, after, token)),
                 Action::None => {}
             }
         }
@@ -685,14 +759,110 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 };
             }
             app.session = Some(session.clone());
-            spawn_watch(c.clone(), session, app.cursor_seq, cl.tx.clone());
+            if app.cursor_seq == 0 {
+                // First attach: summaries at a consistent H, then only
+                // events after H, instead of replaying the whole history.
+                spawn_snapshot(c.clone(), session.clone(), None, cl.tx.clone());
+            } else {
+                spawn_watch(c.clone(), session.clone(), app.cursor_seq, cl.tx.clone());
+                // Earlier turns that were still being paged in when the
+                // connection went.
+                if let Some(before) = app.backfill_before {
+                    spawn_snapshot(c.clone(), session.clone(), Some(before), cl.tx.clone());
+                }
+            }
             // Resolve an uncertain submit by asking, never by resending.
             if let Some(u) = &cl.unacked {
                 query(c.clone(), u.command_id.clone(), cl.tx.clone());
             }
             cl.conn = Some(c);
             cl.pump(app);
+            // Trace requests lost with the previous connection.
+            if let Action::Fetch { turn, after, token } = app.trace_retry() {
+                cl.fetch(app, (turn, after, token));
+            }
         }
+        Msg::Snapshot {
+            conn: c,
+            session,
+            before,
+            result,
+        } => {
+            // An answer from a connection that has since been replaced is
+            // stale: the current connection asks again itself.
+            if !cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
+                return;
+            }
+            let Some(before) = before else {
+                // The newest page: the transcript starts here and the watch
+                // continues after its H; earlier pages follow.
+                match result {
+                    Ok(Response::Snapshot {
+                        high_water,
+                        turns,
+                        more,
+                        ..
+                    }) if app.cursor_seq == 0 => {
+                        let first = turns.first().map(|t| t.turn);
+                        app.apply_snapshot(high_water, turns);
+                        app.backfill_before = first.filter(|_| more);
+                    }
+                    Ok(Response::Error { message, .. }) => {
+                        app.notify(message, NoticeKind::Transient);
+                    }
+                    // A lost connection ends the watch below, which reconnects.
+                    _ => {}
+                }
+                // The watch first: the daemon answers one connection's
+                // requests in order, so earlier pages must not delay it.
+                spawn_watch(c.clone(), session.clone(), app.cursor_seq, cl.tx.clone());
+                if let Some(first) = app.backfill_before {
+                    spawn_snapshot(c, session, Some(first), cl.tx.clone());
+                }
+                return;
+            };
+            match result {
+                // Only the page still wanted counts (a reconnect may have
+                // asked for the same page again).
+                Ok(Response::Snapshot { turns, more, .. })
+                    if app.backfill_before == Some(before) =>
+                {
+                    let first = turns.first().map(|t| t.turn);
+                    app.prepend_turns(before, turns);
+                    app.backfill_before = first.filter(|_| more);
+                    if let Some(first) = app.backfill_before {
+                        spawn_snapshot(c, session, Some(first), cl.tx.clone());
+                    }
+                }
+                Ok(Response::Error { message, .. }) if app.backfill_before == Some(before) => {
+                    app.backfill_before = None;
+                    app.notify(
+                        format!("Earlier turns could not be loaded: {message}"),
+                        NoticeKind::Transient,
+                    );
+                }
+                // Lost with the connection: asked again after reconnecting.
+                _ => {}
+            }
+        }
+        Msg::Trace {
+            turn,
+            token,
+            result,
+        } => match result {
+            Ok(Response::Events { events, .. }) => {
+                // Pages are cut by count and by bytes: an empty page is the
+                // end, a non-empty one is followed until it comes back empty.
+                if let Action::Fetch { turn, after, token } = app.trace_page(turn, token, events) {
+                    cl.fetch(app, (turn, after, token));
+                }
+            }
+            Ok(Response::Error { message, .. }) => app.trace_error(turn, token, &message),
+            // Lost with the connection; asked again after reconnect.
+            _ => {
+                app.trace_failed(turn, token);
+            }
+        },
         Msg::ConnectFailed {
             error,
             unreachable,
@@ -717,7 +887,11 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 app.link = Link::Failed(error);
             }
         }
-        Msg::Event(e) => app.apply(&e),
+        Msg::Event(e) => {
+            if let Action::Fetch { turn, after, token } = app.apply_event(&e) {
+                cl.fetch(app, (turn, after, token));
+            }
+        }
         Msg::Stopping(n) => {
             cl.stop_seen = true;
             app.link = Link::Stopping { running: n };

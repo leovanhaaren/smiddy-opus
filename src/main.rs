@@ -6,6 +6,7 @@ const USAGE: &str = "usage: smiddy [command]
   status    show whether the daemon is running
   stop      stop the daemon after running replies finish
   cancel    cancel every running reply (also while the daemon is stopping)
+  replay    replay a recorded turn offline (see `smiddy replay --help`)
   daemon    run the daemon in the foreground (normally started for you)
   version   print the build
 
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
         Some("status") => control(Control::Status),
         Some("stop") => control(Control::Stop),
         Some("cancel") => control(Control::Cancel),
+        Some("replay") => smiddy::replay::main(&args[1..]),
         Some("version" | "--version" | "-V") => {
             println!(
                 "smiddy {} (protocol {})",

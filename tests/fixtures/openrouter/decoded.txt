@@ -1,0 +1,44 @@
+conflicting_finish.sse
+[Text("A"), Finish("stop"), Text("")]
+Err(ConflictingFinish { first: "stop", then: "length" })
+
+done_without_finish.sse
+[Text("No finish"), Done]
+Err(MissingFinish)
+
+error_after_json.sse
+[Text("Partial")]
+Err(Provider("the provider reported an error in the stream (code 502)"))
+
+error_code_echoes_key.sse
+[Text("Hi")]
+Err(Provider("the provider reported an error in the stream"))
+
+error_echoes_key.sse
+[Comment("OPENROUTER PROCESSING"), Text("Hi")]
+Err(Provider("the provider denied the request; check the credential reference in config.json (code 401)"))
+
+finish_error.sse
+[Text("Half an ans")]
+Err(Provider("the provider ended the reply with an error"))
+
+malformed_after_json.sse
+[Text("Ok so far")]
+Err(Malformed("EOF while parsing a value at line 1 column 63"))
+
+missing_done.sse
+[Text("Cut off here"), Finish("stop")]
+Err(Truncated)
+
+multiline_no_usage.sse
+[Comment("OPENROUTER PROCESSING"), Text("Hello, world"), Finish("stop"), Done]
+Ok(Settled { text: "Hello, world", reasoning: "", finish: "stop", usage: None, tool_calls: [], provider_id: Some("gen-fixture-3") })
+
+text_reasoning_late_usage.sse
+[Comment("OPENROUTER PROCESSING"), Reasoning("Thinking about "), Text(""), Reasoning("the answer."), Text("Café crème brûlée 🍮"), Finish("stop"), Text(""), Usage(Object {"completion_tokens": Number(9), "prompt_tokens": Number(12), "total_tokens": Number(21)}), Done]
+Ok(Settled { text: "Café crème brûlée 🍮", reasoning: "Thinking about the answer.", finish: "stop", usage: Some(Object {"completion_tokens": Number(9), "prompt_tokens": Number(12), "total_tokens": Number(21)}), tool_calls: [], provider_id: Some("gen-fixture-2") })
+
+tool_call_double_finish.sse
+[Comment("OPENROUTER PROCESSING"), Comment("OPENROUTER PROCESSING"), Text(""), ToolCall { index: 0, id: Some("call_fixture_1"), name: Some("echo"), arguments: "" }, Text(""), ToolCall { index: 0, id: None, name: None, arguments: "{\"text\": \"ok\"}" }, Text(""), Finish("tool_calls"), Text(""), Usage(Object {"completion_tokens": Number(7), "prompt_tokens": Number(42), "total_tokens": Number(49)}), Done]
+Ok(Settled { text: "", reasoning: "", finish: "tool_calls", usage: Some(Object {"completion_tokens": Number(7), "prompt_tokens": Number(42), "total_tokens": Number(49)}), tool_calls: [ToolCall { index: 0, id: "call_fixture_1", name: "echo", arguments: "{\"text\": \"ok\"}" }], provider_id: Some("gen-fixture-1") })
+

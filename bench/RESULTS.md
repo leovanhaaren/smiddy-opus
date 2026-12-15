@@ -48,3 +48,48 @@ All values are in milliseconds over 150 launches (3 runs x 50): median / p95 / w
   The client now draws once per batch of events instead of once per event; with the other client changes in the same revision this came down from 168 ms in the first S1 run. The bench does not isolate which change caused it, and the client still wraps the whole transcript on every draw.
   Paging the transcript on attach is the next step and belongs with the S2 events-after/watch work.
 - **Not measured yet:** key echo and typing latency, fragment-to-visible latency, PSS, bytes written and restart-to-recovered time. No claim is made about them.
+
+## S2 - stream row batching
+
+- **Machine:** the builder machine above, not the reference machine.
+- **Method:** `bench/batching.sh --turns 64 --chunks 512`.
+  Every layout writes the identical deterministic fixture through the real smiddy store (same schema and indexes, WAL, `synchronous=FULL`, one commit per row as one streaming session does) and retains the final answer.
+  Rows are shaped as the runner writes them: `turn.admitted` and `attempt.started` with their fields, frames with `text_start`, `text_end` and `closed_o`, and `attempt.settled` with the answer row.
+  Each turn has a comment, a reasoning chunk, 512 text fragments of 2-24 bytes, finish, usage and done.
+  Groups follow the runner's rule: the first visible delta alone, then the window or 64 KiB, lifecycle barriers at once.
+  The database is measured after a checkpoint the bench verifies completed (WAL empty); "before checkpoint" is database plus WAL when writing ended, not a peak.
+  The trace-page figure is the warm store read of a turn's first page (up to 512 rows, decoded), two rounds over all 64 turns: the store's share of opening a turn, not the whole Inspector open (no page bounding, protocol, socket or rendering).
+  Chunk wait is the simulated time a chunk waits for its row, before commit and display.
+  Raw samples (every chunk wait and page read) are kept with the summary outside the repository.
+- **Profiles:** steady (5-45 ms between chunks, about 40 per second) and burst (1-9 ms, about 200 per second).
+
+Steady, about 40 chunks per second:
+
+| Layout | Frame rows | Checkpointed DB | DB+WAL before checkpoint | Chunk wait p95 | Trace page read median / p95 (ms) |
+|---|---:|---:|---:|---:|---|
+| Final only (control, no Inspector) | 0 | 638,976 B | 4,640,296 B | - | 0.020 / 0.065 |
+| Per chunk | 33,088 | 7,184,384 B (11.2x) | 11,292,296 B | 0 ms | 0.327 / 0.722 |
+| 16 ms groups (shipped) | 25,825 | 6,062,080 B (9.5x) | 10,194,616 B | 16 ms | 0.303 / 0.625 |
+| 40 ms groups | 15,296 | 4,448,256 B (7.0x) | 8,560,264 B | 40 ms | 0.207 / 0.464 |
+| 100 ms groups | 7,323 | 3,260,416 B (5.1x) | 7,356,088 B | 100 ms | 0.147 / 0.326 |
+
+Burst, about 200 chunks per second:
+
+| Layout | Frame rows | Checkpointed DB | DB+WAL before checkpoint | Chunk wait p95 | Trace page read median / p95 (ms) |
+|---|---:|---:|---:|---:|---|
+| Final only (control, no Inspector) | 0 | 638,976 B | 4,640,296 B | - | 0.035 / 0.051 |
+| Per chunk | 33,088 | 7,143,424 B (11.2x) | 11,247,240 B | 0 ms | 0.324 / 0.752 |
+| 16 ms groups (shipped) | 8,980 | 3,469,312 B (5.4x) | 7,577,200 B | 16 ms | 0.168 / 0.394 |
+| 40 ms groups | 4,004 | 2,740,224 B (4.3x) | 6,872,712 B | 40 ms | 0.255 / 0.309 |
+| 100 ms groups | 1,758 | 2,482,176 B (3.9x) | 6,557,296 B | 99 ms | 0.230 / 0.279 |
+
+A per-chunk page holds 510 chunks, since a 512-row page also carries `turn.admitted` and `attempt.started`; grouped pages reach the 517-chunk end of the turn in fewer rows.
+
+### Reading
+
+- **Trace page read:** in every layout the store returns and decodes a 500-chunk turn's first page in under 1 ms (p95), far inside the 100 ms first-page target. This covers the store only; the full Inspector open (daemon, socket, client) is not measured here.
+- **Disk:** at slow arrival, 16 ms groups barely pack (most windows hold one chunk) and cost 84 % of per-chunk rows; at bursts they cost less than half.
+  40 ms saves a further 21-27 %, 100 ms 28-46 %, at the price of chunks waiting up to 40 or 100 ms before they can be shown.
+- **Decision:** keep 16 ms groups. Wider windows trade disk for a visible delay that uses most or all of the 50 ms fragment-to-visible target; per-chunk rows cost more disk and writes for no read benefit.
+  Revisit with real provider timing if disk growth becomes the binding budget.
+- **Not measured:** the full Inspector open through daemon and client, fragment-to-visible through the PTY, CPU per 1,000 frames, and sessions sharing transactions (S3 capacity sweep).

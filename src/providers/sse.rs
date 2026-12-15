@@ -113,7 +113,9 @@ impl SseParser {
             return Ok(());
         }
         if let Some(comment) = line.strip_prefix(':') {
-            let comment = comment.trim_start();
+            // Like a field value, a comment loses exactly one leading space,
+            // so a comment re-sent as `: ` + its text reads back the same.
+            let comment = comment.strip_prefix(' ').unwrap_or(comment);
             if comment.len() > MAX_EVENT {
                 return Err(SseError::TooLarge);
             }
@@ -165,6 +167,19 @@ mod tests {
                 SseItem::Comment("OPENROUTER PROCESSING".into()),
                 SseItem::Data("{\"a\":\n1}".into()),
                 SseItem::Data("[DONE]".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_loses_one_leading_space_only() {
+        let input = b":   three spaces\n: one\n:none\n\n";
+        assert_eq!(
+            parse_in_pieces(input, 1),
+            vec![
+                SseItem::Comment("  three spaces".into()),
+                SseItem::Comment("one".into()),
+                SseItem::Comment("none".into()),
             ]
         );
     }

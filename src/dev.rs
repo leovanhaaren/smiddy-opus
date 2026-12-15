@@ -12,6 +12,7 @@
 //! `#status=CODE`, `#hang` (stop sending after the first words),
 //! `#truncate` (close before `[DONE]`), `#nousage` (omit usage),
 //! `#linger` (keep the connection open after `[DONE]`),
+//! `#afterdone` (send one more data frame after `[DONE]`),
 //! `#autherror` (HTTP 200, then an in-stream error echoing the bearer token),
 //! `#big=BYTES` (one text delta of that many bytes),
 //! `#groups=A.B.C` with `#gap=MS`: send the words in bursts of A, B, C
@@ -320,7 +321,9 @@ fn serve(
         return Ok(());
     }
     if let Some(n) = directive(&user, "bigcomment").and_then(|v| v.parse::<usize>().ok()) {
-        out.write_all(format!(": {}\n\n", "c".repeat(n)).as_bytes())?;
+        // Runs of spaces, so the recorder's split points land on them.
+        let body: String = (0..n).map(|i| if i % 7 < 4 { 'c' } else { ' ' }).collect();
+        out.write_all(format!(": {body}\n\n").as_bytes())?;
         out.write_all(frame(json!({"content": "after"}), json!("stop"), None).as_bytes())?;
         out.write_all(b"data: [DONE]\n\n")?;
         out.flush()?;
@@ -400,6 +403,11 @@ fn serve(
     out.write_all(frame(empty, json!("stop"), usage).as_bytes())?;
     out.write_all(b"data: [DONE]\n\n")?;
     out.flush()?;
+    if directive(&user, "afterdone").is_some() {
+        std::thread::sleep(Duration::from_millis(30));
+        out.write_all(b"data: {\"late\": true}\n\n")?;
+        out.flush()?;
+    }
     if directive(&user, "linger").is_some() {
         // A provider that never closes after the terminal marker.
         while !stop.load(Ordering::SeqCst) {

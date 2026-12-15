@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::config::{load_inputs, resolve_credential, Config, Inputs};
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, Route};
 use crate::ids::{new_id, now_ms, sha256_hex};
 use crate::protocol::{Response, RunningTurn};
-use crate::providers::chat::{ChatDecoder, Delta, Settled};
+use crate::providers::chat::{ChatDecoder, DecodeError, Delta, Settled};
 use crate::providers::{request_body, request_digest, send, Message};
 use crate::store::{append, Event, NewEvent};
 
@@ -365,6 +365,25 @@ pub fn spawn_attempt(d: Arc<Daemon>, session: String, turn: i64, attempt: i64) {
     });
 }
 
+/// Durably request the cancel of one turn's running attempt, as `cancel`
+/// does before signalling it.
+pub async fn mark_cancelled(d: &Arc<Daemon>, session: &str, turn: i64) -> Result<(), String> {
+    let session = session.to_string();
+    d.store
+        .write(move |tx| {
+            tx.execute(
+                &format!(
+                    "UPDATE turns SET cancel_requested = 1
+                     WHERE session = ?1 AND turn = ?2 AND status IN ({ACTIVE})"
+                ),
+                params![session, turn],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(((), vec![]))
+        })
+        .await
+}
+
 /// Record the cancel durably, then signal the running attempt. A daemon
 /// that dies after the acknowledgment never starts the turn again. Without
 /// a session, every running reply is cancelled. Answers with the replies it
@@ -431,9 +450,30 @@ enum Outcome {
     Settled(Settled),
     Failed(String),
     Cancelled,
+    /// A simulated provider's recording ended before the stream finished.
+    Interrupted(String),
 }
 
-async fn run_attempt(
+/// Where an attempt's stream bytes come from.
+enum Body {
+    Http(reqwest::Response),
+    Sim(crate::replay::SimStream),
+}
+
+impl Body {
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Body::Http(r) => r
+                .chunk()
+                .await
+                .map(|c| c.map(|b| b.to_vec()))
+                .map_err(|e| crate::providers::describe_transport(&e)),
+            Body::Sim(s) => s.next().await,
+        }
+    }
+}
+
+pub async fn run_attempt(
     d: &Arc<Daemon>,
     session: &str,
     turn: i64,
@@ -452,9 +492,12 @@ async fn run_attempt(
             return;
         }
         Err(e) => {
-            // The turn stays admitted in the log; refuse new work rather
-            // than leave an active turn nothing will run.
-            d.store.set_fault(&format!("cannot start attempt: {e}"));
+            // The pinned inputs could not start a request (a pinned config
+            // this build cannot use, or a request too large to record):
+            // the attempt fails and stays retryable. Only when even that
+            // cannot be recorded is the store faulted (by `terminal`).
+            let e = format!("cannot start attempt: {e}");
+            terminal(d, session, turn, attempt, Outcome::Failed(e), None).await;
             return;
         }
     };
@@ -493,7 +536,7 @@ async fn begin_attempt(
                     .map_err(|e| format!("missing pinned revision {id}: {e}"))
             };
             let system = rev(&system_rev)?;
-            let config = Config::parse(&rev(&config_rev)?)?;
+            let config = Config::parse_pinned(&rev(&config_rev)?)?;
             let mut messages = vec![Message {
                 role: "system",
                 content: system,
@@ -568,19 +611,28 @@ async fn stream(
         Ok(p) => p.clone(),
         Err(e) => return Outcome::Failed(e),
     };
-    let key = match resolve_credential(&d.paths, &profile.credential) {
-        Ok(k) => k,
-        Err(e) => return Outcome::Failed(e),
+    let mut resp = match &d.route {
+        Route::Simulated(sim) => match sim.take(&start.body) {
+            Ok(s) => Body::Sim(s),
+            Err(e) => return Outcome::Failed(e),
+        },
+        Route::Http => {
+            let key = match resolve_credential(&d.paths, &profile.credential) {
+                Ok(k) => k,
+                Err(e) => return Outcome::Failed(e),
+            };
+            let resp = tokio::select! {
+                r = send(&d.http, &profile, &key, &start.body) => r,
+                _ = cancelled(cancel) => return Outcome::Cancelled,
+            };
+            drop(key);
+            match resp {
+                Ok(r) => Body::Http(r),
+                Err(e) => return Outcome::Failed(e.to_string()),
+            }
+        }
     };
-    let resp = tokio::select! {
-        r = send(&d.http, &profile, &key, &start.body) => r,
-        _ = cancelled(cancel) => return Outcome::Cancelled,
-    };
-    drop(key);
-    let mut resp = match resp {
-        Ok(r) => r,
-        Err(e) => return Outcome::Failed(e.to_string()),
-    };
+    let simulated = matches!(resp, Body::Sim(_));
     let mut decoder = ChatDecoder::new();
     // After `[DONE]` only the end of the body may follow; a provider that
     // keeps the connection open must not keep the session busy.
@@ -598,7 +650,7 @@ async fn stream(
                     return Outcome::Failed(e);
                 }
                 if drain_until.is_some_and(|t| tokio::time::Instant::now() >= t) {
-                    return settle(decoder);
+                    return settle(decoder, simulated);
                 }
                 continue;
             }
@@ -615,19 +667,29 @@ async fn stream(
                 if let Some(e) = pushed.error {
                     return Outcome::Failed(e.to_string());
                 }
-                if decoder.is_done() && drain_until.is_none() {
+                // A simulated stream ends at its recorded time, however long
+                // after `[DONE]` that was; only a live provider is cut off.
+                if decoder.is_done() && drain_until.is_none() && !simulated {
                     drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_DONE);
                 }
             }
-            Ok(None) => return settle(decoder),
-            Err(e) => return Outcome::Failed(crate::providers::describe_transport(&e)),
+            Ok(None) => return settle(decoder, simulated),
+            // A simulated stream breaks off where the recorded attempt was
+            // interrupted (the daemon stopped), not as a provider failure.
+            Err(e) if simulated => return Outcome::Interrupted(e),
+            Err(e) => return Outcome::Failed(e),
         }
     }
 }
 
-fn settle(decoder: ChatDecoder) -> Outcome {
+fn settle(decoder: ChatDecoder, simulated: bool) -> Outcome {
     match decoder.finish() {
         Ok(s) => Outcome::Settled(s),
+        // A recording that stops early is a daemon that stopped, not a
+        // provider that failed.
+        Err(DecodeError::Truncated) if simulated => {
+            Outcome::Interrupted("the recording ends before the stream finished".into())
+        }
         Err(e) => Outcome::Failed(e.to_string()),
     }
 }
@@ -796,6 +858,8 @@ impl<'a> FrameBuffer<'a> {
             self.opened = None;
             return Ok(());
         }
+        // Test hook: hold the stream before each frame is recorded.
+        crate::hooks::hooks().barrier("frame").await;
         let chunks = std::mem::take(&mut self.chunks);
         let offset = chunks[0]["o"].as_i64();
         // When the frame was closed, on the same clock as the chunks' `o`.
@@ -862,7 +926,8 @@ fn check_fields(delta: &Delta) -> Result<(), String> {
 }
 
 /// Length of `s` once encoded as a JSON string body (without quotes).
-fn escaped_len(s: &str) -> usize {
+/// Length of `s` once JSON-encoded: what chunk size limits measure.
+pub fn escaped_len(s: &str) -> usize {
     s.chars().map(escaped_char_len).sum()
 }
 
@@ -971,6 +1036,11 @@ async fn terminal(
                     (json!({ "error": bounded_error(e) }), None),
                 ),
                 Outcome::Cancelled => ("attempt.cancelled", "cancelled", (json!({}), None)),
+                Outcome::Interrupted(reason) => (
+                    "attempt.interrupted",
+                    "interrupted",
+                    (json!({ "reason": reason, "retry": "explicit" }), None),
+                ),
             };
             let (data, settled) = data;
             let ev = append(

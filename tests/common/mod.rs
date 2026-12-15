@@ -100,6 +100,13 @@ impl Home {
         c
     }
 
+    /// `command()` with one argument, such as a control verb.
+    pub fn command_with(&self, arg: &str) -> Command {
+        let mut c = self.command();
+        c.arg(arg);
+        c
+    }
+
     /// Start `smiddy daemon` directly and wait until it answers.
     pub fn start_daemon(&self) -> Daemon {
         self.start_daemon_env(&[])

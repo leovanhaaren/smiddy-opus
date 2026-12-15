@@ -10,5 +10,6 @@ pub mod ids;
 pub mod paths;
 pub mod protocol;
 pub mod providers;
+pub mod replay;
 pub mod session;
 pub mod store;

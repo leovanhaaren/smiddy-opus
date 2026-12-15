@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::ids::now_ms;
+use crate::protocol::{TurnSummary, WatchFilter};
 
 /// The first release layout. Versions 1 and 2 were written by pre-release
 /// builds and are refused, never migrated.
@@ -124,29 +125,112 @@ fn check_compatible(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     let scratch = scratch_dir(path)?;
-    let copy = scratch.join("inspect.sqlite");
     let result = (|| {
-        let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
-        std::fs::copy(path, &copy).map_err(|e| fail(&e))?;
-        for ext in sidecars {
-            let side = format!("{}{ext}", path.display());
-            if Path::new(&side).exists() {
-                std::fs::copy(&side, format!("{}{ext}", copy.display())).map_err(|e| fail(&e))?;
-            }
+        let conn = open_copy(path, &scratch)?;
+        check_schema(&conn)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// Copy the database and its sidecars into `scratch` and open the copy, so
+/// reading it can never change the original.
+fn open_copy(path: &Path, scratch: &Path) -> Result<Connection, String> {
+    let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
+    let copy = scratch.join("inspect.sqlite");
+    std::fs::copy(path, &copy).map_err(|e| fail(&e))?;
+    for ext in ["-wal", "-journal"] {
+        let side = format!("{}{ext}", path.display());
+        if Path::new(&side).exists() {
+            std::fs::copy(&side, format!("{}{ext}", copy.display())).map_err(|e| fail(&e))?;
         }
-        let conn = Connection::open(&copy).map_err(|e| fail(&e))?;
+    }
+    Connection::open(&copy).map_err(|e| fail(&e))
+}
+
+/// Read an event log, possibly while a daemon writes it, after the same
+/// compatibility check the daemon makes: `f` gets a connection to a private
+/// snapshot, removed afterwards. The snapshot is SQLite's online backup,
+/// taken in one step under one read transaction from a read-only
+/// connection, so it is one committed state of the log (never a database
+/// file and WAL copied at different moments) and the log is never changed.
+/// The snapshot goes under the system temporary directory, never into the
+/// recorded home. (SQLite itself may need to write the home's WAL index.)
+pub fn read_copy<T>(
+    path: &Path,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    if !path.is_file() {
+        return Err(format!("no event log at {}", path.display()));
+    }
+    let scratch = private_temp_dir()?;
+    let result = (|| {
+        let fail = |e: &dyn std::fmt::Display| format!("cannot read the event log: {e}");
+        let mut copy = Connection::open(scratch.join("snapshot.sqlite")).map_err(|e| fail(&e))?;
+        let snapshot = |src: &Connection, copy: &mut Connection| -> Result<(), String> {
+            src.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| fail(&e))?;
+            use rusqlite::backup::{Backup, StepResult};
+            let backup = Backup::new(src, copy).map_err(|e| fail(&e))?;
+            // -1: every page in one step, under one read transaction. A
+            // step split in several could see different commits.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match backup.step(-1).map_err(|e| fail(&e))? {
+                    StepResult::Done => break,
+                    _ if std::time::Instant::now() > deadline => {
+                        return Err(fail(&"the event log stayed busy"));
+                    }
+                    _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            Ok(())
+        };
+        let src = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| fail(&e))?;
+        snapshot(&src, &mut copy)?;
+        drop(src);
+        check_schema(&copy)?;
+        f(&copy)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// A new owner-only directory under the system temporary directory.
+fn private_temp_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    for _ in 0..100 {
+        let id = crate::ids::new_id("read");
+        let dir = std::env::temp_dir().join(format!("smiddy-{id}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot read the event log: {e}")),
+        }
+    }
+    Err("cannot read the event log: no private directory".into())
+}
+
+/// Whether an opened log has this build's schema (or is empty).
+fn check_schema(conn: &Connection) -> Result<(), String> {
+    {
+        let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
         let empty: bool = conn
             .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
                 r.get(0)
             })
             .map_err(|e| fail(&e))?;
-        let found = schema_version(&conn).map_err(|e| fail(&e))?;
+        let found = schema_version(conn).map_err(|e| fail(&e))?;
         match found.as_deref() {
             Some(v) if v == SCHEMA_VERSION.to_string() => Ok(()),
             None if empty => Ok(()),
             other => {
                 let what = match other {
-                    Some(v) => format!("schema version {v}"),
+                    Some(v) => format!("schema version {}", crate::client::inspector::quote(v, 40)),
                     None => "an unrecognised layout".into(),
                 };
                 Err(format!(
@@ -156,9 +240,7 @@ fn check_compatible(path: &Path) -> Result<(), String> {
                 ))
             }
         }
-    })();
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
+    }
 }
 
 /// A new owner-only directory next to the database, for inspecting copies.
@@ -195,6 +277,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              data TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS events_session_seq ON events(session, seq);
+         CREATE INDEX IF NOT EXISTS events_session_turn_seq ON events(session, turn, seq);
          CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
              BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
          CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
@@ -254,10 +337,27 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Largest serialized event the log accepts: every committed event must fit
+/// one protocol message with its envelope (watch, trace and events pages
+/// always carry at least one event).
+pub const EVENT_MAX: usize = crate::protocol::MAX_LINE as usize - (64 << 10);
+
 /// Append an event inside a writer transaction and return it with its seq.
+/// Refuses an event larger than `EVENT_MAX`, so nothing undeliverable is
+/// ever committed.
 pub fn append(tx: &Transaction, e: NewEvent) -> rusqlite::Result<Event> {
     let ts = now_ms();
     let data = serde_json::to_string(&e.data).expect("event data serializes");
+    let size = data.len() + e.session.len() + e.kind.len() + 256;
+    if size > EVENT_MAX {
+        return Err(rusqlite::Error::ToSqlConversionFailure(
+            format!(
+                "a {} event of {size} bytes is over the {EVENT_MAX}-byte limit",
+                e.kind
+            )
+            .into(),
+        ));
+    }
     tx.execute(
         "INSERT INTO events(v, kind, ts, session, turn, step, attempt, offset_ms, data)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -346,6 +446,9 @@ impl Store {
     /// in place; a restart recovers from the last commit.
     pub fn set_fault(&self, why: &str) {
         if !self.faulted.swap(true, Ordering::SeqCst) {
+            // The reason can quote recorded text (a pinned config, a
+            // provider error): never write it raw to a terminal.
+            let why = crate::client::inspector::quote(why, 2048);
             crate::ids::log_line(&format!(
                 "storage fault: {why}; new admissions are refused until restart"
             ));
@@ -443,10 +546,271 @@ impl Store {
         .await
     }
 
+    /// The next page of a watch through its filter.
+    pub async fn watch_page(
+        &self,
+        session: String,
+        after: i64,
+        limit: u32,
+        filter: WatchFilter,
+    ) -> Result<Vec<Event>, String> {
+        if filter == WatchFilter::All {
+            return self.events_after(session, after, limit).await;
+        }
+        self.read(move |c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {EVENT_COLUMNS} FROM events WHERE session = ?1 AND seq > ?2
+                   AND kind <> 'stream.frame' ORDER BY seq LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![session, after, limit], row_to_event)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// One Inspector trace page: committed events of one turn after `after`.
+    pub async fn trace(
+        &self,
+        session: String,
+        turn: i64,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<Event>, String> {
+        self.read(move |c| trace_page(c, &session, turn, after, limit))
+            .await
+    }
+
+    /// Turn summaries and the high-water seq they are consistent with, read
+    /// in one transaction so no commit falls between them.
+    /// A page of turn summaries; see `snapshot_in`.
+    pub async fn snapshot(
+        &self,
+        session: String,
+        before: Option<i64>,
+        budget: usize,
+    ) -> Result<SnapshotPage, String> {
+        self.read(move |c| {
+            c.execute_batch("BEGIN")?;
+            let out = snapshot_in(c, &session, before, budget);
+            // End the read transaction on every path: the connection goes
+            // back to the pool.
+            let end = c.execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" });
+            let out = out?;
+            end?;
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn high_water(&self) -> Result<i64, String> {
         self.read(|c| c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0)))
             .await
     }
+}
+
+pub fn trace_page(
+    c: &Connection,
+    session: &str,
+    turn: i64,
+    after: i64,
+    limit: u32,
+) -> rusqlite::Result<Vec<Event>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {EVENT_COLUMNS} FROM events WHERE session = ?1 AND turn = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(params![session, turn, after, limit], row_to_event)?;
+    rows.collect()
+}
+
+/// Serialized size of a summary, escapes included.
+pub fn summary_size(t: &TurnSummary) -> usize {
+    serde_json::to_string(t)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Keep the tail of `s` of at most `max` bytes, on a char boundary.
+fn keep_tail(s: &mut String, max: usize) -> usize {
+    if s.len() <= max {
+        return 0;
+    }
+    let mut cut = s.len() - max;
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    s.drain(..cut);
+    cut
+}
+
+/// Shrink one turn's texts, keeping their ends, until its serialized size
+/// fits `budget`; superseded attempts past the newest few are dropped.
+fn shrink_turn(t: &mut TurnSummary, budget: usize) {
+    if t.superseded.len() > 8 {
+        let n = t.superseded.len() - 8;
+        t.superseded.drain(..n);
+        t.cut_attempts += n;
+    }
+    let mut max = [t.reply.len(), t.prompt.len()]
+        .into_iter()
+        .chain(t.superseded.iter().map(|s| s.1.len()))
+        .max()
+        .unwrap_or(0);
+    while summary_size(t) > budget && max > 0 {
+        max /= 2;
+        let mut cut = keep_tail(&mut t.reply, max) + keep_tail(&mut t.prompt, max);
+        for (_, text, _) in &mut t.superseded {
+            cut += keep_tail(text, max);
+        }
+        if let Some(e) = &mut t.error {
+            cut += keep_tail(e, max);
+        }
+        t.cut_bytes += cut;
+    }
+}
+
+/// One page of turn summaries, newest first back from `before` (exclusive;
+/// `None` for the newest), within `budget` serialized bytes, returned in
+/// turn order. Always holds at least one turn when one exists: a turn too
+/// large on its own keeps the ends of its texts. With the high-water seq of
+/// the same read transaction.
+fn snapshot_in(
+    c: &Connection,
+    session: &str,
+    before: Option<i64>,
+    budget: usize,
+) -> rusqlite::Result<SnapshotPage> {
+    let high_water: i64 =
+        c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let mut stmt = c.prepare_cached(
+        "SELECT t.turn, t.text, t.attempts, t.status, a.text, length(a.reasoning)
+         FROM turns t LEFT JOIN answers a
+           ON a.session = t.session AND a.turn = t.turn AND a.attempt = t.attempts
+         WHERE t.session = ?1 AND t.turn < ?2 ORDER BY t.turn DESC",
+    )?;
+    type Row = (i64, String, i64, String, Option<String>, Option<i64>);
+    let mut rows = stmt.query(params![session, before.unwrap_or(i64::MAX)])?;
+    let mut turns: Vec<TurnSummary> = Vec::new();
+    let mut size = 0;
+    let mut more = false;
+    while let Some(r) = rows.next()? {
+        let (turn, prompt, attempts, status, answer, reasoning): Row = (
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        );
+        // Settled answers are read whole; only unsettled attempts need their frames.
+        let (reply, reasoning_bytes) = match (answer, reasoning) {
+            (Some(a), Some(r)) => (a, r as usize),
+            _ => attempt_text(c, session, turn, attempts)?,
+        };
+        let mut superseded = Vec::new();
+        for a in 1..attempts {
+            let (text, _) = attempt_text(c, session, turn, a)?;
+            let (state, _) = attempt_end(c, session, turn, a)?;
+            superseded.push((a, text, state));
+        }
+        let error = if status == "failed" {
+            attempt_end(c, session, turn, attempts)?.1
+        } else {
+            None
+        };
+        let mut t = TurnSummary {
+            turn,
+            prompt,
+            attempt: attempts,
+            status,
+            reply,
+            reasoning_bytes,
+            error,
+            superseded,
+            cut_bytes: 0,
+            cut_attempts: 0,
+        };
+        if turns.is_empty() {
+            shrink_turn(&mut t, budget);
+        }
+        let n = summary_size(&t) + 1;
+        if !turns.is_empty() && size + n > budget {
+            more = true;
+            break;
+        }
+        size += n;
+        turns.push(t);
+    }
+    turns.reverse();
+    Ok(SnapshotPage {
+        high_water,
+        turns,
+        more,
+    })
+}
+
+/// A page of turn summaries consistent with `high_water`.
+pub struct SnapshotPage {
+    pub high_water: i64,
+    pub turns: Vec<TurnSummary>,
+    /// Earlier turns exist before the first one here.
+    pub more: bool,
+}
+
+fn attempt_text(
+    c: &Connection,
+    session: &str,
+    turn: i64,
+    attempt: i64,
+) -> rusqlite::Result<(String, usize)> {
+    let mut stmt = c.prepare_cached(
+        "SELECT data FROM events WHERE session = ?1 AND turn = ?2 AND attempt = ?3
+           AND kind = 'stream.frame' ORDER BY seq",
+    )?;
+    let mut text = String::new();
+    let mut reasoning = 0;
+    let rows = stmt.query_map(params![session, turn, attempt], |r| r.get::<_, String>(0))?;
+    for data in rows {
+        let v: Value = serde_json::from_str(&data?).unwrap_or(Value::Null);
+        for chunk in v["chunks"].as_array().into_iter().flatten() {
+            match chunk["k"].as_str() {
+                Some("text") => text.push_str(chunk["t"].as_str().unwrap_or("")),
+                Some("reasoning") => reasoning += chunk["t"].as_str().map_or(0, str::len),
+                _ => {}
+            }
+        }
+    }
+    Ok((text, reasoning))
+}
+
+/// The terminal state word of an attempt and its error message, if any.
+fn attempt_end(
+    c: &Connection,
+    session: &str,
+    turn: i64,
+    attempt: i64,
+) -> rusqlite::Result<(String, Option<String>)> {
+    let found: Option<(String, String)> = c
+        .query_row(
+            "SELECT kind, data FROM events WHERE session = ?1 AND turn = ?2 AND attempt = ?3
+               AND kind IN ('attempt.settled','attempt.failed','attempt.cancelled','attempt.interrupted')
+             ORDER BY seq LIMIT 1",
+            params![session, turn, attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match found {
+        Some((kind, data)) => {
+            let state = match kind.as_str() {
+                "attempt.settled" => "done",
+                "attempt.failed" => "failed",
+                "attempt.cancelled" => "cancelled",
+                _ => "interrupted",
+            };
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            (state.to_string(), v["error"].as_str().map(str::to_string))
+        }
+        None => ("running".to_string(), None),
+    })
 }
 
 fn restrict(path: &Path) {
@@ -606,11 +970,59 @@ mod tests {
         dir.join("events.sqlite")
     }
 
+    /// Remove a `temp_db` directory, and nothing else.
+    fn remove_temp_db(path: &Path) {
+        let dir = path.parent().unwrap();
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(
+            name.starts_with("smiddy-store-")
+                && dir.parent() == Some(std::env::temp_dir().as_path()),
+            "not a temp_db directory: {}",
+            dir.display()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn an_event_too_large_for_one_message_is_never_committed() {
+        let path = temp_db("event-max");
+        rt().block_on(async {
+            let store = Store::open(&path).unwrap();
+            let big = |n: usize| NewEvent {
+                kind: "attempt.started",
+                session: "s".into(),
+                data: serde_json::json!({ "model": "\u{1}".repeat(n) }),
+                ..Default::default()
+            };
+            // Escaped, 700 KiB of control characters is over 4 MiB.
+            let r = store
+                .write(move |tx| {
+                    let e = append(tx, big(700 << 10)).map_err(|e| e.to_string())?;
+                    Ok(((), vec![e]))
+                })
+                .await;
+            assert!(r.unwrap_err().contains("limit"));
+            let ok = store
+                .write(move |tx| {
+                    let e = append(tx, big(1000)).map_err(|e| e.to_string())?;
+                    Ok(((), vec![e]))
+                })
+                .await;
+            assert!(ok.is_ok());
+            let n: i64 = store
+                .read(|c| c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)))
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+        });
+        remove_temp_db(&path);
     }
 
     fn insert_meta(tx: &Transaction, key: &str) -> Result<((), Vec<Event>), String> {
@@ -682,7 +1094,7 @@ mod tests {
             assert_eq!(rc.is_ok(), on_disk("c").await == 1, "c: {rc:?}");
             assert_eq!(on_disk("b").await, 0);
         });
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        remove_temp_db(&path);
     }
 
     /// The database as it is on disk, byte for byte, with its sidecars.
@@ -739,7 +1151,7 @@ mod tests {
                 .filter(|n| n.starts_with(".inspect"))
                 .collect();
             assert!(left.is_empty(), "{left:?}");
-            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            remove_temp_db(&path);
         }
     }
 
@@ -787,7 +1199,7 @@ mod tests {
         let err = Store::open(&path).err().unwrap();
         assert!(err.contains("reads only version 3"), "{err}");
         assert_eq!(snapshot(&path), before, "journal or database changed");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        remove_temp_db(&path);
     }
 
     #[test]
@@ -821,8 +1233,172 @@ mod tests {
             assert!(err.contains("reads only version 3"), "{name}: {err}");
             assert!(err.contains("data/"), "{err}");
             assert_eq!(snapshot(&path), before, "{name}: file changed");
-            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            remove_temp_db(&path);
         }
+    }
+
+    /// Sets the flag when dropped, so a writer thread stops on every exit
+    /// path of the test, a failed assertion included.
+    struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_read_copy_of_a_log_being_written_is_one_committed_state() {
+        // A writer commits rows in pairs (a row and its twin, one
+        // transaction) and checkpoints often, so the WAL is reset while
+        // copies are taken. Every copy must hold whole pairs and a gap-free
+        // prefix: a database file and WAL copied at different moments
+        // would not.
+        //
+        // Bounded on every side: the writer stops after MAX_PAIRS pairs or
+        // once the database and WAL pass MAX_BYTES, and whenever the reader
+        // side ends (the guard below); the reader makes at most ROUNDS
+        // copies and checks each in linear time.
+        const MAX_PAIRS: u64 = 2_000;
+        const MAX_BYTES: u64 = 64 << 20;
+        const ROUNDS: usize = 200;
+        let path = temp_db("live-copy");
+        // Removed on every exit, a failed assertion included.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                remove_temp_db(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let store_path = path.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Pairs committed so far, published by the writer after each commit.
+        let committed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let guard = StopOnDrop(stop.clone());
+        let writer = {
+            let stop = stop.clone();
+            let committed = committed.clone();
+            std::thread::spawn(move || {
+                // The writer stops itself too, if it is the one that fails.
+                let _guard = StopOnDrop(stop.clone());
+                let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+                let wal = PathBuf::from(format!("{}-wal", store_path.display()));
+                rt().block_on(async {
+                    let store = Store::open(&store_path).unwrap();
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::SeqCst)
+                        && n < MAX_PAIRS
+                        && size(&store_path) + size(&wal) < MAX_BYTES
+                    {
+                        n += 1;
+                        store
+                            .write(move |tx| {
+                                for twin in 0..2 {
+                                    tx.execute(
+                                        "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+                                        params![format!("k{n}-{twin}"), "x".repeat(3000)],
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                }
+                                Ok(((), vec![]))
+                            })
+                            .await
+                            .unwrap();
+                        committed.store(n, Ordering::SeqCst);
+                        if n % 2 == 0 {
+                            store
+                                .read(|c| {
+                                    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                                })
+                                .await
+                                .unwrap();
+                        }
+                        // Paced, so copies overlap many commits and resets.
+                        tokio::time::sleep(std::time::Duration::from_micros(100)).await;
+                    }
+                    n
+                })
+            })
+        };
+        // Start copying once the writer has committed (readiness, not a
+        // fixed sleep); bounded, since the writer is.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while committed.load(Ordering::SeqCst) < 5 {
+            assert!(!writer.is_finished(), "the writer stopped before writing");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the writer never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut copies = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..ROUNDS {
+            if writer.is_finished() {
+                break;
+            }
+            // Everything committed before the copy started must be in it.
+            let floor = committed.load(Ordering::SeqCst);
+            let keys: Vec<String> = read_copy(&path, |c| {
+                let mut s = c
+                    .prepare("SELECT key FROM meta WHERE key LIKE 'k%'")
+                    .map_err(|e| e.to_string())?;
+                let v = s
+                    .query_map([], |r| r.get(0))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string());
+                v
+            })
+            .unwrap();
+            let mut firsts = std::collections::BTreeSet::new();
+            let mut twins = std::collections::BTreeSet::new();
+            for k in &keys {
+                let (n, twin) = k[1..].split_once('-').unwrap();
+                let n: u64 = n.parse().unwrap();
+                if twin == "0" {
+                    firsts.insert(n)
+                } else {
+                    twins.insert(n)
+                };
+            }
+            assert_eq!(firsts, twins, "half a transaction");
+            assert!(
+                firsts.iter().enumerate().all(|(i, n)| *n == i as u64 + 1),
+                "a gap in {} pairs",
+                firsts.len()
+            );
+            assert!(
+                firsts.len() as u64 >= floor,
+                "a stale copy: {} < {floor}",
+                firsts.len()
+            );
+            copies += 1;
+            seen.insert(firsts.len());
+        }
+        drop(guard);
+        let pairs = writer.join().unwrap();
+        // Copies were taken while the writer wrote, at several commit points.
+        assert!(copies >= 10, "only {copies} copies while writing");
+        assert!(seen.len() >= 5, "copies at {} commit points", seen.len());
+        assert!(pairs > 10, "the writer kept writing: {pairs}");
+    }
+
+    #[test]
+    fn a_schema_version_string_is_quoted_escaped_and_short() {
+        let path = temp_db("oddschema");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+                .unwrap();
+            let v = format!("\u{1b}]0;x\u{7}{}", "9".repeat(5000));
+            c.execute("INSERT INTO meta VALUES ('schema_version', ?1)", [v])
+                .unwrap();
+        }
+        let err = Store::open(&path).err().unwrap();
+        assert!(!err.contains('\u{1b}') && err.len() < 600, "{err}");
+        remove_temp_db(&path);
     }
 
     #[test]
@@ -860,6 +1436,6 @@ mod tests {
         assert_eq!(tables(), before);
         assert_eq!(mode(), mode_before, "journal mode untouched");
         assert_ne!(mode_before, "wal");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        remove_temp_db(&path);
     }
 }

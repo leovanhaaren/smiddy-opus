@@ -10,7 +10,8 @@ use crate::store::Event;
 
 /// 2: running replies are identified as {session, turn, attempt}; stop
 /// refuses new attachments; `cancel` without a session cancels everything.
-pub const PROTOCOL: u32 = 2;
+/// 3: `snapshot` and `trace` requests and watch filters (Inspector).
+pub const PROTOCOL: u32 = 3;
 /// Upper bound for one message; larger values are paged by later stories.
 pub const MAX_LINE: u64 = 4 << 20;
 
@@ -50,9 +51,25 @@ pub enum Request {
         after: i64,
         limit: u32,
     },
+    /// Committed events of one turn after a cursor: an Inspector trace page.
+    Trace {
+        session: String,
+        turn: i64,
+        after: i64,
+        limit: u32,
+    },
+    /// Turn summaries consistent with the high-water seq `H` they carry:
+    /// the newest page, or the page of turns before `before`.
+    Snapshot {
+        session: String,
+        #[serde(default)]
+        before: Option<i64>,
+    },
     Watch {
         session: String,
         after: i64,
+        #[serde(default)]
+        filter: WatchFilter,
     },
     Status,
     Stop,
@@ -93,6 +110,15 @@ pub enum Response {
     Event {
         event: Event,
     },
+    Snapshot {
+        session: String,
+        high_water: i64,
+        turns: Vec<TurnSummary>,
+        /// Earlier turns exist; ask again with `before` set to the first
+        /// turn here.
+        #[serde(default)]
+        more: bool,
+    },
     Status {
         pid: u32,
         build: String,
@@ -123,6 +149,54 @@ pub struct RunningTurn {
     pub session: String,
     pub turn: i64,
     pub attempt: i64,
+}
+
+/// Which events a watch delivers. Each watch keeps its own cursor.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchFilter {
+    /// Every committed event of the session.
+    #[default]
+    All,
+    /// Lifecycle events only, without `stream.frame` trace rows.
+    Summary,
+}
+
+impl WatchFilter {
+    pub fn admits(self, kind: &str) -> bool {
+        match self {
+            WatchFilter::All => true,
+            WatchFilter::Summary => kind != "stream.frame",
+        }
+    }
+}
+
+/// What a transcript needs of one turn, without its trace.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TurnSummary {
+    pub turn: i64,
+    pub prompt: String,
+    pub attempt: i64,
+    /// admitted, running, done, failed, cancelled or interrupted.
+    pub status: String,
+    pub reply: String,
+    pub reasoning_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Earlier attempts: (attempt, visible text, status).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<(i64, String, String)>,
+    /// Bytes cut from the start of texts too large for one message; the
+    /// Inspector still has the whole trace.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut_bytes: usize,
+    /// Earlier attempts left out of `superseded` for the same reason.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut_attempts: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Serialize, Deserialize)]

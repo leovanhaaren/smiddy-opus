@@ -2,6 +2,7 @@
 
 A small coding-agent harness in Rust: one binary that is both a terminal client and the persistent local daemon doing the work.
 Story S1 gives a streamed conversation you can leave and return to, recorded in an append-only SQLite event log.
+Story S2 adds the Inspector over that log and offline replay of a recorded turn.
 
 ## Try it
 
@@ -21,6 +22,13 @@ The first `smiddy` starts the daemon in the background; later ones attach to it.
 | Ctrl+R | Retry the latest reply after it was interrupted, failed or cancelled, as a new attempt |
 | Ctrl+Q | Detach; the reply keeps running. With unsent text, or a prompt that can no longer be sent, the first Ctrl+Q warns, a second one quits and discards it, and any other key just dismisses the warning |
 | PageUp, PageDown | Scroll; the view stays put while text streams until you page back down |
+| Ctrl+O | Open the Inspector at the latest activity, or at the turn you scrolled to; Ctrl+O again closes it |
+
+In the Inspector, Up/Down move, Right or Enter drill in (on a chunk: expand it, then show its event JSON; `j` jumps to the JSON), Left collapses, End follows the latest activity (chunk or event) and Esc goes back one level.
+Ctrl+C still cancels the running reply; the composer ignores typing and pasting while the Inspector is open (a paste says so).
+Each chunk shows its address (session, turn, step, attempt, seq, ordinal) and its time as the attempt's start plus an offset, the same after a restart.
+
+`smiddy replay` replays the latest turn offline with a simulated provider in a temporary store and reports whether the request digest, chunk order and end state match; see `smiddy replay --help`.
 
 `smiddy status` shows the daemon and the replies it is running.
 `smiddy stop` stops admitting prompts and lets running replies finish, then the daemon exits.
@@ -58,6 +66,7 @@ The socket grants control of the daemon to your user; smiddy is not a sandbox.
 ```sh
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 bench/startup.sh --out /tmp/bench.json   # startup and memory baseline, see bench/RESULTS.md
+bench/batching.sh --out /tmp/batch.json  # stream row batching comparison
 ```
 
 Tests and the bench run the real binary against a local fixture provider on a loopback port; nothing contacts a real model.

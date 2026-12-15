@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### S2 - Inspect a live reply
+
+You can now try:
+
+- Press Ctrl+O while a reply streams, or after it finished, to open the Inspector at the latest activity.
+  Scroll the conversation back first to inspect that turn instead.
+- Walk the reply as turn, step, attempt, block and timed chunk: Right or Enter drills in, Left collapses, End follows the latest activity, Esc goes back one level.
+  A block is a run of same-kind chunks (text, reasoning, a tool call, stream control), in stream order.
+  Each chunk shows its address (session, turn, step, attempt, seq, ordinal) and its time as the attempt's start plus an offset.
+- Press Enter on a chunk to expand it, and Enter or `j` again for its event JSON. Terminal control characters show escaped in every view.
+- Run `smiddy stop`, start `smiddy` again and find the same chunk at the same address with the same time.
+- Run `smiddy replay` to replay the latest turn offline through the runner with a simulated provider, at its original timing or `--speed 10`.
+  It checks the request digest, the chunk order and the end state; `--cut N` rehearses a stream that breaks off, which ends interrupted.
+  A recorded cancel or interruption replays as one at the same time, after every recorded chunk (an attempt interrupted by a crash has no recorded end time, so it ends after its last chunk); a failure after `[DONE]` fails again; a failure whose cause was not recorded replays as breaking off, and says so; a recorded end the chunks cannot produce is refused.
+  `--cut N` makes the recording one that breaks off after N chunks, also when saved.
+  `--save FILE` writes the recording to a new file and `--from FILE` replays one.
+  Replay reads the event log through a consistent SQLite snapshot, so it works while the daemon runs.
+
+The client now attaches with turn summaries and loads a turn's full trace only when you open it in the Inspector.
+A client that stops reading is disconnected instead of buffered without bound; on reconnect it continues after the last event it received.
+The protocol is now version 3; a daemon from S1 refuses an S2 client with a message to stop it first, and the reverse.
+
+Changes to S1 behaviour:
+
+- `config.json` now limits the selected provider, provider names, models and base URLs to 1,024 bytes each, for new turns. A retry still runs with the configuration its turn pinned.
+- A pinned configuration that cannot start a request now fails that attempt (retryable) instead of stopping new admissions until a restart.
+- SSE comment lines lose exactly one leading space, as SSE field values do, instead of all leading whitespace. Every recorded S1 fixture decodes as before.
+
 ### S1 - Leave a reply running
 
 You can now try:

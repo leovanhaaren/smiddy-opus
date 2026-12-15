@@ -86,20 +86,50 @@ pub struct Inputs {
     pub parsed: Config,
 }
 
+/// Longest provider name, model name or base URL accepted for a new turn;
+/// they are recorded with every attempt.
+pub const CONFIG_FIELD_MAX: usize = 1024;
+
 impl Config {
+    /// The current `config.json`, for a new turn: the field limits apply.
     pub fn parse(text: &str) -> Result<Config, String> {
         let cfg: Config =
             serde_json::from_str(text).map_err(|e| format!("config.json is invalid: {e}"))?;
+        for (what, v) in std::iter::once(("selected provider", cfg.provider.as_str())).chain(
+            cfg.providers.iter().flat_map(|(name, p)| {
+                [
+                    ("provider name", name.as_str()),
+                    ("model", p.model.as_str()),
+                    ("base_url", p.base_url.as_str()),
+                ]
+            }),
+        ) {
+            if v.len() > CONFIG_FIELD_MAX {
+                return Err(format!(
+                    "config.json: a {what} is {} bytes; the limit is {CONFIG_FIELD_MAX}",
+                    v.len()
+                ));
+            }
+        }
+        cfg.active()?;
+        Ok(cfg)
+    }
+
+    /// A configuration pinned by an earlier turn. It was accepted when that
+    /// turn was admitted, possibly by a build without today's field limits,
+    /// so they do not apply: a retry runs with what was pinned.
+    pub fn parse_pinned(text: &str) -> Result<Config, String> {
+        let cfg: Config = serde_json::from_str(text)
+            .map_err(|e| format!("the pinned config.json is invalid: {e}"))?;
         cfg.active()?;
         Ok(cfg)
     }
 
     pub fn active(&self) -> Result<&ProviderProfile, String> {
         self.providers.get(&self.provider).ok_or_else(|| {
-            format!(
-                "config.json selects provider \"{}\" but defines no such profile",
-                self.provider
-            )
+            // The name is the user's own text: shown escaped and cut short.
+            let name = crate::client::inspector::quote(&self.provider, 80);
+            format!("config.json selects provider \"{name}\" but defines no such profile")
         })
     }
 }
@@ -171,9 +201,27 @@ mod tests {
     }
 
     #[test]
+    fn oversized_recorded_config_fields_are_refused() {
+        let cfg = |model: &str| {
+            format!(
+                r#"{{"provider":"p","providers":{{"p":{{"base_url":"http://x","model":"{model}","credential":{{"env":"K"}}}}}}}}"#
+            )
+        };
+        assert!(Config::parse(&cfg("m")).is_ok());
+        let err = Config::parse(&cfg(&"m".repeat(CONFIG_FIELD_MAX + 1))).unwrap_err();
+        assert!(err.contains("model"), "{err}");
+    }
+
+    #[test]
     fn missing_profile_is_rejected() {
         let err = Config::parse(r#"{"provider":"x","providers":{}}"#).unwrap_err();
         assert!(err.contains("no such profile"));
+        // A pinned config is not size-checked: its name is quoted escaped
+        // and short.
+        let name = format!("\u{1b}]0;x\u{7}{}", "p".repeat(5000));
+        let text = serde_json::json!({"provider": name, "providers": {}}).to_string();
+        let err = Config::parse_pinned(&text).unwrap_err();
+        assert!(!err.contains('\u{1b}') && err.len() < 300, "{err}");
     }
 
     #[test]
