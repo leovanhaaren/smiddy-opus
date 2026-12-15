@@ -17,7 +17,8 @@
 //!   (default 10 s).
 //! - `log_requests`: log each request's type and cursors (a trace's turn,
 //!   a snapshot's `before`, a watch's `after` and filter) to the daemon log
-//!   as `request <type> ...`, never its content.
+//!   as `request <type> ...` and again as `conn <n> request ...` with a
+//!   per-connection number, never its content.
 //! - `gate=DIR`: barriers for race tests. At a named point whose
 //!   `DIR/<point>.hold` file exists, the daemon creates
 //!   `DIR/<point>.reached`, then waits until `DIR/<point>.release` exists;
@@ -26,7 +27,9 @@
 //!   not yet written) and `writer` (a connection's writer is about to write
 //!   its first watch event) and `frame` (an attempt is about to record a
 //!   stream frame; the `.release` file is removed again, so the next frame
-//!   holds too) and `snapshot_before` (a request for earlier turns).
+//!   holds too), `snapshot_before` (a request for earlier turns) and
+//!   `snapshot_before_<n>` (the nth such request since the daemon started,
+//!   so a test can release them in a chosen order).
 //!   Marks, which only create `DIR/<name>.reached`:
 //!   `queue_full` (a watch found its connection's queue full) and
 //!   `watch_idle` (a watch scanned everything committed and waits) and

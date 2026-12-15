@@ -306,6 +306,9 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
         Ok(c) if crate::paths::peer_allowed(c.uid(), euid()) => {}
         _ => return,
     }
+    // Numbers connections for the `log_requests` test hook only.
+    static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let conn_no = CONNS.fetch_add(1, Ordering::Relaxed) + 1;
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
     // Bounded: a client that stops reading slows only its own watch.
@@ -348,7 +351,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                 Err(_) => {
                     let _ = send_or_lag(
                         &tx,
-                        &lag,
+                        &laggard,
                         ResponseEnvelope {
                             re: 0,
                             body: Response::error("invalid", "malformed request"),
@@ -363,7 +366,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                 let Request::Hello { protocol, .. } = env.body else {
                     let _ = send_or_lag(
                         &tx,
-                        &lag,
+                        &laggard,
                         ResponseEnvelope {
                             re: id,
                             body: Response::error("hello_required", "send hello first"),
@@ -375,7 +378,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                 if protocol != PROTOCOL {
                     let _ = send_or_lag(
                         &tx,
-                        &lag,
+                        &laggard,
                         ResponseEnvelope {
                             re: id,
                             body: Response::error(
@@ -392,7 +395,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                 greeted = true;
                 let _ = send_or_lag(
                     &tx,
-                    &lag,
+                    &laggard,
                     ResponseEnvelope {
                         re: id,
                         body: Response::Hello {
@@ -421,6 +424,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                         .unwrap_or_default(),
                 };
                 crate::ids::log_line(&format!("request {what}"));
+                crate::ids::log_line(&format!("conn {conn_no} request {what}"));
             }
             if let Request::Watch {
                 session,
@@ -430,7 +434,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             {
                 if d.stopping.load(Ordering::SeqCst) && !attached_before_stop {
                     let body = stopping_refusal(&d);
-                    if !send_or_lag(&tx, &lag, ResponseEnvelope { re: id, body }).await {
+                    if !send_or_lag(&tx, &laggard, ResponseEnvelope { re: id, body }).await {
                         break;
                     }
                     continue;
@@ -451,7 +455,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             if opening && matches!(body, Response::Session { .. }) {
                 attached_before_stop = true;
             }
-            if !send_or_lag(&tx, &lag, ResponseEnvelope { re: id, body }).await {
+            if !send_or_lag(&tx, &laggard, ResponseEnvelope { re: id, body }).await {
                 break;
             }
         }
@@ -491,12 +495,25 @@ async fn unless_lagged<F: std::future::Future>(
 }
 
 /// Queue a message for the client; false when it is gone or too slow.
+/// A client that has not made room for an answer within the slow-client
+/// limit is cut off here too, also when no watch is sending to it.
 async fn send_or_lag(
     tx: &mpsc::Sender<ResponseEnvelope>,
-    lag: &watch::Receiver<bool>,
+    laggard: &watch::Sender<bool>,
     msg: ResponseEnvelope,
 ) -> bool {
-    matches!(unless_lagged(lag, tx.send(msg)).await, Some(Ok(())))
+    let lag = laggard.subscribe();
+    let send = tokio::time::timeout(slow_client_limit(), tx.send(msg));
+    match unless_lagged(&lag, send).await {
+        Some(Ok(Ok(()))) => true,
+        Some(Err(_)) => {
+            if !laggard.send_replace(true) {
+                crate::ids::log_line("disconnecting a client that stopped reading its answers");
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Messages queued per connection before its producers wait.
@@ -634,7 +651,12 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
                 return Response::error("invalid", "not a session id");
             }
             if before.is_some() {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed) + 1;
                 crate::hooks::hooks().barrier("snapshot_before").await;
+                crate::hooks::hooks()
+                    .barrier(&format!("snapshot_before_{n}"))
+                    .await;
             }
             match d.store.snapshot(session.clone(), before, PAGE_BYTES).await {
                 Ok(page) => Response::Snapshot {

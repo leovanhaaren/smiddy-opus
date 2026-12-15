@@ -132,11 +132,11 @@ fn record_in(
             .map_err(q)?
             .ok_or_else(|| Refusal::Error("that session has no turns".into()))?,
     };
-    let (prompt, system_rev, config_rev, attempts): (String, String, String, i64) = c
+    let (prompt, system_rev, config_rev, attempts, status): (String, String, String, i64, String) = c
         .query_row(
-            "SELECT text, system_rev, config_rev, attempts FROM turns WHERE session = ?1 AND turn = ?2",
+            "SELECT text, system_rev, config_rev, attempts, status FROM turns WHERE session = ?1 AND turn = ?2",
             rusqlite::params![session, turn],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .map_err(|_| Refusal::Error(format!("no turn {turn} in that session")))?;
     let attempt = attempt.unwrap_or(attempts);
@@ -204,7 +204,7 @@ fn record_in(
             return Err(Refusal::Inexact(format!(
                 "event #{} has a kind this build does not know ({})",
                 e.seq,
-                show(&crate::client::inspector::truncate(&e.kind, 40))
+                crate::client::inspector::quote(&e.kind, 40)
             )));
         }
     }
@@ -216,6 +216,14 @@ fn record_in(
         return Err(Refusal::Inexact("the attempt has more than one end".into()));
     }
     let end = ends.first().copied();
+    // Only the turn's current attempt, while the turn still runs, may lack
+    // an end; any other missing end lost a recorded event.
+    let running = attempt == attempts && matches!(status.as_str(), "admitted" | "running");
+    if end.is_none() && !running {
+        return Err(Refusal::Inexact(format!(
+            "redaction gap: attempt {turn}.{attempt} ended but its end is not recorded"
+        )));
+    }
     let mut chunks = Vec::new();
     // The text offset the next frame must start at.
     let mut text_at: u64 = 0;
@@ -452,12 +460,16 @@ pub enum Ending {
     /// The connection breaks (the recorded attempt was interrupted, for
     /// example by a daemon stop, even after `[DONE]`).
     Break(i64),
+    /// The stream goes wrong after its last chunk, as a recorded failure
+    /// after `[DONE]` did (data after `[DONE]`, or a transport error while
+    /// draining): it sends data after `[DONE]`, which fails the attempt.
+    Fail(i64),
 }
 
 impl Ending {
     fn at(self) -> i64 {
         match self {
-            Ending::Close(o) | Ending::Cancel(o) | Ending::Break(o) => o,
+            Ending::Close(o) | Ending::Cancel(o) | Ending::Break(o) | Ending::Fail(o) => o,
         }
     }
 }
@@ -550,6 +562,11 @@ impl SimStream {
             return match self.ending {
                 Ending::Close(_) => Ok(None),
                 Ending::Break(_) => Err("the recorded attempt was interrupted here".into()),
+                Ending::Fail(_) => {
+                    // Once only: the runner fails on it and stops reading.
+                    self.ending = Ending::Close(self.ending.at());
+                    Ok(Some(b"data: {}\n\n".to_vec()))
+                }
                 Ending::Cancel(_) => {
                     // `notify_one` keeps the permit if the replay is not
                     // waiting yet; the stream stays open until cancelled.
@@ -631,6 +648,8 @@ pub fn ending(rec: &Recording) -> Ending {
     match rec.terminal.as_str() {
         "attempt.cancelled" => Ending::Cancel(at),
         "attempt.interrupted" | "running" => Ending::Break(at),
+        // A failure the chunks alone would settle came after `[DONE]`.
+        "attempt.failed" if decoded_end(&rec.chunks) == "attempt.settled" => Ending::Fail(at),
         _ => Ending::Close(at),
     }
 }
@@ -649,11 +668,14 @@ pub fn expected_terminal(
     let expected = match recorded {
         "attempt.cancelled" | "attempt.interrupted" => recorded,
         "running" => "attempt.interrupted",
+        // Failed after `[DONE]`: replayed as such (see `Ending::Fail`).
+        "attempt.failed" if decoded_end(&rec.chunks) == "attempt.settled" => recorded,
         _ => decoded_end(&rec.chunks),
     };
     let because = if expected == recorded {
         None
     } else if let Some(n) = cut {
+        // Only for a recording cut elsewhere (`--from` a cut file).
         Some(format!("--cut {n} kept only the first {n} chunks"))
     } else if recorded == "running" {
         Some("the recorded attempt had not ended".to_string())
@@ -914,13 +936,18 @@ pub fn main(args: &[String]) -> Result<i32, String> {
         }
     };
     let mut rec = rec;
+    let cut_note = cut.filter(|n| *n < rec.chunks.len()).map(|n| {
+        format!("--cut {n} kept only the first {n} chunks, so the stream breaks off there")
+    });
     if let Some(n) = cut {
-        rec.chunks.truncate(n);
-        // The stream closes right after the last kept chunk; a cancel that
-        // came later in the recording never happens.
-        rec.terminal_o = None;
-        if rec.terminal == "attempt.cancelled" {
-            rec.terminal = "attempt.settled".into();
+        // The cut recording is what it now is, a stream that breaks off
+        // right after its last kept chunk (so a saved cut replays on its
+        // own); a cancel or end that came later never happens.
+        if n < rec.chunks.len() {
+            rec.chunks.truncate(n);
+            rec.terminal = "attempt.interrupted".into();
+            rec.terminal_o = None;
+            rec.provider_id = None;
         }
     }
     if let Err(e) = check(&rec) {
@@ -937,6 +964,9 @@ pub fn main(args: &[String]) -> Result<i32, String> {
     check_speed(&rec, speed)?;
     if let Some(p) = &save {
         save_recording(p, &rec)?;
+    }
+    if let Some(note) = &cut_note {
+        println!("{note}");
     }
     println!(
         "replaying turn {} attempt {} of session {} at {}x, offline (recorded span {} ms)...",

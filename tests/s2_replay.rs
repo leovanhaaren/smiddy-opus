@@ -220,9 +220,60 @@ fn truncated_recordings_end_interrupted_not_successful() {
     assert!(out.status.success(), "{text}");
     assert!(text.contains("end: attempt.interrupted"), "{text}");
     assert!(
-        text.contains("since --cut 6 kept only the first 6 chunks"),
+        text.contains("--cut 6 kept only the first 6 chunks"),
         "the deliberate cut is named: {text}"
     );
+
+    // A cut recording saved to a file replays on its own, the same way.
+    let dir = home.path.join("saved");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("cut.json");
+    let (out, text) = replay(
+        &home,
+        &[
+            "--speed",
+            "10",
+            "--cut",
+            "6",
+            "--save",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{text}");
+    let (out, text) = replay(&home, &["--speed", "10", "--from", file.to_str().unwrap()]);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("end: attempt.interrupted (recorded attempt.interrupted"),
+        "{text}"
+    );
+
+    // A completed turn whose end event is missing is a gap, not a reply
+    // that is still running.
+    let gap = Home::with_fixture(&fixture);
+    run_turns(&gap, &["whole #words=4 #delay=0"]);
+    let conn = rusqlite::Connection::open(gap.db()).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER events_no_delete;
+         DELETE FROM events WHERE kind = 'attempt.settled';",
+    )
+    .unwrap();
+    drop(conn);
+    let (out, text) = replay(&gap, &["--speed", "10"]);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("its end is not recorded"), "{text}");
+
+    // A failure after [DONE] (the provider sent more data): recorded as
+    // failed, and replayed as failing the same way.
+    let late = Home::with_fixture(&fixture);
+    run_turns(&late, &["late #words=4 #delay=0 #afterdone"]);
+    assert!(late.kinds().iter().any(|k| k == "attempt.failed"));
+    let (out, text) = replay(&late, &["--speed", "10"]);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("end: attempt.failed (recorded attempt.failed, expected attempt.failed)"),
+        "{text}"
+    );
+    assert!(text.contains("chunk order: same"), "{text}");
 
     // A stream truncated on the wire, recorded as failed.
     let home = Home::with_fixture(&fixture);

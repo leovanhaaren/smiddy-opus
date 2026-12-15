@@ -12,6 +12,7 @@
 //! `#status=CODE`, `#hang` (stop sending after the first words),
 //! `#truncate` (close before `[DONE]`), `#nousage` (omit usage),
 //! `#linger` (keep the connection open after `[DONE]`),
+//! `#afterdone` (send one more data frame after `[DONE]`),
 //! `#autherror` (HTTP 200, then an in-stream error echoing the bearer token),
 //! `#big=BYTES` (one text delta of that many bytes),
 //! `#groups=A.B.C` with `#gap=MS`: send the words in bursts of A, B, C
@@ -402,6 +403,11 @@ fn serve(
     out.write_all(frame(empty, json!("stop"), usage).as_bytes())?;
     out.write_all(b"data: [DONE]\n\n")?;
     out.flush()?;
+    if directive(&user, "afterdone").is_some() {
+        std::thread::sleep(Duration::from_millis(30));
+        out.write_all(b"data: {\"late\": true}\n\n")?;
+        out.flush()?;
+    }
     if directive(&user, "linger").is_some() {
         // A provider that never closes after the terminal marker.
         while !stop.load(Ordering::SeqCst) {

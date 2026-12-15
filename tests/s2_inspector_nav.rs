@@ -839,6 +839,61 @@ fn urgent_notices_win_over_key_hints_at_80_columns() {
 }
 
 #[test]
+fn a_trace_error_never_hides_a_pending_quit_confirmation() {
+    let events = history();
+    let mut app = app_with(&events);
+    let Action::Fetch { turn, token, .. } = app.key(ctrl('o')) else {
+        panic!()
+    };
+    app.confirming_quit = true;
+    app.notify(
+        "Your draft is not sent. Ctrl+Q again quits.",
+        smiddy::client::app::NoticeKind::Sticky,
+    );
+    // The trace fails while the warning is pending.
+    app.trace_error(turn, token, "storage");
+    let footer = screen(&app, 80, 24).lines().nth(23).unwrap().to_string();
+    assert!(footer.contains("Ctrl+Q again quits."), "{footer}");
+    // A passing notice never cuts the daemon's cancel instruction.
+    app.confirming_quit = false;
+    app.notice = None;
+    app.link = Link::Stopping { running: 1 };
+    app.notify(
+        "Cannot load the trace: a long reason that fills the footer",
+        smiddy::client::app::NoticeKind::Transient,
+    );
+    let footer = screen(&app, 80, 24).lines().nth(23).unwrap().to_string();
+    assert!(footer.contains("Ctrl+C to cancel"), "{footer}");
+}
+
+#[test]
+fn a_long_chunk_says_it_continues_below_the_pane() {
+    let mut events = history();
+    let long: String = (0..40).map(|i| format!("row {i}\n")).collect();
+    events.push(ev(
+        10,
+        "stream.frame",
+        2,
+        Some(1),
+        Some(8),
+        json!({"chunks": [{"o": 8, "k": "reasoning", "t": long}]}),
+    ));
+    let mut app = app_with(&events);
+    press(&mut app, ctrl('o'), &events);
+    assert_eq!(cursor(&app), Key::Chunk(10, 0));
+    // The selection pane is short: it says there is more and how to see it.
+    let s = screen(&app, 80, 24);
+    assert!(s.contains("more lines (Enter expands)"), "{s}");
+    // Expanded, it says how to scroll; at the end, nothing is hidden.
+    press(&mut app, key(KeyCode::Enter), &events);
+    let s = screen(&app, 80, 24);
+    assert!(s.contains("more lines (↓ scrolls)"), "{s}");
+    press(&mut app, key(KeyCode::End), &events);
+    let s = screen(&app, 80, 24);
+    assert!(!s.contains("more lines") && s.contains("row 39"), "{s}");
+}
+
+#[test]
 fn end_then_up_before_a_draw_moves_from_the_end() {
     let mut events = history();
     let long: String = (0..200).map(|i| format!("row {i}\n")).collect();
@@ -946,7 +1001,11 @@ fn control_bytes_in_a_text_chunk_are_escaped_in_the_conversation_too() {
             assert!(!s.contains(c), "raw {c:?} on screen:\n{s}");
         }
     }
-    assert!(convo.contains("Part onebad"), "{convo}");
+    // Every control shown escaped, in full, in the conversation before and
+    // after the Inspector (ratatui would otherwise drop them silently).
+    let shown = "Part onebad\\u{1b}[2J\\u{7}\\u{7f}\\u{9b}31m\\u{d}end";
+    assert!(convo.contains(shown), "{convo}");
+    assert!(back.contains(shown), "{back}");
     assert!(tree.contains("bad\\u{1b}[2J"), "{tree}");
 }
 
@@ -965,21 +1024,52 @@ fn prepended_turns_move_the_view_for_keys_before_the_next_draw() {
         cut_bytes: 0,
         cut_attempts: 0,
     };
-    let mut app = app_with(&[]);
-    app.apply_snapshot(100, (20..=24).map(summary).collect());
-    screen(&app, 60, 12);
-    app.key(key(KeyCode::PageUp));
-    screen(&app, 60, 12);
-    let shown = screen(&app, 60, 12);
-    // Earlier turns arrive, then PageUp and Ctrl+O before any draw.
-    app.prepend_turns(20, (1..20).map(summary).collect());
-    app.key(key(KeyCode::PageUp));
-    let a = app.key(ctrl('o'));
-    let Action::Fetch { turn, .. } = a else {
-        panic!("{a:?}")
+    // Ctrl+O's turn after: `start` newest turns, PageUp, earlier turns
+    // prepended, PageUp, Ctrl+O - with or without a draw after the prepend.
+    let opened = |start: std::ops::RangeInclusive<i64>, redraw: bool| {
+        let first = *start.start();
+        let mut app = app_with(&[]);
+        app.apply_snapshot(100, start.map(summary).collect());
+        screen(&app, 60, 12);
+        app.key(key(KeyCode::PageUp));
+        screen(&app, 60, 12);
+        // A first page that does not fill the view: nothing to scroll yet.
+        app.prepend_turns(first, (1..first).map(summary).collect());
+        if redraw {
+            screen(&app, 60, 12);
+        }
+        app.key(key(KeyCode::PageUp));
+        match app.key(ctrl('o')) {
+            Action::Fetch { turn, .. } => turn,
+            a => panic!("{a:?}"),
+        }
     };
-    assert!(
-        turn >= 22,
-        "opened turn {turn}, near what was shown:\n{shown}"
-    );
+    // A full viewport before the prepend, and one only partly filled: the
+    // same turn opens as when the prepend was drawn first.
+    let short = |t: i64| TurnSummary {
+        reply: "ok".into(),
+        ..summary(t)
+    };
+    let opened_short = |redraw: bool| {
+        let mut app = app_with(&[]);
+        app.apply_snapshot(100, vec![short(24)]);
+        screen(&app, 60, 12);
+        app.prepend_turns(24, (1..24).map(summary).collect());
+        if redraw {
+            screen(&app, 60, 12);
+        }
+        app.key(key(KeyCode::PageUp));
+        match app.key(ctrl('o')) {
+            Action::Fetch { turn, .. } => turn,
+            a => panic!("{a:?}"),
+        }
+    };
+    let reference = opened_short(true);
+    assert!(reference < 24, "scrolled back: {reference}");
+    assert_eq!(opened_short(false), reference, "a part-filled view");
+    for start in [20..=24, 24..=24] {
+        let reference = opened(start.clone(), true);
+        assert_eq!(opened(start.clone(), false), reference, "{start:?}");
+    }
+    assert!(opened(20..=24, true) < 24, "scrolled back");
 }

@@ -79,7 +79,11 @@ fn snapshots_at_controlled_frame_boundaries_rebuild_the_transcript_exactly() {
         let snap = sc.call(json!({"type": "snapshot", "session": s}));
         assert_eq!(snap["type"], "snapshot", "{snap}");
         assert!(!snap.to_string().contains("stream.frame"), "summaries only");
-        snapshots.push((snap, committed(&home, &s)));
+        // An all-events watch after this snapshot's H, opened mid-stream
+        // on the same connection, as the client does.
+        let h = snap["high_water"].as_i64().unwrap();
+        let id = sc.send(json!({"type": "watch", "session": s, "after": h}));
+        snapshots.push((snap, committed(&home, &s), sc, id));
         std::fs::remove_file(gate.join("frame.reached")).unwrap();
         std::fs::write(gate.join("frame.release"), b"").unwrap();
     }
@@ -89,7 +93,7 @@ fn snapshots_at_controlled_frame_boundaries_rebuild_the_transcript_exactly() {
     let all = committed(&home, &s);
 
     let mut partials = 0;
-    for (snap, log) in snapshots {
+    for (snap, log, mut sc, id) in snapshots {
         let h = snap["high_water"].as_i64().unwrap();
         let turns: Vec<TurnSummary> = serde_json::from_value(snap["turns"].clone()).unwrap();
         // Consistent with H: what the log held up to H, exactly.
@@ -107,11 +111,33 @@ fn snapshots_at_controlled_frame_boundaries_rebuild_the_transcript_exactly() {
         if !turns[1].reply.is_empty() && turns[1].status == "running" {
             partials += 1;
         }
-        // The suffix after H completes it.
+        // What the watch delivered: exactly the committed suffix after H,
+        // in order, and with it the transcript is complete.
+        let want: Vec<i64> = all
+            .iter()
+            .map(|e| e["seq"].as_i64().unwrap())
+            .filter(|q| *q > h)
+            .collect();
+        let mut got: Vec<Value> = Vec::new();
+        let deadline = Instant::now() + T;
+        while got.len() < want.len() {
+            assert!(
+                Instant::now() < deadline,
+                "watch after {h}: {} of {}",
+                got.len(),
+                want.len()
+            );
+            let r = sc.read();
+            if r["re"] == json!(id) && r["type"] == "event" {
+                got.push(r["event"].clone());
+            }
+        }
+        let got_seqs: Vec<i64> = got.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(got_seqs, want, "the watch after H={h}");
         let mut app = App::new();
         app.session = Some(s.clone());
         app.apply_snapshot(h, turns);
-        for e in all.iter().filter(|e| e["seq"].as_i64().unwrap() > h) {
+        for e in &got {
             app.apply(&to_event(e));
         }
         assert_eq!(app.turns[0].reply, reply_in_log(&all, 1));
@@ -809,4 +835,116 @@ fn the_client_watches_from_the_snapshot_high_water_and_resumes_paging_after_a_re
         assert!(Instant::now() < deadline, "turn 1 never arrived");
     }
     assert!(pty.quit().success());
+}
+
+#[test]
+fn a_page_answered_on_a_replaced_connection_does_not_strand_paging() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let gate = gate_dir(&home);
+    {
+        let _d = hooked_daemon(&home, &format!("gate={}", gate.display()));
+        let mut c = Client::connect(&home);
+        let s = c.open();
+        for i in 0..3 {
+            c.submit(&format!("c{i}"), &s, &format!("big{i} #big=1200000"));
+            c.watch_until(&s, 0, Duration::from_secs(60), |e| {
+                is_terminal(e) && e["turn"] == i + 1
+            });
+            c = Client::connect(&home);
+        }
+    }
+    // The client's first watch scan fails (its watch ends, its connection
+    // stays open) while its first request for earlier turns is held. It
+    // reconnects; then the held answer arrives on the replaced connection.
+    for n in [1, 2] {
+        std::fs::write(gate.join(format!("snapshot_before_{n}.hold")), b"").unwrap();
+    }
+    let hooks = format!("log_requests,watch_error_at=1,gate={}", gate.display());
+    let _d = hooked_daemon(&home, &hooks);
+    let mut pty = Pty::spawn(home.command(), 24, 100);
+    // Both requests for earlier turns wait: the first connection's, then
+    // the reconnected one's.
+    wait_file(&gate.join("snapshot_before_1.reached"));
+    wait_file(&gate.join("snapshot_before_2.reached"));
+    // The old connection's answer comes first and is handled before the
+    // new connection's request goes through.
+    std::fs::write(gate.join("snapshot_before_1.release"), b"").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(gate.join("snapshot_before_2.release"), b"").unwrap();
+    // Every page arrives: turn 1, only reachable by paging, is listed.
+    pty.type_text("\x0f");
+    pty.wait_for("Inspector", T);
+    let deadline = Instant::now() + T;
+    loop {
+        pty.type_text("\x1b[H");
+        std::thread::sleep(Duration::from_millis(50));
+        if pty.contents().contains("turn 1  done  \"big0 ") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "turn 1 never arrived: {:?}",
+            requests_logged(&home)
+        );
+    }
+    // The next page was asked for once, on the connection that replaced
+    // the one whose watch ended, never on the replaced one.
+    let log = std::fs::read_to_string(home.path.join("dlog")).unwrap();
+    let conn_of = |req: &str| -> Vec<String> {
+        log.lines()
+            .filter_map(|l| l.strip_prefix("conn "))
+            .filter_map(|l| l.split_once(" request "))
+            .filter(|(_, r)| *r == req)
+            .map(|(n, _)| n.to_string())
+            .collect()
+    };
+    let opens = conn_of("open");
+    assert_eq!(opens.len(), 2, "{log}");
+    assert_eq!(
+        conn_of("snapshot before 2"),
+        vec![opens[1].clone()],
+        "{log}"
+    );
+    assert!(pty.quit().success());
+}
+
+#[test]
+fn a_client_that_reads_no_answers_and_half_closes_is_released() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let gate = gate_dir(&home);
+    let _d = hooked_daemon(
+        &home,
+        &format!("slow_client_ms=300,gate={}", gate.display()),
+    );
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("c0", &s, "big #words=4 #big=1000000 #delay=0");
+    home.wait_for_kind("attempt.settled", 1, T);
+    // No watch: only answers. Each snapshot answer is about 1 MB, so the
+    // socket and the queue fill while this client reads nothing.
+    let mut slow = UnixStream::connect(home.socket()).unwrap();
+    writeln!(
+        slow,
+        "{}",
+        json!({"id": 1, "type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "t"})
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(gate.join("conn_closed.reached"));
+    for i in 0..300 {
+        let req = json!({"id": i + 2, "type": "snapshot", "session": s});
+        if writeln!(slow, "{req}").is_err() {
+            break;
+        }
+    }
+    let _ = slow.shutdown(std::net::Shutdown::Write);
+    // The daemon gives up on it: the connection task ends.
+    wait_file(&gate.join("conn_closed.reached"));
+    wait_log(&home, "stopped reading its answers");
+    assert_eq!(
+        Client::connect(&home).call(json!({"type": "status"}))["type"],
+        "status"
+    );
+    drop(slow);
 }

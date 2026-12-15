@@ -303,12 +303,16 @@ impl App {
         // Everything measured in rows from the top moves down with what was
         // added above: the anchor and the last drawn viewport, which keys
         // pressed before the next draw (PageUp, Ctrl+O) start from.
-        let added = self.rows_with_owners().0.len().saturating_sub(rows_before);
+        // The viewport is recomputed as the next draw would compute it.
+        let rows_now = self.rows_with_owners().0.len();
+        let added = rows_now.saturating_sub(rows_before);
         if let Some(a) = self.anchor {
             self.anchor = Some(a + added);
         }
-        let (top, height, bottom) = self.view.get();
-        self.view.set((top + added, height, bottom + added));
+        let (_, height, _) = self.view.get();
+        let bottom = rows_now.saturating_sub(height);
+        let top = self.anchor.map_or(bottom, |a| a.min(bottom));
+        self.view.set((top, height, bottom));
         self.sync_heads();
     }
     fn heads(&self) -> Vec<TurnHead> {
@@ -400,6 +404,11 @@ impl App {
     }
 
     pub fn notify(&mut self, text: impl Into<String>, kind: NoticeKind) {
+        // A pending quit confirmation must stay readable until answered:
+        // the next Ctrl+Q acts on what it says.
+        if self.confirming_quit && kind == NoticeKind::Transient {
+            return;
+        }
         self.notice = Some((text.into(), kind));
     }
 
@@ -856,11 +865,19 @@ impl App {
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
         if let Some(ins) = &self.inspector {
+            // A daemon going away comes before a passing notice, so its
+            // instruction (how to cancel) is never the part cut off.
+            let connected = matches!(self.link, Link::Connected { .. });
             let mut parts: Vec<String> = Vec::new();
+            if !connected {
+                parts.push(self.status_text());
+            }
             if let Some((n, _)) = &self.notice {
                 parts.push(n.clone());
             }
-            parts.push(self.status_text());
+            if connected {
+                parts.push(self.status_text());
+            }
             let urgent = self.confirming_quit
                 || matches!(&self.notice, Some((_, NoticeKind::Sticky)))
                 || !matches!(self.link, Link::Connected { .. });

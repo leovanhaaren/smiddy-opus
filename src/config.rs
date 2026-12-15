@@ -128,8 +128,7 @@ impl Config {
     pub fn active(&self) -> Result<&ProviderProfile, String> {
         self.providers.get(&self.provider).ok_or_else(|| {
             // The name is the user's own text: shown escaped and cut short.
-            let name = crate::client::inspector::escape_inline(&self.provider);
-            let name = crate::client::inspector::truncate(&name, 80);
+            let name = crate::client::inspector::quote(&self.provider, 80);
             format!("config.json selects provider \"{name}\" but defines no such profile")
         })
     }

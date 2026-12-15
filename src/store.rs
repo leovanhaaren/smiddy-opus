@@ -230,13 +230,7 @@ fn check_schema(conn: &Connection) -> Result<(), String> {
             None if empty => Ok(()),
             other => {
                 let what = match other {
-                    Some(v) => format!(
-                        "schema version {}",
-                        crate::client::inspector::truncate(
-                            &crate::client::inspector::escape_inline(v),
-                            40
-                        )
-                    ),
+                    Some(v) => format!("schema version {}", crate::client::inspector::quote(v, 40)),
                     None => "an unrecognised layout".into(),
                 };
                 Err(format!(
@@ -454,7 +448,7 @@ impl Store {
         if !self.faulted.swap(true, Ordering::SeqCst) {
             // The reason can quote recorded text (a pinned config, a
             // provider error): never write it raw to a terminal.
-            let why = crate::client::inspector::escape_inline(why);
+            let why = crate::client::inspector::quote(why, 2048);
             crate::ids::log_line(&format!(
                 "storage fault: {why}; new admissions are refused until restart"
             ));
@@ -1279,9 +1273,12 @@ mod tests {
         let _cleanup = Cleanup(path.clone());
         let store_path = path.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Pairs committed so far, published by the writer after each commit.
+        let committed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guard = StopOnDrop(stop.clone());
         let writer = {
             let stop = stop.clone();
+            let committed = committed.clone();
             std::thread::spawn(move || {
                 // The writer stops itself too, if it is the one that fails.
                 let _guard = StopOnDrop(stop.clone());
@@ -1308,6 +1305,7 @@ mod tests {
                             })
                             .await
                             .unwrap();
+                        committed.store(n, Ordering::SeqCst);
                         if n % 2 == 0 {
                             store
                                 .read(|c| {
@@ -1323,11 +1321,25 @@ mod tests {
                 })
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Start copying once the writer has committed (readiness, not a
+        // fixed sleep); bounded, since the writer is.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while committed.load(Ordering::SeqCst) < 5 {
+            assert!(!writer.is_finished(), "the writer stopped before writing");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the writer never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut copies = 0;
+        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..ROUNDS {
             if writer.is_finished() {
                 break;
             }
+            // Everything committed before the copy started must be in it.
+            let floor = committed.load(Ordering::SeqCst);
             let keys: Vec<String> = read_copy(&path, |c| {
                 let mut s = c
                     .prepare("SELECT key FROM meta WHERE key LIKE 'k%'")
@@ -1357,9 +1369,19 @@ mod tests {
                 "a gap in {} pairs",
                 firsts.len()
             );
+            assert!(
+                firsts.len() as u64 >= floor,
+                "a stale copy: {} < {floor}",
+                firsts.len()
+            );
+            copies += 1;
+            seen.insert(firsts.len());
         }
         drop(guard);
         let pairs = writer.join().unwrap();
+        // Copies were taken while the writer wrote, at several commit points.
+        assert!(copies >= 10, "only {copies} copies while writing");
+        assert!(seen.len() >= 5, "copies at {} commit points", seen.len());
         assert!(pairs > 10, "the writer kept writing: {pairs}");
     }
 

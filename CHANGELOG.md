@@ -15,7 +15,8 @@ You can now try:
 - Run `smiddy stop`, start `smiddy` again and find the same chunk at the same address with the same time.
 - Run `smiddy replay` to replay the latest turn offline through the runner with a simulated provider, at its original timing or `--speed 10`.
   It checks the request digest, the chunk order and the end state; `--cut N` rehearses a stream that breaks off, which ends interrupted.
-  A recorded cancel or interruption replays as one at the same time, after every recorded chunk; a recorded end the chunks cannot produce is refused.
+  A recorded cancel or interruption replays as one at the same time, after every recorded chunk (an attempt interrupted by a crash has no recorded end time, so it ends after its last chunk); a failure after `[DONE]` fails again; a failure whose cause was not recorded replays as breaking off, and says so; a recorded end the chunks cannot produce is refused.
+  `--cut N` makes the recording one that breaks off after N chunks, also when saved.
   `--save FILE` writes the recording to a new file and `--from FILE` replays one.
   Replay reads the event log through a consistent SQLite snapshot, so it works while the daemon runs.
 

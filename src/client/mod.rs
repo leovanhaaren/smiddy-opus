@@ -788,6 +788,11 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
             before,
             result,
         } => {
+            // An answer from a connection that has since been replaced is
+            // stale: the current connection asks again itself.
+            if !cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
+                return;
+            }
             let Some(before) = before else {
                 // The newest page: the transcript starts here and the watch
                 // continues after its H; earlier pages follow.

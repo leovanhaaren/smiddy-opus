@@ -1068,11 +1068,22 @@ impl Inspector {
         self.scroll_max.set(m);
         self.set_scroll(view, |s| s.min(max));
         let top = self.scroll.get()[Self::scroll_slot(view)];
-        let shown: Vec<Line> = rows
-            .into_iter()
-            .skip(top)
-            .take(area.height as usize)
-            .collect();
+        let height = area.height as usize;
+        let below = rows.len().saturating_sub(top + height);
+        let mut shown: Vec<Line> = rows.into_iter().skip(top).take(height).collect();
+        // More below than fits: the last row says so, never a silent cut.
+        if below > 0 && height > 1 {
+            shown.pop();
+            let how = if view == Focus::Tree || self.focus() == Focus::Tree {
+                "Enter expands"
+            } else {
+                "↓ scrolls"
+            };
+            shown.push(Line::styled(
+                format!("… {} more lines ({how})", below + 1),
+                Style::default().add_modifier(Modifier::DIM),
+            ));
+        }
         f.render_widget(Paragraph::new(shown), area);
     }
 
@@ -1229,18 +1240,39 @@ fn quoted_preview(s: &str, max: usize) -> String {
     format!("\"{}\"", preview(s, max))
 }
 
+/// At most `max` display columns of `s`, with `…` when cut. Linear: the
+/// width is added up once, character by character.
 pub fn truncate(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }
     let mut out = String::new();
+    let mut w = 0;
     for c in s.chars() {
-        if out.width() + c.to_string().width() + 1 > max {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if w + cw + 1 > max {
             break;
         }
+        w += cw;
         out.push(c);
     }
     out.push('…');
+    out
+}
+
+/// Recorded or user text quoted in a diagnostic: bounded to `max`
+/// characters before anything else (so zero-width characters cannot make
+/// it long, nor measuring it slow), then escaped, then cut to `max`
+/// columns.
+pub fn quote(s: &str, max: usize) -> String {
+    let mut end = s.len();
+    if let Some((i, _)) = s.char_indices().nth(max) {
+        end = i;
+    }
+    let mut out = truncate(&escape_inline(&s[..end]), max);
+    if end < s.len() && !out.ends_with('…') {
+        out.push('…');
+    }
     out
 }
 
@@ -1256,4 +1288,32 @@ pub fn clock(ms: i64) -> String {
         day % 60,
         milli
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_text_is_bounded_by_characters_and_escaped() {
+        // Zero-width characters have no display width: only a character
+        // bound keeps them from passing through in full.
+        let zw = "a".to_string() + &"\u{200b}".repeat(100_000);
+        let q = quote(&zw, 40);
+        assert!(q.chars().count() <= 41, "{}", q.chars().count());
+        assert!(q.ends_with('…'));
+        let q = quote("\u{1b}]0;x\u{7}", 40);
+        assert!(!q.contains('\u{1b}') && q.contains("\\u{1b}"), "{q:?}");
+        assert_eq!(quote("short", 40), "short");
+        // Long wide input: measured once per character, not per prefix.
+        let wide = "界".repeat(200_000);
+        let t = std::time::Instant::now();
+        let cut = truncate(&wide, 100_000);
+        assert!(cut.width() <= 100_000);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+    }
 }
