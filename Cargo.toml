@@ -30,6 +30,10 @@ path = "bench/startup.rs"
 name = "batching_bench"
 path = "bench/batching.rs"
 
+[[example]]
+name = "capacity_bench"
+path = "bench/capacity.rs"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
