@@ -287,6 +287,10 @@ impl Workspace {
 
     /// Draw over `area`. `current` is the session the conversation shows;
     /// `status` goes in the footer.
+    /// Draw over `area`. `current` is the session the conversation shows,
+    /// `drafts` the sessions with unsent text in this client; `status` goes
+    /// in the footer, before the key hints when `urgent`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         f: &mut Frame,
@@ -294,6 +298,7 @@ impl Workspace {
         current: Option<&str>,
         drafts: &std::collections::HashSet<&str>,
         status: &str,
+        urgent: bool,
     ) {
         let [header, filter, body, footer] = Layout::vertical([
             Constraint::Length(1),
@@ -364,11 +369,14 @@ impl Workspace {
             (false, Pane::Detail) => "Enter open · ← list · Ctrl+N new · Esc list",
         };
         let width = footer.width as usize;
-        let hints = if hints.width() + 2 <= width {
-            hints
+        // An urgent status (a quit warning, a lost daemon) is never the part
+        // cut off: the hints give way to it.
+        let fits = if urgent {
+            status.width() + hints.width() + 2 <= width
         } else {
-            ""
+            hints.width() + 2 <= width
         };
+        let hints = if fits { hints } else { "" };
         let room = width.saturating_sub(hints.width() + 2);
         let status = truncate(status, room);
         let pad = width.saturating_sub(status.width() + hints.width());

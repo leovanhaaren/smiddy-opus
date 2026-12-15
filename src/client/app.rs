@@ -1211,12 +1211,16 @@ impl App {
                     drafts.insert(s);
                 }
             }
+            let urgent = self.confirming_quit
+                || matches!(&self.notice, Some((_, NoticeKind::Sticky)))
+                || !matches!(self.link, Link::Connected { .. });
             self.workspace.draw(
                 f,
                 area,
                 self.session.as_deref(),
                 &drafts,
                 &parts.join(" · "),
+                urgent,
             );
             return;
         }
@@ -1319,7 +1323,7 @@ impl App {
         let width = status.width as usize;
         // The Workspace key, where the line has room to spare for it.
         let with_p = format!("Ctrl+P sessions · {hints}");
-        let hints: &str = if !self.confirming_quit && width >= with_p.width() + 60 {
+        let hints: &str = if !self.confirming_quit && width >= with_p.width() + 40 {
             &with_p
         } else {
             hints

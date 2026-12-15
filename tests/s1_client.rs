@@ -370,9 +370,11 @@ fn a_busy_refusal_while_detaching_stops_the_detach_and_returns_the_prompt() {
     pty.wait_for("connected", T);
     pty.type_text("long #words=200 #delay=20\r");
     pty.wait_for("word2", T);
-    // Enter (refused: busy) then Ctrl+Q in one write.
+    // Enter (refused: busy) then Ctrl+Q in one write. Since S3 the client
+    // refuses Enter itself while it shows the reply running and keeps the
+    // draft, so Ctrl+Q warns about the unsent text instead of detaching.
     pty.type_text("second prompt\r\x11");
-    pty.wait_for("detaching stopped", T);
+    pty.wait_for("Unsent text is not kept. Ctrl+Q again quits.", T);
     std::thread::sleep(Duration::from_millis(300));
     assert!(
         pty.child.try_wait().unwrap().is_none(),
@@ -381,8 +383,7 @@ fn a_busy_refusal_while_detaching_stops_the_detach_and_returns_the_prompt() {
     let screen = pty.contents();
     let composer = screen.rsplit(" prompt \u{2500}").next().unwrap_or("");
     assert!(composer.contains("second prompt"), "{screen}");
-    pty.type_text("\x11");
-    pty.wait_for("Ctrl+Q again quits", T);
+    assert_eq!(fixture.requests().len(), 1, "the refused prompt was not sent");
     pty.type_text("\x11");
     assert!(pty.wait_exit(T).success());
 }

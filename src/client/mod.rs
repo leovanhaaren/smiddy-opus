@@ -629,8 +629,16 @@ impl Client {
         }
     }
 
-    /// Show another session, keeping this one's view.
+    /// Show another session, keeping this one's view. Not while a prompt
+    /// waits to be sent here: it would go to the session shown.
     fn switch(&mut self, app: &mut App, session: &str, inspect: bool) {
+        if app.queued.is_some() && app.session.as_deref() != Some(session) {
+            app.notify(
+                "A prompt is still waiting to be sent here; switch once it went out.",
+                NoticeKind::Transient,
+            );
+            return;
+        }
         app.switch_to(session);
         self.attach_shown(app);
         let action = if inspect {
