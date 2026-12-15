@@ -79,31 +79,29 @@ pub struct Pushed {
     pub error: Option<DecodeError>,
 }
 
-/// Describe a provider error without its message text: provider messages can
-/// echo request data, including the credential, so only a numeric code (or a
-/// short identifier made of safe characters) and a fixed category are kept.
+/// Describe a provider error with fixed text only. Provider messages and
+/// codes can echo request data, the credential included, so nothing the
+/// provider sent is kept verbatim: a code is recognised only as a three-digit
+/// HTTP status (numeric, or a string of exactly three digits) and otherwise
+/// dropped.
 fn provider_error_summary(err: &Value) -> String {
-    let code = match err.get("code") {
-        Some(Value::Number(n)) => Some(n.to_string()),
-        Some(Value::String(s))
-            if !s.is_empty()
-                && s.len() <= 32
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
-        {
-            Some(s.clone())
+    let status: Option<u16> = match err.get("code") {
+        Some(Value::Number(n)) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
+        Some(Value::String(s)) if s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().ok()
         }
         _ => None,
-    };
-    let kind = match code.as_deref() {
-        Some("401" | "403") => {
+    }
+    .filter(|n| (100..=599).contains(n));
+    let kind = match status {
+        Some(401 | 403) => {
             "the provider denied the request; check the credential reference in config.json"
         }
-        Some("402") => "the provider requires payment or credit",
-        Some("429") => "the provider is rate limiting requests",
+        Some(402) => "the provider requires payment or credit",
+        Some(429) => "the provider is rate limiting requests",
         _ => "the provider reported an error in the stream",
     };
-    match code {
+    match status {
         Some(c) => format!("{kind} (code {c})"),
         None => kind.to_string(),
     }
@@ -191,6 +189,10 @@ impl ChatDecoder {
             return Err(DecodeError::Provider(provider_error_summary(err)));
         }
         if let Some(id) = v.get("id").and_then(Value::as_str) {
+            // Recorded with the settled answer; keep it a short identifier.
+            if id.len() > 256 {
+                return Err(DecodeError::Malformed("response id too long".into()));
+            }
             match &self.provider_id {
                 None => self.provider_id = Some(id.to_string()),
                 Some(prev) if prev != id => {
@@ -480,12 +482,30 @@ mod tests {
         assert!(!m.contains("sk-"), "{m}");
         assert!(!m.contains("Bearer"), "{m}");
         assert!(m.contains("denied") && m.contains("401"), "{m}");
-        // A code that is not a plain identifier is dropped too.
-        let odd = serde_json::json!({"code": "Bearer sk-x", "message": "m"});
-        assert_eq!(
-            provider_error_summary(&odd),
-            "the provider reported an error in the stream"
-        );
+        // Codes that are not an HTTP status are dropped, credential-shaped
+        // identifiers included.
+        for code in [
+            serde_json::json!("Bearer sk-x"),
+            serde_json::json!("sk-fixture-echoed-key-1234"),
+            serde_json::json!("abc"),
+            serde_json::json!("invalid_api_key"),
+            serde_json::json!(99_999),
+        ] {
+            let e = serde_json::json!({"code": code, "message": "m"});
+            assert_eq!(
+                provider_error_summary(&e),
+                "the provider reported an error in the stream",
+                "{code}"
+            );
+        }
+        let e = serde_json::json!({"code": "429"});
+        assert!(provider_error_summary(&e).ends_with("(code 429)"));
+        // The fixture with the key in the code field.
+        let (_, result) = decode_all("error_code_echoes_key");
+        let Err(DecodeError::Provider(m)) = result else {
+            panic!("expected a provider error");
+        };
+        assert!(!m.contains("sk-"), "{m}");
     }
 
     #[test]
@@ -526,6 +546,19 @@ mod tests {
         assert!(d.push(b"data: {oops}\n\n").error.is_some());
         assert!(d.push(b"data: [DONE]\n\n").error.is_some());
         assert!(d.finish().is_err());
+    }
+
+    #[test]
+    fn an_overlong_response_id_fails() {
+        let mut d = ChatDecoder::new();
+        let frame = format!(
+            "data: {{\"id\":\"{}\",\"choices\":[]}}\n\n",
+            "x".repeat(300)
+        );
+        assert!(matches!(
+            d.push(frame.as_bytes()).error,
+            Some(DecodeError::Malformed(_))
+        ));
     }
 
     #[test]

@@ -136,8 +136,9 @@ pub struct App {
     /// Where the transcript view starts, in wrapped rows from the top, when
     /// the user scrolled away from the end; `None` follows the latest text.
     pub anchor: Option<usize>,
-    /// Rows the transcript area showed at the last draw.
-    view: std::cell::Cell<(usize, usize)>,
+    /// Top row, height and bottom-most top row of the transcript area at
+    /// the last draw.
+    view: std::cell::Cell<(usize, usize, usize)>,
 }
 
 impl Default for App {
@@ -233,7 +234,7 @@ impl App {
             notice: None,
             cursor_seq: 0,
             anchor: None,
-            view: std::cell::Cell::new((0, 0)),
+            view: std::cell::Cell::new((0, 0, 0)),
         }
     }
 
@@ -255,6 +256,40 @@ impl App {
             )
             .then_some(t.turn)
         })
+    }
+
+    /// Put a prompt back into the composer ahead of whatever was typed since.
+    pub fn give_back(&mut self, text: String) {
+        if self.composer.text.is_empty() {
+            self.composer.set(text);
+        } else {
+            let joined = format!("{text}\n{}", self.composer.text);
+            self.composer.set(joined);
+        }
+    }
+
+    /// Restore saved drafts into the composer. Text typed before they
+    /// arrived is kept after them, on its own line; nothing is sent.
+    pub fn restore_drafts(&mut self, saved: Vec<String>) {
+        let n = saved.len();
+        let mut parts = saved;
+        if !self.composer.text.is_empty() {
+            parts.push(std::mem::take(&mut self.composer.text));
+        }
+        self.composer.set(parts.join("\n"));
+        let what = if n == 1 {
+            "Restored your unsent draft.".to_string()
+        } else {
+            format!("Restored {n} unsent drafts, oldest first.")
+        };
+        self.notify(what, NoticeKind::Transient);
+    }
+
+    /// Drop a sticky notice once the thing it asked for happened.
+    pub fn clear_sticky(&mut self) {
+        if matches!(self.notice, Some((_, NoticeKind::Sticky))) {
+            self.notice = None;
+        }
     }
 
     /// Insert pasted text verbatim; a newline inside a paste never sends.
@@ -354,17 +389,17 @@ impl App {
                 Action::None
             }
             KeyCode::PageUp => {
-                let (top, height) = self.view.get();
+                let (top, height, _) = self.view.get();
                 let step = height.saturating_sub(2).max(1);
                 self.anchor = Some(top.saturating_sub(step));
                 Action::None
             }
             KeyCode::PageDown => {
                 if let Some(a) = self.anchor {
-                    let (_, height) = self.view.get();
+                    let (_, height, bottom) = self.view.get();
                     let step = height.saturating_sub(2).max(1);
-                    // draw() returns to following once the end is visible.
-                    self.anchor = Some(a + step);
+                    // Reaching the end resumes following the latest text.
+                    self.anchor = (a + step < bottom).then_some(a + step);
                 }
                 Action::None
             }
@@ -376,12 +411,22 @@ impl App {
                 if self.composer.text.trim().is_empty() {
                     return Action::None;
                 }
-                if matches!(self.link, Link::Stopping { .. } | Link::Stopped) {
-                    self.notify(
-                        "The daemon is stopping; your draft is kept. Run smiddy again once it stopped.",
-                        NoticeKind::Transient,
-                    );
-                    return Action::None;
+                match self.link {
+                    Link::Stopping { .. } => {
+                        self.notify(
+                            "The daemon is stopping, so nothing new is sent; your draft is kept.",
+                            NoticeKind::Transient,
+                        );
+                        return Action::None;
+                    }
+                    Link::Stopped => {
+                        self.notify(
+                            "Your draft is kept; quit with Ctrl+Q and run smiddy again to send it.",
+                            NoticeKind::Transient,
+                        );
+                        return Action::None;
+                    }
+                    _ => {}
                 }
                 if self.queued.is_some() {
                     self.notify(
@@ -566,23 +611,32 @@ impl App {
         let rows = wrap_lines(self.transcript(), main.width.max(1) as usize);
         let height = main.height as usize;
         let bottom = rows.len().saturating_sub(height);
+        // While anchored the view stays put, also when the transcript has
+        // not grown past the anchor yet; only PageDown resumes following.
         let top = match self.anchor {
-            Some(a) if a < bottom => a,
-            _ => bottom,
+            Some(a) => a.min(bottom),
+            None => bottom,
         };
-        self.view.set((top, height));
+        self.view.set((top, height, bottom));
         let visible: Vec<Line> = rows.into_iter().skip(top).take(height).collect();
         f.render_widget(Paragraph::new(visible), main);
 
-        let mut status_line = self.status_text();
-        if top < bottom {
-            status_line = format!("scrolled up · PageDown returns · {status_line}");
-        }
+        // Status parts, most important first: the notice, the scroll state,
+        // then the connection. Lower parts are dropped whole when the line
+        // is too narrow; only the first part is ever cut, at a word.
+        let mut parts: Vec<String> = Vec::new();
         if let Some((n, _)) = &self.notice {
-            status_line = format!("{n} · {status_line}");
+            parts.push(n.clone());
         }
+        if self.anchor.is_some() {
+            parts.push("scrolled up · PageDown returns".into());
+        }
+        parts.push(self.status_text());
+        let stopped = matches!(self.link, Link::Stopping { .. } | Link::Stopped);
         let hints = if self.running() {
             "Ctrl+C cancel · Ctrl+Q detach"
+        } else if stopped {
+            "Ctrl+Q quit"
         } else if self.retryable().is_some() {
             "Enter send · Ctrl+R retry · Ctrl+Q detach"
         } else {
@@ -590,7 +644,7 @@ impl App {
         };
         let width = status.width as usize;
         let room = width.saturating_sub(hints.width() + 1);
-        let shown: String = truncate_width(&status_line, room);
+        let shown = fit_parts(&parts, room);
         let pad = width.saturating_sub(shown.width() + hints.width());
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -652,7 +706,53 @@ fn composer_layout(text: &str, width: usize) -> Vec<(String, usize, usize)> {
         col += w;
     }
     rows.push((row, row_start, text.len()));
+    // A cursor after a row that fills the width exactly sits on the next,
+    // empty row; give it one so the layout and the cursor agree.
+    let last = &rows[rows.len() - 1];
+    if last.2 == text.len() && last.0.width() >= width {
+        rows.push((String::new(), text.len(), text.len()));
+    }
     rows
+}
+
+/// Join status parts with " · " within `max` columns: whole parts are
+/// dropped from the end; the first part alone is cut at a word with "...".
+fn fit_parts(parts: &[String], max: usize) -> String {
+    let mut out = String::new();
+    for p in parts {
+        let joined = if out.is_empty() {
+            p.clone()
+        } else {
+            format!("{out} · {p}")
+        };
+        if joined.width() <= max {
+            out = joined;
+        } else if out.is_empty() {
+            return cut_at_word(p, max);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn cut_at_word(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let budget = max.saturating_sub(3);
+    let mut end = 0;
+    let mut w = 0;
+    for (i, c) in s.char_indices() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > budget {
+            break;
+        }
+        w += cw;
+        end = i + c.len_utf8();
+    }
+    let cut = s[..end].rfind(' ').filter(|i| *i > 0).unwrap_or(end);
+    format!("{}...", s[..cut].trim_end())
 }
 
 fn composer_rows(text: &str, width: usize) -> Vec<String> {
@@ -671,10 +771,7 @@ fn cursor_cell(c: &Composer, width: usize) -> (usize, usize) {
         // at a soft-wrap boundary that the next row starts at.
         if c.cursor >= *start && c.cursor <= *end && next_start != Some(c.cursor) {
             let col = sanitize(&c.text[*start..c.cursor]).width();
-            if col >= width.max(1) {
-                return (n + 1, 0);
-            }
-            return (n, col);
+            return (n, col.min(width.max(1) - 1));
         }
     }
     (layout.len().saturating_sub(1), 0)
@@ -704,20 +801,6 @@ fn push_text(lines: &mut Vec<Line<'static>>, label: &str, style: Style, text: &s
             lines.push(Line::raw(l.to_string()));
         }
     }
-}
-
-fn truncate_width(s: &str, max: usize) -> String {
-    let mut out = String::new();
-    let mut w = 0;
-    for c in s.chars() {
-        let cw = c.width().unwrap_or(0);
-        if w + cw > max {
-            break;
-        }
-        w += cw;
-        out.push(c);
-    }
-    out
 }
 
 /// Text from a frame event's chunks, for tests and tools.
@@ -967,6 +1050,119 @@ mod tests {
         assert!(render(&app, 100, 6).contains("daemon stopping, 1 running · Ctrl+C to cancel"));
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.composer.text, "later");
-        assert!(render(&app, 140, 6).contains("The daemon is stopping; your draft is kept"));
+        assert!(render(&app, 140, 6).contains("nothing new is sent; your draft is kept"));
+    }
+
+    #[test]
+    fn a_stopped_daemon_offers_no_send_and_one_state() {
+        let mut app = App::new();
+        app.link = Link::Stopped;
+        type_str(&mut app, "hello");
+        let screen = render(&app, 120, 6);
+        assert!(!screen.contains("Enter send"), "{screen}");
+        assert!(screen.contains("Ctrl+Q quit"), "{screen}");
+        assert!(screen.contains("daemon stopped"), "{screen}");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        let screen = render(&app, 200, 6);
+        assert!(screen.contains("daemon stopped"), "{screen}");
+        assert!(screen.contains("run smiddy again to send it"), "{screen}");
+        assert!(!screen.contains("stopping"), "{screen}");
+        assert_eq!(app.composer.text, "hello");
+    }
+
+    #[test]
+    fn narrow_status_drops_whole_parts_and_cuts_at_words() {
+        let mut app = App::new();
+        app.link = Link::Connected {
+            build: "0.1.0+abcdef123456".into(),
+            pid: 4242,
+        };
+        app.notify(
+            "a reply is still running in this session; wait for it or cancel it first",
+            NoticeKind::Transient,
+        );
+        let screen = render(&app, 80, 6);
+        let status = screen
+            .lines()
+            .find(|l| l.contains("Ctrl+Q"))
+            .unwrap()
+            .to_string();
+        // The connection part is dropped whole, not cut to "daemo".
+        assert!(!status.contains("daemo"), "{status}");
+        assert!(status.contains("..."), "{status}");
+        // The notice is cut between words.
+        let notice = status.split("...").next().unwrap();
+        assert!(
+            notice.ends_with(|c: char| c.is_alphanumeric() || c == ';'),
+            "{status}"
+        );
+        assert_eq!(fit_parts(&["ab cd".into(), "ef".into()], 7), "ab cd");
+        assert_eq!(cut_at_word("alpha beta gamma", 12), "alpha...");
+    }
+
+    #[test]
+    fn an_exact_width_composer_row_stays_visible() {
+        let mut app = App::new();
+        // 80 columns of text in an 80 column terminal: one full row.
+        type_str(&mut app, &"x".repeat(80));
+        let screen = render(&app, 80, 8);
+        assert!(screen.contains(&"x".repeat(80)), "{screen}");
+        let mut term = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let pos = term.get_cursor_position().unwrap();
+        assert!(pos.y < 8);
+        // Twice the width, and with the cursor moved back into the text.
+        type_str(&mut app, &"y".repeat(80));
+        assert!(render(&app, 80, 8).contains(&"y".repeat(80)));
+        app.key(key(KeyCode::Home));
+        assert!(render(&app, 80, 8).contains(&"x".repeat(80)));
+    }
+
+    #[test]
+    fn page_up_then_page_down_resumes_following() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.started", 1, 1, json!({})));
+        let mut seq = 3;
+        let mut push = |app: &mut App, from: usize, n: usize| {
+            for i in from..from + n {
+                app.apply(&ev(
+                    seq,
+                    "stream.frame",
+                    1,
+                    1,
+                    json!({"chunks": [{"k": "text", "t": format!("line{i}\n")}]}),
+                ));
+                seq += 1;
+            }
+        };
+        push(&mut app, 0, 60);
+        render(&app, 100, 12);
+        app.key(key(KeyCode::PageUp));
+        render(&app, 100, 12);
+        app.key(key(KeyCode::PageDown));
+        render(&app, 100, 12);
+        // Back at the end: new lines keep showing, many of them.
+        push(&mut app, 60, 40);
+        let screen = render(&app, 100, 12);
+        assert!(screen.contains("line99"), "{screen}");
+        assert!(!screen.contains("scrolled up"), "{screen}");
+    }
+
+    #[test]
+    fn saved_drafts_come_back_with_text_typed_meanwhile() {
+        let mut app = App::new();
+        type_str(&mut app, "new");
+        app.restore_drafts(vec!["older".into(), "old".into()]);
+        assert_eq!(app.composer.text, "older\nold\nnew");
+        assert!(render(&app, 120, 8).contains("Restored 2 unsent drafts"));
+    }
+
+    #[test]
+    fn a_sticky_notice_clears_once_its_prompt_is_admitted() {
+        let mut app = App::new();
+        app.notify("the daemon never received your prompt", NoticeKind::Sticky);
+        app.clear_sticky();
+        assert!(app.notice.is_none());
     }
 }

@@ -21,12 +21,19 @@ fn main() {
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
         println!("cargo:rerun-if-changed={dir}/HEAD");
         println!("cargo:rerun-if-changed={dir}/index");
-        // Branch refs live in the common dir (shared by worktrees); packed
-        // refs are covered by packed-refs.
+        // Branch refs live in the common dir (shared by worktrees). Watch
+        // the ref's directory, so a branch that moves from packed-refs to a
+        // loose ref is noticed too, and packed-refs itself.
         let common = git(&["rev-parse", "--git-common-dir"]).unwrap_or(dir.clone());
         if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {
-            if std::path::Path::new(&format!("{common}/{r}")).exists() {
-                println!("cargo:rerun-if-changed={common}/{r}");
+            let full = format!("{common}/{r}");
+            if let Some(parent) = std::path::Path::new(&full).parent() {
+                if parent.exists() {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
+            }
+            if std::path::Path::new(&full).exists() {
+                println!("cargo:rerun-if-changed={full}");
             }
         }
         if std::path::Path::new(&format!("{common}/packed-refs")).exists() {

@@ -75,6 +75,27 @@ fn no_ack_without_a_commit() {
 }
 
 #[test]
+fn an_admission_whose_commit_fails_is_never_acknowledged() {
+    // The admission's work succeeds; only the commit fails afterwards. A
+    // daemon that acknowledged before committing would answer "admitted".
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "fail_commit")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    let r = c.submit("cf-1", &s, "never acked #words=1");
+    assert_eq!(r["type"], "error", "{r}");
+    assert_eq!(r["code"], "storage");
+    assert!(!home.kinds().iter().any(|k| k == "turn.admitted"));
+    let conn = rusqlite::Connection::open(home.db()).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(fixture.requests().is_empty());
+}
+
+#[test]
 fn changed_input_under_the_same_id_conflicts() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
@@ -155,7 +176,7 @@ fn admission_survives_daemon_restart() {
     let s = c.open();
     let first = c.submit("cmd-r", &s, "hi #words=1");
     home.wait_for_kind("attempt.settled", 1, Duration::from_secs(10));
-    home.kill_daemon(libc::SIGKILL);
+    // SIGKILL through the held Child, then reap it.
     drop(d);
     let _d = home.start_daemon();
     let mut c = Client::connect(&home);

@@ -75,6 +75,16 @@ fn sentinel_key_from_env_never_leaves_the_daemon() {
     assert!(msg.contains("denied") && msg.contains("401"), "{msg}");
     // The text that came before the error is still recorded.
     assert!(frames_text(&home.events()).contains("Hel"));
+    // The key echoed as the error code instead of the message.
+    c.submit("k4", &s, "echo the key in the code #autherror=code");
+    let ev = c.watch_until(&s, 0, T, |e| {
+        e["kind"] == "attempt.failed" && e["turn"] == 4
+    });
+    let msg = ev.last().unwrap()["data"]["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!msg.contains(SENTINEL), "{msg}");
 
     // The key did reach the provider, as a bearer token.
     let reqs = fixture.requests();
@@ -95,16 +105,21 @@ fn sentinel_key_from_env_never_leaves_the_daemon() {
     assert!(files_contain(&home, "Invalid credentials").is_empty());
     assert!(stderr.exists());
 
-    // And still not after shutdown and checkpoint.
-    let _ = home.output_within(
-        {
-            let mut cmd = home.command();
-            cmd.arg("stop");
-            cmd
-        },
-        T,
-    );
-    std::thread::sleep(Duration::from_millis(300));
+    // And still not after shutdown and checkpoint: stop, then wait for
+    // this test's own daemon process to exit before scanning again.
+    let pid = _d.pid();
+    let mut stop = home.command();
+    stop.arg("stop");
+    assert!(home.output_within(stop, T).status.success());
+    let mut d = _d;
+    let deadline = std::time::Instant::now() + T;
+    while d.0.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon {pid} did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(files_contain(&home, SENTINEL), Vec::<String>::new());
 }
 

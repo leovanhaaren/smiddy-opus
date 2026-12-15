@@ -87,6 +87,7 @@ fn frames_are_ordered_addressed_and_match_the_fixture() {
         }
         text_end = f["data"]["text_end"].as_u64().unwrap();
     }
+    assert_frame_spans(&mine);
 
     // The recorded pieces are exactly the fixture's, in order.
     let expected = smiddy::dev::reply_pieces(
@@ -154,7 +155,7 @@ fn frames_are_ordered_addressed_and_match_the_fixture() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(v, "1");
+    assert_eq!(v, smiddy::store::SCHEMA_VERSION.to_string());
 }
 
 #[test]
@@ -211,21 +212,30 @@ fn bursts_coalesce_first_delta_alone_and_stalls_flush_by_timer() {
             vec!["g8 ", "g9 ", "g10 ", "g11 ", "g12 "],
         ]
     );
-    // Timer-driven publication: each burst's frame is committed within the
-    // gap, well before the next burst's first chunk arrives.
+    // The 16 ms window: each burst frame closes no later than about 16 ms
+    // after its first chunk arrived (daemon clock; a small margin for
+    // scheduling), long before the 300 ms gap would close it.
     let burst_frames: Vec<&Value> = frames
         .iter()
         .filter(|f| text_chunks(f).iter().any(|t| t.starts_with('g')))
         .collect();
     assert_eq!(burst_frames.len(), 3);
-    for w in burst_frames.windows(2) {
-        let committed = w[0]["ts"].as_i64().unwrap();
-        let next_started = w[1]["ts"].as_i64().unwrap();
-        assert!(
-            next_started - committed >= 150,
-            "{committed} -> {next_started}"
-        );
+    for f in &burst_frames {
+        let first = chunks(f)[0]["o"].as_i64().unwrap();
+        let closed = f["data"]["closed_o"].as_i64().unwrap();
+        let held = closed - first;
+        // The first burst holds one delta and is a first-visible flush;
+        // the others close by timer.
+        assert!((0..=16 + 30).contains(&held), "frame held {held} ms: {f}");
     }
+    let timed: Vec<i64> = burst_frames[1..]
+        .iter()
+        .map(|f| f["data"]["closed_o"].as_i64().unwrap() - chunks(f)[0]["o"].as_i64().unwrap())
+        .collect();
+    assert!(
+        timed.iter().all(|h| *h >= 15),
+        "closed by the 16 ms timer: {timed:?}"
+    );
 }
 
 #[test]
@@ -283,11 +293,20 @@ fn the_writer_queue_is_bounded_and_applies_backpressure() {
             }));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+        // Enqueue, observed apart from completion: the queue is full.
+        assert_eq!(
+            store.queue_capacity(),
+            0,
+            "the queue holds exactly QUEUE jobs"
+        );
         let extra = {
             let store = store.clone();
             tokio::spawn(async move { store.write(|_| Ok(((), vec![]))).await })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
+        // The extra producer could not even enqueue: capacity is still zero
+        // and the job count stayed at the bound.
+        assert_eq!(store.queue_capacity(), 0);
         assert!(!extra.is_finished(), "a full queue makes the producer wait");
         release_tx.send(()).unwrap();
         blocker.await.unwrap().unwrap();
@@ -351,6 +370,7 @@ fn large_replies_split_at_64_kib() {
     .concat();
     assert!(expected.len() > 200_000);
     assert_eq!(frames_text(&events), expected);
+    assert_frame_spans(&events);
     assert!(frames.len() >= expected.len() / (64 * 1024));
 }
 
@@ -369,11 +389,41 @@ fn one_huge_delta_is_split_so_every_event_stays_readable() {
         assert!(e.to_string().len() < 128 * 1024, "event too large");
     }
     let text = frames_text(&watched);
-    assert_eq!(text.chars().count(), 5_242_880);
+    assert_eq!(text.len(), 5_242_880);
+    assert_frame_spans(&watched);
     // A fresh watch replays it all, so reattaching never gets stuck.
     let mut again = Client::connect(&home);
     let replay = again.watch_until(&s, 0, Duration::from_secs(60), is_terminal);
     assert_eq!(frames_text(&replay), text);
+}
+
+#[test]
+fn oversized_non_text_fields_never_produce_unreadable_events() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    // A 5 MiB keep-alive comment is split like text and the reply settles.
+    c.submit("bc", &s, "comment #bigcomment=5242880");
+    let ev = c.watch_until(&s, 0, Duration::from_secs(60), is_terminal);
+    assert_eq!(ev.last().unwrap()["kind"], "attempt.settled");
+    // A huge usage record fails the attempt instead of being recorded.
+    c.submit("bu", &s, "usage #bigusage=1048576");
+    let ev = c.watch_until(&s, 0, Duration::from_secs(60), |e| {
+        is_terminal(e) && e["turn"] == 2
+    });
+    let last = ev.last().unwrap();
+    assert_eq!(last["kind"], "attempt.failed");
+    assert!(last["data"]["error"].as_str().unwrap().contains("usage"));
+    // Every committed event replays to a fresh client within the limits.
+    let mut again = Client::connect(&home);
+    let replay = again.watch_until(&s, 0, Duration::from_secs(60), |e| {
+        is_terminal(e) && e["turn"] == 2
+    });
+    for e in &replay {
+        assert!(e.to_string().len() < 256 * 1024, "event too large");
+    }
 }
 
 #[test]

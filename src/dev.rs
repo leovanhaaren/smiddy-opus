@@ -275,16 +275,48 @@ fn serve(
     out.flush()?;
     if directive(&user, "autherror").is_some() {
         out.write_all(frame(json!({"content": "Hel"}), Value::Null, None).as_bytes())?;
-        let err =
-            json!({"error": {"code": 401, "message": format!("Invalid credentials: {bearer}")}});
+        // `#autherror=code` puts the token in the code field instead.
+        let token = bearer
+            .strip_prefix("Bearer ")
+            .unwrap_or(&bearer)
+            .to_string();
+        let err = if directive(&user, "autherror").as_deref() == Some("code") {
+            json!({"error": {"code": token, "message": "bad key"}})
+        } else {
+            json!({"error": {"code": 401, "message": format!("Invalid credentials: {bearer}")}})
+        };
         out.write_all(format!("data: {err}\n\ndata: [DONE]\n\n").as_bytes())?;
         out.flush()?;
         return Ok(());
     }
     if let Some(n) = directive(&user, "big").and_then(|v| v.parse::<usize>().ok()) {
-        let text: String = "\u{e9}xyz".chars().cycle().take(n).collect();
+        // Exactly n bytes, multi-byte characters included.
+        let mut text = String::with_capacity(n);
+        for c in "\u{e9}xyz".chars().cycle() {
+            if text.len() + c.len_utf8() > n {
+                break;
+            }
+            text.push(c);
+        }
+        while text.len() < n {
+            text.push('x');
+        }
         out.write_all(frame(json!({"content": text}), Value::Null, None).as_bytes())?;
         out.write_all(frame(json!({"content": ""}), json!("stop"), None).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if let Some(n) = directive(&user, "bigcomment").and_then(|v| v.parse::<usize>().ok()) {
+        out.write_all(format!(": {}\n\n", "c".repeat(n)).as_bytes())?;
+        out.write_all(frame(json!({"content": "after"}), json!("stop"), None).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if let Some(n) = directive(&user, "bigusage").and_then(|v| v.parse::<usize>().ok()) {
+        let usage = json!({"prompt_tokens": 1, "note": "u".repeat(n)});
+        out.write_all(frame(json!({"content": "x"}), json!("stop"), Some(usage)).as_bytes())?;
         out.write_all(b"data: [DONE]\n\n")?;
         out.flush()?;
         return Ok(());

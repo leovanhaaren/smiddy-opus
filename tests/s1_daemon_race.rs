@@ -167,7 +167,7 @@ fn stale_socket_is_replaced_after_lock_is_won() {
     let home = Home::new();
     let d = home.start_daemon();
     let first = home.verified_daemon_pid().unwrap();
-    home.kill_daemon(libc::SIGKILL);
+    // SIGKILL through the held Child, then reap it.
     drop(d);
     assert!(home.socket().exists(), "SIGKILL leaves the socket behind");
     assert_eq!(run(&home, &["status"]).status.code(), Some(3));
@@ -212,8 +212,17 @@ fn shutdown_removes_only_its_own_socket_and_pid_file() {
     let other = UnixListener::bind(home.socket()).unwrap();
     std::fs::remove_file(home.path.join("run/daemon.pid")).unwrap();
     std::fs::write(home.path.join("run/daemon.pid"), "12345\n").unwrap();
-    unsafe { libc::kill(d.0.id() as i32, libc::SIGTERM) };
-    let _ = d.0.wait();
+    // SIGTERM to our own Child; it must exit cleanly within the deadline.
+    unsafe { libc::kill(d.pid(), libc::SIGTERM) };
+    let deadline = Instant::now() + T;
+    let status = loop {
+        if let Some(s) = d.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "daemon did not stop on SIGTERM");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success(), "{status:?}");
     assert!(home.socket().exists(), "the other socket stays");
     assert_eq!(
         std::fs::read_to_string(home.path.join("run/daemon.pid")).unwrap(),
@@ -326,7 +335,7 @@ fn an_unresponsive_listener_times_out_instead_of_hanging() {
     }
     let pty = Pty::spawn(home.command(), 24, 120);
     pty.wait_for("does not answer", T);
-    assert!(home.verified_daemon_pid().is_none(), "no daemon started");
+    assert!(home.no_daemon(), "no daemon started");
     assert!(pty.quit().success());
     stop.store(true, Ordering::SeqCst);
 }
@@ -375,10 +384,7 @@ fn an_incompatible_daemon_is_refused_without_fallback() {
     // The TUI client also refuses and does not start its own daemon.
     let pty = Pty::spawn(home.command(), 24, 120);
     pty.wait_for("protocol 2", T);
-    assert!(
-        home.verified_daemon_pid().is_none(),
-        "no daemon was started"
-    );
+    assert!(home.no_daemon(), "no daemon was started");
     assert!(pty.quit().success());
     stop.store(true, Ordering::SeqCst);
     handle.join().unwrap();
@@ -404,8 +410,20 @@ fn daemon_creates_private_files_under_a_permissive_umask() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    private_dir(&home.path.join("logs"));
+    shell.stderr(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.path.join("logs/daemon.log"))
+            .unwrap(),
+    );
     let _d = home.spawn_daemon_with(shell);
     drop(cmd);
+    // The daemon's own umask, observed directly: independent of the
+    // explicit modes and chmods that also protect each file.
+    let log = std::fs::read_to_string(home.path.join("logs/daemon.log")).unwrap();
+    assert!(log.contains("umask 077"), "{log}");
     let mode = |p: &str| {
         std::fs::metadata(home.path.join(p))
             .unwrap()
@@ -425,4 +443,58 @@ fn daemon_creates_private_files_under_a_permissive_umask() {
     assert_eq!(mode("config.json"), 0o600);
     assert_eq!(mode("run"), 0o700);
     assert_eq!(mode("prompts") & 0o022, 0);
+}
+
+#[test]
+fn cleanup_never_signals_a_pid_taken_only_from_a_file() {
+    // A sleeper we own stands in for an unrelated process whose pid ends up
+    // in a stale pid file while no daemon serves the home.
+    let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let pid = sleeper.id() as i32;
+    {
+        let home = Home::new();
+        private_dir(&home.path.join("run"));
+        std::fs::write(home.path.join("run/daemon.pid"), format!("{pid}\n")).unwrap();
+        // Hold the lock too, so a lock-based check would think it owned.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(home.path.join("run/daemon.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert_eq!(home.daemon_identity(), DaemonIdentity::Absent);
+        home.kill_daemon(libc::SIGKILL);
+        // A live socket served by something whose pid disagrees is Unknown.
+        let _listener = UnixListener::bind(home.socket()).unwrap();
+        assert!(matches!(home.daemon_identity(), DaemonIdentity::Unknown(_)));
+        home.kill_daemon(libc::SIGKILL);
+        drop(lock);
+        // Home drops here and runs its cleanup as well.
+    }
+    assert!(
+        sleeper.try_wait().unwrap().is_none(),
+        "unrelated process was signalled"
+    );
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+}
+
+#[test]
+fn a_client_started_daemon_is_identified_through_its_socket() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let pty = Pty::spawn(home.command(), 24, 120);
+    pty.wait_for("connected", T);
+    let DaemonIdentity::Running(pid) = home.daemon_identity() else {
+        panic!("expected a verified daemon");
+    };
+    assert_eq!(home.daemon_pid(), Some(pid));
+    assert!(pty.quit().success());
+    home.kill_daemon(libc::SIGKILL);
+    assert!(!alive(pid));
+    assert_eq!(home.daemon_identity(), DaemonIdentity::Absent);
 }

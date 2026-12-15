@@ -22,10 +22,10 @@ The first `smiddy` starts the daemon in the background; later ones attach to it.
 | Ctrl+Q | Detach; the reply keeps running and an unsent draft is kept for next time |
 | PageUp, PageDown | Scroll; the view stays put while text streams until you page back down |
 
-`smiddy status` shows the daemon.
+`smiddy status` shows the daemon and the replies it is running.
 `smiddy stop` stops admitting prompts and lets running replies finish, then the daemon exits.
-It does not wait for or cut short a reply: it reports how many are running, attached clients show "daemon stopping, N running · Ctrl+C to cancel", and they do not start a new daemon while it drains.
-A reply that never ends keeps the daemon alive until you cancel it.
+It does not wait for or cut short a reply: it lists the running replies (session, turn, attempt), and attached clients show "daemon stopping, N running · Ctrl+C to cancel" and do not start a new daemon.
+A reply that never ends keeps the daemon alive until you cancel it: run `smiddy`, which attaches to the draining daemon, and press Ctrl+C.
 A second `smiddy stop` changes nothing.
 
 ## Files
@@ -38,7 +38,7 @@ Everything lives in `SMIDDY_HOME` (default `~/.smiddy`):
 | `prompts/system.md` | The system prompt; edits apply from the next turn |
 | `secrets.json` | Optional, mode 600: `{"name": "key"}` for `"credential": {"secret": "name"}` |
 | `data/events.sqlite` | The event log (WAL, `synchronous=FULL`) |
-| `drafts/` | Unsent prompts kept across detach |
+| `drafts/` | Unsent prompts kept across detach, one file per detach; they return in the composer, oldest first |
 | `run/` | Private socket, lock and pid of the daemon |
 | `logs/daemon.log` | Daemon diagnostics |
 
@@ -63,15 +63,15 @@ To try the client without a key, use the fixture provider (development only) and
 In a first terminal:
 
 ```sh
-export SMIDDY_HOME="$(mktemp -d /tmp/smiddy-dev-XXXXXX)"
+export SMIDDY_HOME="$(mktemp -d /tmp/smiddy-dev-XXXXXX)" && echo "SMIDDY_HOME=$SMIDDY_HOME"
 ./target/release/smiddy dev fixture-provider   # prints its base URL, e.g. http://127.0.0.1:50123/v1
 ```
 
-In a second terminal, with `URL` set to the printed base URL and `SMIDDY_HOME` to the same directory:
+In a second terminal, export the two printed values first; the lines stop if either is missing, so nothing touches your default home:
 
 ```sh
-printf '{"provider":"fixture","providers":{"fixture":{"base_url":"%s","model":"fixture/echo","credential":{"env":"SMIDDY_DEV_KEY"}}}}\n' "$URL" > "$SMIDDY_HOME/config.json"
-SMIDDY_DEV_KEY=unused ./target/release/smiddy
+export SMIDDY_HOME=/tmp/smiddy-dev-XXXXXX URL=http://127.0.0.1:50123/v1   # the printed values
+[ -d "$SMIDDY_HOME" ] && [ -n "$URL" ] && printf '{"provider":"fixture","providers":{"fixture":{"base_url":"%s","model":"fixture/echo","credential":{"env":"SMIDDY_DEV_KEY"}}}}\n' "$URL" > "$SMIDDY_HOME/config.json" && SMIDDY_DEV_KEY=unused ./target/release/smiddy
 ```
 
 The fixture echoes the first line of the system prompt and your prompt, then streams numbered words.

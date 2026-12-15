@@ -170,22 +170,36 @@ pub fn socket_state(socket: &Path) -> Result<SocketState, String> {
     match fs::symlink_metadata(socket) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SocketState::Absent),
         Err(e) => Err(format!("cannot inspect {}: {e}", socket.display())),
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(format!(
-                    "refusing {}: exists but is not a socket",
-                    socket.display()
-                ));
-            }
-            if meta.uid() != euid() {
-                return Err(format!(
-                    "refusing {}: socket owned by another user",
-                    socket.display()
-                ));
-            }
-            Ok(SocketState::OwnedSocket)
-        }
+        Ok(meta) => judge_socket(socket, meta.file_type().is_socket(), meta.uid(), euid()),
     }
+}
+
+/// The ownership decision on its own, so it can be tested for another uid
+/// without creating another user's socket.
+pub fn judge_socket(
+    socket: &Path,
+    is_socket: bool,
+    owner: u32,
+    me: u32,
+) -> Result<SocketState, String> {
+    if !is_socket {
+        return Err(format!(
+            "refusing {}: exists but is not a socket",
+            socket.display()
+        ));
+    }
+    if owner != me {
+        return Err(format!(
+            "refusing {}: socket owned by another user",
+            socket.display()
+        ));
+    }
+    Ok(SocketState::OwnedSocket)
+}
+
+/// Whether a connected peer may be trusted: it must run as this user.
+pub fn peer_allowed(peer_uid: u32, me: u32) -> bool {
+    peer_uid == me
 }
 
 /// Read `secrets.json`: opened without following links, then checked on the
@@ -256,47 +270,127 @@ pub fn open_private(path: &Path, truncate: bool) -> Result<fs::File, String> {
     Ok(f)
 }
 
-/// Where the client keeps a session's unsent draft; `None` for an id that
-/// is not a plain file name.
-pub fn draft_path(paths: &Paths, session: &str) -> Option<PathBuf> {
-    let ok = !session.is_empty()
-        && session.len() <= 64
-        && session
+/// Directory for one session's saved drafts, or the `pending` slot for
+/// drafts typed before any session was known. `None` for an id that is not a
+/// plain name.
+fn draft_dir(paths: &Paths, session: Option<&str>) -> Option<PathBuf> {
+    let name = session.unwrap_or("pending");
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    ok.then(|| paths.drafts.join(format!("{session}.txt")))
+    ok.then(|| paths.drafts.join(name))
 }
 
-/// Save (or, when empty, remove) a session's draft, owner-only.
-pub fn save_draft(paths: &Paths, session: &str, text: &str) -> Result<(), String> {
+/// Save a draft as a new file of its own, owner-only. An empty draft saves
+/// nothing and deletes nothing, so one client never removes another's.
+pub fn save_draft(paths: &Paths, session: Option<&str>, text: &str) -> Result<(), String> {
     use std::io::Write;
-    let Some(path) = draft_path(paths, session) else {
-        return Err("cannot save the draft: unexpected session id".into());
-    };
     if text.is_empty() {
-        let _ = fs::remove_file(&path);
         return Ok(());
     }
+    let Some(dir) = draft_dir(paths, session) else {
+        return Err("cannot save the draft: unexpected session id".into());
+    };
     ensure_dir(&paths.drafts, true)?;
-    let mut f = open_private(&path, true)?;
+    ensure_dir(&dir, true)?;
+    let path = dir.join(format!("{}.txt", crate::ids::new_id("d")));
+    let mut f = open_new_private(&path)?;
     f.write_all(text.as_bytes())
         .map_err(|e| format!("cannot save the draft: {e}"))
 }
 
-/// Take a session's saved draft, removing the file.
-pub fn take_draft(paths: &Paths, session: &str) -> Option<String> {
-    let path = draft_path(paths, session)?;
-    check_dir(&paths.drafts, true).ok()?;
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.uid() != euid() {
-        return None;
+/// Take every saved draft for a session (and the pending slot), oldest
+/// first, removing each file only after it was read. Files that are not
+/// regular files we own are left alone; so are unsafe directories.
+pub fn take_drafts(paths: &Paths, session: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if check_dir(&paths.drafts, true).is_err() {
+        return out;
     }
-    let text = fs::read_to_string(&path).ok()?;
-    let _ = fs::remove_file(&path);
-    Some(text)
+    for dir in [draft_dir(paths, None), draft_dir(paths, Some(session))]
+        .into_iter()
+        .flatten()
+    {
+        if check_dir(&dir, true).is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let meta = fs::symlink_metadata(e.path()).ok()?;
+                (meta.is_file() && meta.uid() == euid())
+                    .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+            })
+            .collect();
+        files.sort();
+        for (_, path) in files {
+            if let Ok(text) = read_private(&path) {
+                if fs::remove_file(&path).is_ok() && !text.is_empty() {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_private(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.uid() != euid() {
+        return Err("not a regular file you own".into());
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
+/// Create a new private file; fails if anything exists at the path.
+fn open_new_private(path: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
 }
 
 /// Device and inode of a path, without following links.
 pub fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sockets_and_peers_of_other_users_are_refused() {
+        let p = Path::new("/x/run/smiddy.sock");
+        assert_eq!(
+            judge_socket(p, true, 501, 501),
+            Ok(SocketState::OwnedSocket)
+        );
+        let err = judge_socket(p, true, 0, 501).unwrap_err();
+        assert!(err.contains("another user"), "{err}");
+        assert!(judge_socket(p, false, 501, 501)
+            .unwrap_err()
+            .contains("not a socket"));
+        assert!(peer_allowed(501, 501));
+        assert!(!peer_allowed(0, 501));
+        assert!(!peer_allowed(502, 501));
+    }
 }

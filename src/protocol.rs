@@ -90,14 +90,14 @@ pub enum Response {
         build: String,
         protocol: u32,
         high_water: i64,
-        running: Vec<String>,
+        running: Vec<RunningTurn>,
         #[serde(default)]
         stopping: bool,
     },
     /// Sent on a watch when `smiddy stop` was requested: the daemon drains
     /// running replies and exits; clients should not start it again.
     Stopping {
-        running: Vec<String>,
+        running: Vec<RunningTurn>,
     },
     /// Sent on a watch that ended; the client should reconnect.
     WatchEnded {
@@ -107,6 +107,14 @@ pub enum Response {
         code: String,
         message: String,
     },
+}
+
+/// A reply the daemon is still producing.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RunningTurn {
+    pub session: String,
+    pub turn: i64,
+    pub attempt: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

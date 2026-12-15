@@ -15,7 +15,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::ids::now_ms;
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// Version 1 is the first published layout; version 2 adds
+/// `turns.cancel_requested` and length-prefixed admission digests.
+pub const SCHEMA_VERSION: i64 = 2;
 pub const EVENT_VERSION: u32 = 1;
 /// Writer queue depth; producers wait when it is full.
 pub const QUEUE: usize = 256;
@@ -72,10 +74,17 @@ pub struct Store {
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    set_modes(&conn)?;
+    Ok(conn)
+}
+
+/// Per-connection settings plus WAL, which persists in the file; it is set
+/// only after the schema version was accepted.
+fn set_modes(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    Ok(conn)
+    Ok(())
 }
 
 fn schema_version(conn: &Connection) -> rusqlite::Result<Option<String>> {
@@ -98,15 +107,25 @@ fn schema_version(conn: &Connection) -> rusqlite::Result<Option<String>> {
 /// Check the version before touching anything, then create the schema in
 /// one transaction, so an unsupported database is never modified.
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
-    match schema_version(conn)? {
-        Some(v) if v != SCHEMA_VERSION.to_string() => {
+    let found = schema_version(conn)?;
+    match found.as_deref() {
+        None | Some("1") | Some("2") => {}
+        Some(v) => {
             return Err(rusqlite::Error::InvalidParameterName(format!(
-                "database schema version {v} is not supported by this build (expects {SCHEMA_VERSION})"
-            )))
+            "database schema version {v} is not supported by this build (expects {SCHEMA_VERSION})"
+        )))
         }
-        _ => {}
     }
     let tx = conn.transaction()?;
+    if found.as_deref() == Some("1") {
+        // v1 -> v2: cancel intent column. Admission digests recorded by v1
+        // used another encoding; they stay as they are, so a retried command
+        // ID from a v1 client conflicts instead of being taken for new input.
+        tx.execute_batch(
+            "ALTER TABLE turns ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
+             UPDATE meta SET value = '2' WHERE key = 'schema_version';",
+        )?;
+    }
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS events (
@@ -239,8 +258,11 @@ pub const EVENT_COLUMNS: &str = "seq, v, kind, ts, session, turn, step, attempt,
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, String> {
-        let mut conn = open(path).map_err(|e| format!("cannot open event log: {e}"))?;
+        let mut conn = Connection::open(path).map_err(|e| format!("cannot open event log: {e}"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| format!("cannot open event log: {e}"))?;
         migrate(&mut conn).map_err(|e| format!("cannot prepare event log: {e}"))?;
+        set_modes(&conn).map_err(|e| format!("cannot prepare event log: {e}"))?;
         restrict(path);
         let (jobs, rx) = mpsc::channel::<Job>(QUEUE);
         let (hints, _) = broadcast::channel(1024);
@@ -273,6 +295,11 @@ impl Store {
                 "storage fault: {why}; new admissions are refused until restart"
             ));
         }
+    }
+
+    /// Free slots in the writer queue (for diagnostics and tests).
+    pub fn queue_capacity(&self) -> usize {
+        self.jobs.capacity()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -458,7 +485,18 @@ fn writer_loop(
             }
             continue;
         }
-        if let Err(e) = tx.commit() {
+        // Test hook: a job asked for this batch's commit to fail after its
+        // work succeeded, as a full disk would.
+        let committed = if FAIL_NEXT_COMMIT.swap(false, Ordering::SeqCst) {
+            drop(tx);
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("test hook: commit failed".into()),
+            ))
+        } else {
+            tx.commit()
+        };
+        if let Err(e) = committed {
             fault(&faulted, &e);
             for (done, _) in outcomes {
                 done(Err(format!("storage fault: {e}")));
@@ -481,6 +519,13 @@ fn writer_loop(
             }
         }
     }
+}
+
+static FAIL_NEXT_COMMIT: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: make the commit of the batch the calling job is in fail.
+pub fn fail_this_commit() {
+    FAIL_NEXT_COMMIT.store(true, Ordering::SeqCst);
 }
 
 fn restrict_one(path: &Path) {
@@ -586,6 +631,51 @@ mod tests {
     }
 
     #[test]
+    fn a_version_1_database_is_migrated_and_keeps_its_history() {
+        let path = temp_db("v1");
+        {
+            // The v1 layout as published: turns without cancel_requested.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');
+                 CREATE TABLE turns (
+                     session TEXT NOT NULL, turn INTEGER NOT NULL, command_id TEXT NOT NULL,
+                     text TEXT NOT NULL, system_rev TEXT NOT NULL, config_rev TEXT NOT NULL,
+                     status TEXT NOT NULL, attempts INTEGER NOT NULL,
+                     PRIMARY KEY (session, turn));
+                 INSERT INTO turns VALUES ('s', 1, 'c', 'hi', 'r1', 'r2', 'done', 1);",
+            )
+            .unwrap();
+        }
+        rt().block_on(async {
+            let store = Store::open(&path).unwrap();
+            let (v, cancel): (String, i64) = store
+                .read(|c| {
+                    Ok((
+                        c.query_row(
+                            "SELECT value FROM meta WHERE key='schema_version'",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                        c.query_row(
+                            "SELECT cancel_requested FROM turns WHERE turn = 1",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                    ))
+                })
+                .await
+                .unwrap();
+            assert_eq!(v, "2");
+            assert_eq!(cancel, 0);
+        });
+        // Opening again is a no-op.
+        drop(Store::open(&path).unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn a_newer_schema_is_refused_without_being_modified() {
         let path = temp_db("newer");
         {
@@ -606,10 +696,18 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
-        let before = tables();
+        let mode = || {
+            Connection::open(&path)
+                .unwrap()
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap()
+        };
+        let (before, mode_before) = (tables(), mode());
         let err = Store::open(&path).err().unwrap();
         assert!(err.contains("schema version 99"), "{err}");
         assert_eq!(tables(), before);
+        assert_eq!(mode(), mode_before, "journal mode untouched");
+        assert_ne!(mode_before, "wal");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

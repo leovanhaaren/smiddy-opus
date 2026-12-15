@@ -17,7 +17,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::ids::BUILD;
 use crate::paths::{euid, identity, open_private, socket_state, Paths, SocketState};
 use crate::protocol::{
-    read_line, write_json, Request, RequestEnvelope, Response, ResponseEnvelope, PROTOCOL,
+    read_line, write_json, Request, RequestEnvelope, Response, ResponseEnvelope, RunningTurn,
+    PROTOCOL,
 };
 use crate::session;
 use crate::store::Store;
@@ -35,6 +36,39 @@ pub struct Daemon {
     pub stop_signal: tokio::sync::Notify,
     /// Tells attached watches that an explicit stop is draining.
     pub stop_notice: watch::Sender<bool>,
+    /// Submits and retries past the admission gate whose attempt is not
+    /// registered in `running` yet; a drain waits for them too.
+    pub admitting: std::sync::atomic::AtomicUsize,
+    /// Live watches by (connection, request id), so a stop can queue its
+    /// notice on each one directly.
+    pub watchers: Mutex<HashMap<(u64, u64), mpsc::Sender<ResponseEnvelope>>>,
+    /// Stop notices queued but not yet written to their client; the daemon
+    /// does not exit before they are out.
+    pub notices_pending: std::sync::atomic::AtomicUsize,
+    next_conn: std::sync::atomic::AtomicU64,
+}
+
+/// Counts one admission in flight for as long as it lives.
+pub struct Admitting<'a>(&'a Daemon);
+
+impl<'a> Admitting<'a> {
+    /// Enter the admission gate, or `None` when the daemon is stopping. The
+    /// count rises before the stop flag is checked, so a drain that sees no
+    /// admissions in flight after setting the flag cannot miss one.
+    pub fn enter(d: &'a Daemon) -> Option<Self> {
+        d.admitting.fetch_add(1, Ordering::SeqCst);
+        if d.stopping.load(Ordering::SeqCst) {
+            d.admitting.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Admitting(d))
+    }
+}
+
+impl Drop for Admitting<'_> {
+    fn drop(&mut self) {
+        self.0.admitting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 const WATCH_PAGE: u32 = 512;
@@ -77,6 +111,7 @@ pub fn run() -> Result<i32, String> {
     // process without the lock serves it; then refuse rather than steal.
     // Only a refused connection proves nobody listens.
     if socket_state(&paths.socket)? == SocketState::OwnedSocket {
+        let probed = identity(&paths.socket);
         match std::os::unix::net::UnixStream::connect(&paths.socket) {
             Ok(_) => {
                 return Err(format!(
@@ -91,6 +126,13 @@ pub fn run() -> Result<i32, String> {
                     paths.socket.display()
                 ))
             }
+        }
+        // Remove only the very file that refused the connection.
+        if identity(&paths.socket) != probed {
+            return Err(format!(
+                "refusing to replace {}: it changed while being checked",
+                paths.socket.display()
+            ));
         }
         std::fs::remove_file(&paths.socket)
             .map_err(|e| format!("cannot remove stale socket: {e}"))?;
@@ -124,11 +166,16 @@ pub fn run() -> Result<i32, String> {
             stopping: AtomicBool::new(false),
             stop_signal: tokio::sync::Notify::new(),
             stop_notice,
+            admitting: std::sync::atomic::AtomicUsize::new(0),
+            watchers: Mutex::new(HashMap::new()),
+            notices_pending: std::sync::atomic::AtomicUsize::new(0),
+            next_conn: std::sync::atomic::AtomicU64::new(1),
         });
         session::recover(&daemon).await?;
         crate::ids::log_line(&format!(
-            "smiddy daemon {BUILD} (protocol {PROTOCOL}) pid {} listening",
-            std::process::id()
+            "smiddy daemon {BUILD} (protocol {PROTOCOL}) pid {} listening, umask {:03o}",
+            std::process::id(),
+            current_umask()
         ));
 
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -150,7 +197,13 @@ pub fn run() -> Result<i32, String> {
                     draining = true;
                 }
                 _ = tick.tick(), if draining => {
-                    if daemon.running.lock().unwrap().is_empty() {
+                    // Done when nothing runs, no admission is between the
+                    // gate and its attempt, and attached watches had a
+                    // chance to send the stop notice.
+                    if daemon.running.lock().unwrap().is_empty()
+                        && daemon.admitting.load(Ordering::SeqCst) == 0
+                        && daemon.notices_pending.load(Ordering::SeqCst) == 0
+                    {
                         break;
                     }
                 }
@@ -170,6 +223,15 @@ pub fn run() -> Result<i32, String> {
     result.map(|_| 0)
 }
 
+/// The process umask (read by setting it and restoring it).
+fn current_umask() -> u32 {
+    unsafe {
+        let m = libc::umask(0o077);
+        libc::umask(m);
+        m as u32
+    }
+}
+
 /// Remove `path` only if it is still the file we created.
 fn remove_if_same(path: &std::path::Path, ours: Option<(u64, u64)>) {
     if ours.is_some() && identity(path) == ours {
@@ -177,24 +239,55 @@ fn remove_if_same(path: &std::path::Path, ours: Option<(u64, u64)>) {
     }
 }
 
-fn running_sessions(d: &Daemon) -> Vec<String> {
-    d.running.lock().unwrap().keys().cloned().collect()
+fn running_turns(d: &Daemon) -> Vec<RunningTurn> {
+    let mut v: Vec<RunningTurn> = d
+        .running
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, (t, a, _))| RunningTurn {
+            session: s.clone(),
+            turn: *t,
+            attempt: *a,
+        })
+        .collect();
+    v.sort_by(|a, b| (&a.session, a.turn).cmp(&(&b.session, b.turn)));
+    v
 }
 
 async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     match stream.peer_cred() {
-        Ok(c) if c.uid() == euid() => {}
+        Ok(c) if crate::paths::peer_allowed(c.uid(), euid()) => {}
         _ => return,
     }
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
     // Bounded: a client that stops reading slows only its own watch.
     let (tx, mut rx) = mpsc::channel::<ResponseEnvelope>(256);
+    let conn_id = d.next_conn.fetch_add(1, Ordering::SeqCst);
+    let writer_d = d.clone();
     let writer = tokio::spawn(async move {
         let mut w = w;
         while let Some(msg) = rx.recv().await {
-            if write_json(&mut w, &msg).await.is_err() {
+            // Only notices pushed on a watch are counted; a stop request's
+            // own reply is the same type but is not.
+            let notice = matches!(msg.body, Response::Stopping { .. }) && msg.re & NOTICE_BIT != 0;
+            let msg = ResponseEnvelope {
+                re: msg.re & !NOTICE_BIT,
+                body: msg.body,
+            };
+            let ok = write_json(&mut w, &msg).await.is_ok();
+            if notice {
+                writer_d.notices_pending.fetch_sub(1, Ordering::SeqCst);
+            }
+            if !ok {
                 break;
+            }
+        }
+        // Notices still queued for a client that went away count as done.
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg.body, Response::Stopping { .. }) && msg.re & NOTICE_BIT != 0 {
+                writer_d.notices_pending.fetch_sub(1, Ordering::SeqCst);
             }
         }
     });
@@ -219,6 +312,15 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             }
         };
         let id = env.id;
+        if id & NOTICE_BIT != 0 {
+            let _ = tx
+                .send(ResponseEnvelope {
+                    re: 0,
+                    body: Response::error("invalid", "request id out of range"),
+                })
+                .await;
+            break;
+        }
         if !greeted {
             let Request::Hello { protocol, .. } = env.body else {
                 let _ = tx
@@ -255,10 +357,16 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             continue;
         }
         if let Request::Watch { session, after } = env.body {
-            let d = d.clone();
+            // Registered before the stop flag is read, so a concurrent stop
+            // either finds this watch or the watch sees the flag.
+            d.watchers.lock().unwrap().insert((conn_id, id), tx.clone());
+            if d.stopping.load(Ordering::SeqCst) {
+                queue_notice(&d, &tx, id);
+            }
+            let wd = d.clone();
             let tx = tx.clone();
             watches.push(tokio::spawn(async move {
-                watch_events(d, tx, id, session, after).await
+                watch_events(wd, tx, id, session, after).await
             }));
             continue;
         }
@@ -267,6 +375,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             break;
         }
     }
+    d.watchers.lock().unwrap().retain(|(c, _), _| *c != conn_id);
     for w in watches {
         w.abort();
     }
@@ -274,24 +383,41 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     let _ = writer.await;
 }
 
+/// Marks a queued stop notice inside the connection; cleared before writing.
+/// Client request ids never reach this bit.
+const NOTICE_BIT: u64 = 1 << 63;
+
+/// Queue a stop notice on one watch, counted until its writer sends it.
+fn queue_notice(d: &Daemon, tx: &mpsc::Sender<ResponseEnvelope>, id: u64) {
+    d.notices_pending.fetch_add(1, Ordering::SeqCst);
+    let msg = ResponseEnvelope {
+        re: id | NOTICE_BIT,
+        body: Response::Stopping {
+            running: running_turns(d),
+        },
+    };
+    if tx.try_send(msg).is_err() {
+        // A full queue belongs to a client that stopped reading; it learns
+        // of the stop when the connection closes.
+        d.notices_pending.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
     let refuse_new = d.stopping.load(Ordering::SeqCst) || d.store.faulted();
     match req {
         Request::Hello { .. } => Response::error("invalid", "already greeted"),
-        Request::Open { session } => {
-            if refuse_new && session.is_none() {
-                return Response::error("stopping", "the daemon is stopping");
-            }
-            session::open(d, session).await
-        }
+        // While draining, existing sessions still open so a client can
+        // watch and cancel; only creating a new one is refused.
+        Request::Open { session } => session::open(d, session, !refuse_new).await,
         Request::Submit {
             command_id,
             session,
             text,
         } => {
-            if refuse_new {
+            let Some(_gate) = Admitting::enter(d).filter(|_| !d.store.faulted()) else {
                 return unavailable(d);
-            }
+            };
             session::submit(d, command_id, session, text).await
         }
         Request::Retry {
@@ -299,9 +425,9 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
             session,
             turn,
         } => {
-            if refuse_new {
+            let Some(_gate) = Admitting::enter(d).filter(|_| !d.store.faulted()) else {
                 return unavailable(d);
-            }
+            };
             session::retry(d, command_id, session, turn).await
         }
         Request::Query { command_id } => session::query(d, command_id).await,
@@ -340,16 +466,27 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
             build: BUILD.to_string(),
             protocol: PROTOCOL,
             high_water: d.store.high_water().await.unwrap_or(0),
-            running: running_sessions(d),
+            running: running_turns(d),
             stopping: d.stopping.load(Ordering::SeqCst),
         },
         Request::Stop => {
             // Repeated stops only report; nothing is forced.
-            d.stopping.store(true, Ordering::SeqCst);
-            d.stop_notice.send_replace(true);
+            if !d.stopping.swap(true, Ordering::SeqCst) {
+                let watchers: Vec<_> = d
+                    .watchers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|((_, id), tx)| (*id, tx.clone()))
+                    .collect();
+                for (id, tx) in watchers {
+                    queue_notice(d, &tx, id);
+                }
+                d.stop_notice.send_replace(true);
+            }
             d.stop_signal.notify_one();
             Response::Stopping {
-                running: running_sessions(d),
+                running: running_turns(d),
             }
         }
     }
@@ -378,26 +515,9 @@ async fn watch_events(
 ) {
     let mut hints = d.store.subscribe();
     let mut stop = d.stop_notice.subscribe();
-    let mut told_stop = false;
     loop {
-        if *stop.borrow_and_update() && !told_stop {
-            told_stop = true;
-            let notice = Response::Stopping {
-                running: running_sessions(&d),
-            };
-            if tx
-                .send(ResponseEnvelope {
-                    re: id,
-                    body: notice,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
         loop {
-            let scanned = if crate::hooks::hooks().take_watch_error() {
+            let scanned = if crate::hooks::hooks().watch_scan_fails() {
                 Err("test hook: watch scan failed".to_string())
             } else {
                 d.store
@@ -446,7 +566,9 @@ async fn watch_events(
                     Ok(Err(broadcast::error::RecvError::Closed)) => return,
                     _ => break,
                 },
-                _ = stop.changed(), if !told_stop => break,
+                // On stop, rescan once more so the client has every event
+                // committed before the daemon exits.
+                _ = stop.changed() => break,
             }
         }
     }

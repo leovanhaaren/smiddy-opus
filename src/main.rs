@@ -60,8 +60,19 @@ fn status(stop: bool) -> Result<i32, String> {
             }
             Err(ConnectError::Fatal(m)) => return Err(m),
         };
+        // Control requests are answered at once; a daemon that greets but
+        // then stays silent is reported, not waited on.
+        let ask = |req| async {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), conn.request(req)).await {
+                Ok(r) => r,
+                Err(_) => Err(format!(
+                    "the daemon (pid {}) did not answer; check it with `ps`",
+                    conn.daemon_pid
+                )),
+            }
+        };
         if stop {
-            return match conn.request(Request::Stop).await? {
+            return match ask(Request::Stop).await? {
                 Response::Stopping { running } if running.is_empty() => {
                     println!("daemon: stopping (pid {})", conn.daemon_pid);
                     Ok(0)
@@ -74,13 +85,16 @@ fn status(stop: bool) -> Result<i32, String> {
                         if running.len() == 1 { "es" } else { "" },
                         conn.daemon_pid
                     );
-                    println!("        to stop sooner, open smiddy and cancel them with Ctrl+C");
+                    for r in &running {
+                        println!("  session {} turn {} attempt {}", r.session, r.turn, r.attempt);
+                    }
+                    println!("to stop sooner, open smiddy and cancel them with Ctrl+C");
                     Ok(0)
                 }
                 other => Err(format!("unexpected reply {other:?}")),
             };
         }
-        match conn.request(Request::Status).await? {
+        match ask(Request::Status).await? {
             Response::Status {
                 pid,
                 build,
@@ -93,6 +107,9 @@ fn status(stop: bool) -> Result<i32, String> {
                 println!("daemon: {state}, pid {pid}, build {build}, protocol {protocol}");
                 println!("events: {high_water}");
                 println!("running replies: {}", running.len());
+                for r in &running {
+                    println!("  session {} turn {} attempt {}", r.session, r.turn, r.attempt);
+                }
                 Ok(0)
             }
             other => Err(format!("unexpected reply {other:?}")),

@@ -22,6 +22,10 @@ pub const FRAME_BYTES: usize = 64 * 1024;
 /// Largest text piece one chunk may carry; bigger deltas are split at
 /// character boundaries so every frame fits the protocol limit.
 pub const CHUNK_TEXT_MAX: usize = 16 * 1024;
+/// Largest structured provider value (usage, ids, finish reasons, tool
+/// names) the log records. Larger ones fail the attempt instead of producing
+/// an event clients could not read.
+pub const FIELD_MAX: usize = 8 * 1024;
 /// Largest prompt the daemon admits, leaving room for event metadata and
 /// JSON escaping within one protocol message.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
@@ -129,7 +133,6 @@ pub async fn submit(
         );
     }
     let digest = admission_digest("submit", &session, &text);
-    let fail = crate::hooks::hooks().take_fail_admission();
     // A duplicate must be answered even when inputs no longer load.
     let inputs = load_inputs(&d.paths);
     let started = {
@@ -187,8 +190,13 @@ pub async fn submit(
                     params![cmd, digest, sess, turn, ev.seq],
                 )
                 .map_err(|e| e.to_string())?;
-                if fail {
+                // Test hooks, consumed only by an admission actually written.
+                let hooks = crate::hooks::hooks();
+                if hooks.take_fail_admission() {
                     return Err("test hook: admission write failed".into());
+                }
+                if hooks.take_fail_commit() {
+                    crate::store::fail_this_commit();
                 }
                 let r = Response::Admitted {
                     command_id: cmd,
@@ -360,22 +368,34 @@ pub async fn cancel(d: &Arc<Daemon>, session: String) -> Response {
     let marked = d
         .store
         .write(move |tx| {
-            let n = tx
-                .execute(
+            let target: Option<(i64, i64)> = tx
+                .query_row(
                     &format!(
-                        "UPDATE turns SET cancel_requested = 1 WHERE session = ?1 AND status IN ({ACTIVE})"
+                        "SELECT turn, attempts FROM turns WHERE session = ?1 AND status IN ({ACTIVE})"
                     ),
                     [&sess],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((turn, _)) = target {
+                tx.execute(
+                    "UPDATE turns SET cancel_requested = 1 WHERE session = ?1 AND turn = ?2",
+                    params![sess, turn],
                 )
                 .map_err(|e| e.to_string())?;
-            Ok((n, vec![]))
+            }
+            Ok((target, vec![]))
         })
         .await;
     match marked {
-        Ok(0) => Response::error("idle", "nothing is running in this session"),
-        Ok(_) => {
-            if let Some((_, _, tx)) = d.running.lock().unwrap().get(&session) {
-                let _ = tx.send(true);
+        Ok(None) => Response::error("idle", "nothing is running in this session"),
+        Ok(Some((turn, attempt))) => {
+            // Signal only the attempt that was marked, never a newer one.
+            if let Some((t, a, tx)) = d.running.lock().unwrap().get(&session) {
+                if *t == turn && *a == attempt {
+                    let _ = tx.send(true);
+                }
             }
             Response::Ok
         }
@@ -664,6 +684,12 @@ impl<'a> FrameBuffer<'a> {
                 }
                 Ok(())
             }
+            Delta::Comment(t) if t.len() > CHUNK_TEXT_MAX => {
+                for piece in split_at_chars(&t, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::Comment(piece.to_string())).await?;
+                }
+                Ok(())
+            }
             Delta::ToolCall {
                 index,
                 id,
@@ -688,12 +714,14 @@ impl<'a> FrameBuffer<'a> {
     }
 
     async fn push_one(&mut self, delta: Delta) -> Result<(), String> {
+        check_fields(&delta)?;
         let o = self.started.elapsed().as_millis() as i64;
+        let text_len = match &delta {
+            Delta::Text(t) => t.len(),
+            _ => 0,
+        };
         let (chunk, visible, barrier) = match delta {
-            Delta::Text(t) => {
-                self.text_offset += t.len();
-                (json!({"o": o, "k": "text", "t": t}), true, false)
-            }
+            Delta::Text(t) => (json!({"o": o, "k": "text", "t": t}), true, false),
             Delta::Reasoning(t) => (json!({"o": o, "k": "reasoning", "t": t}), true, false),
             Delta::ToolCall {
                 index,
@@ -710,11 +738,21 @@ impl<'a> FrameBuffer<'a> {
             Delta::Comment(c) => (json!({"o": o, "k": "comment", "t": c}), false, false),
             Delta::Done => (json!({"o": o, "k": "done"}), false, true),
         };
+        // Serialized size, escapes included: control characters can grow
+        // six-fold, so one chunk stays far below the protocol limit.
         let size = chunk.to_string().len();
-        // Close the open frame first if this chunk would overflow it.
+        if size > FRAME_BYTES * 2 {
+            return Err(format!(
+                "a provider chunk of {size} bytes is too large to record"
+            ));
+        }
+        // Close the open frame first if this chunk would overflow it. Text
+        // offsets advance only after that, so each frame's range covers
+        // exactly the text it holds.
         if !self.chunks.is_empty() && self.bytes + size > FRAME_BYTES {
             self.flush().await?;
         }
+        self.text_offset += text_len;
         self.bytes += size;
         self.chunks.push(chunk);
         if self.opened.is_none() {
@@ -737,10 +775,13 @@ impl<'a> FrameBuffer<'a> {
         }
         let chunks = std::mem::take(&mut self.chunks);
         let offset = chunks[0]["o"].as_i64();
+        // When the frame was closed, on the same clock as the chunks' `o`.
+        let closed = self.started.elapsed().as_millis() as i64;
         let data = json!({
             "chunks": chunks,
             "text_start": self.frame_text_start,
             "text_end": self.text_offset,
+            "closed_o": closed,
         });
         self.frame_text_start = self.text_offset;
         self.bytes = 0;
@@ -765,6 +806,35 @@ impl<'a> FrameBuffer<'a> {
                 Ok(((), vec![ev]))
             })
             .await
+    }
+}
+
+/// Refuse provider values too large to record as one readable event.
+fn check_fields(delta: &Delta) -> Result<(), String> {
+    let too_big = |what: &str, n: usize| {
+        Err(format!(
+            "the provider sent a {what} of {n} bytes; the limit is {FIELD_MAX}"
+        ))
+    };
+    match delta {
+        Delta::Finish(r) if r.len() > FIELD_MAX => too_big("finish reason", r.len()),
+        Delta::Usage(u) => {
+            let n = u.to_string().len();
+            if n > FIELD_MAX {
+                too_big("usage record", n)
+            } else {
+                Ok(())
+            }
+        }
+        Delta::ToolCall { id, name, .. } => {
+            let n = id.as_ref().map_or(0, String::len) + name.as_ref().map_or(0, String::len);
+            if n > FIELD_MAX {
+                too_big("tool call id or name", n)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
     }
 }
 
@@ -793,6 +863,10 @@ async fn terminal(
     outcome: Outcome,
     started: Option<Instant>,
 ) {
+    let hold = crate::hooks::hooks().terminal_delay_ms;
+    if hold > 0 {
+        tokio::time::sleep(Duration::from_millis(hold)).await;
+    }
     let offset = started.map(|s| s.elapsed().as_millis() as i64);
     let sess = session.to_string();
     let fail = crate::hooks::hooks().fail_terminal;
@@ -802,17 +876,27 @@ async fn terminal(
             if fail {
                 return Err("test hook: terminal write failed".into());
             }
-            let status: Option<String> = tx
+            let row: Option<(String, bool)> = tx
                 .query_row(
-                    "SELECT status FROM turns WHERE session = ?1 AND turn = ?2 AND attempts = ?3",
+                    "SELECT status, cancel_requested FROM turns WHERE session = ?1 AND turn = ?2 AND attempts = ?3",
                     params![sess, turn, attempt],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            if !matches!(status.as_deref(), Some("admitted" | "running")) {
+            let Some((status, cancel_requested)) = row else {
+                return Err(format!("attempt {turn}.{attempt} is not the current attempt"));
+            };
+            if !matches!(status.as_str(), "admitted" | "running") {
                 return Err(format!("attempt {turn}.{attempt} already ended"));
             }
+            // A cancel acknowledged before this transition wins, so a client
+            // told "ok" never sees the reply settle afterwards.
+            let outcome = if cancel_requested {
+                Outcome::Cancelled
+            } else {
+                outcome
+            };
             let (kind, status, data) = match outcome {
                 Outcome::Settled(s) => {
                     let ev_data = json!({
@@ -935,8 +1019,9 @@ pub async fn recover(d: &Arc<Daemon>) -> Result<(), String> {
     Ok(())
 }
 
-/// Open a session by id, or the most recent one, creating one if none exists.
-pub async fn open(d: &Arc<Daemon>, session: Option<String>) -> Response {
+/// Open a session by id, or the most recent one, creating one if none
+/// exists and `create` allows it (not while the daemon drains).
+pub async fn open(d: &Arc<Daemon>, session: Option<String>, create: bool) -> Response {
     let result = d
         .store
         .write(move |tx| {
@@ -956,7 +1041,7 @@ pub async fn open(d: &Arc<Daemon>, session: Option<String>) -> Response {
             if let Some(id) = found {
                 return Ok((Ok(id), vec![]));
             }
-            if session.is_some() {
+            if session.is_some() || !create {
                 return Ok((Err(()), vec![]));
             }
             let id = new_id("s");

@@ -93,7 +93,9 @@ fn unsafe_home_is_refused() {
         std::fs::Permissions::from_mode(0o777),
     )
     .unwrap();
-    let out = home.command().arg("daemon").output().unwrap();
+    let mut cmd = home.command();
+    cmd.arg("daemon");
+    let out = home.output_within(cmd, Duration::from_secs(20));
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("allow other users"), "{err}");
@@ -104,11 +106,9 @@ fn unsafe_home_is_refused() {
 fn overlong_socket_path_is_refused_with_advice() {
     let home = Home::new();
     let deep = home.path.join("x".repeat(110));
-    let out = std::process::Command::new(bin())
-        .arg("daemon")
-        .env("SMIDDY_HOME", &deep)
-        .output()
-        .unwrap();
+    let mut cmd = std::process::Command::new(bin());
+    cmd.arg("daemon").env("SMIDDY_HOME", &deep);
+    let out = home.output_within(cmd, Duration::from_secs(20));
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("shorter directory"), "{err}");

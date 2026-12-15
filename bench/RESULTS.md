@@ -25,26 +25,26 @@ All values are in milliseconds over 150 launches (3 runs x 50): median / p95 / w
 
 | Case | Editable frame | Hello | First visible text | Client RSS (KiB, median) |
 |---|---|---|---|---|
-| Stopped daemon | 4.1 / 6.5 / 170.1 | 11.8 / 15.7 / 179.2 | 14.2 / 18.2 / 179.2 | 4,640 |
-| Warm attach | 4.4 / 7.6 / 9.7 | 7.3 / 9.9 / 10.7 | 10.3 / 13.7 / 17.8 | 4,560 |
-| Long history | 6.1 / 9.6 / 13.0 | 8.8 / 11.5 / 14.2 | 66.1 / 79.7 / 93.4 | 5,888 |
+| Stopped daemon | 4.1 / 7.1 / 185.2 | 12.2 / 16.7 / 199.2 | 13.6 / 20.9 / 202.2 | 4,736 |
+| Warm attach | 4.3 / 7.4 / 9.5 | 7.2 / 9.5 / 11.3 | 9.7 / 13.1 / 18.6 | 4,640 |
+| Long history | 6.0 / 9.3 / 11.9 | 8.8 / 11.1 / 12.6 | 63.1 / 75.3 / 93.0 | 5,984 |
 
 | Measure | Value |
 |---|---|
-| Daemon RSS after 50 launches: stopped / warm / long history | about 7.8 MiB / 8.5 MiB / 18-25 MiB |
+| Daemon RSS after 50 launches: stopped / warm / long history | about 7.8 MiB / 8.7 MiB / 17-22 MiB |
 | Daemon idle CPU, 60 s, one finished conversation | 0.00 s (below the 10 ms `ps` resolution) |
-| Daemon RSS before / after 60 s idle | 6,432 / 4,064 KiB |
+| Daemon RSS before / after 60 s idle | 6,576 / 4,128 KiB |
 | Database after 50 short turns, checkpointed on stop | 200,704 B (WAL 0) |
-| Database with 250 turns (200 x 60 words + 50 short) | 1,265,664 B (WAL 0) |
-| Release binary | 5,719,232 B |
+| Database with 250 turns (200 x 60 words + 50 short) | 1,269,760 B (WAL 0) |
+| Release binary | 5,803,040 B |
 
 ### Against the provisional targets
 
 - **Editable frame:** meets the p95 target of 150 ms or less in every case.
-  The stopped-daemon worst case (170 ms, one launch of 150) is above it; the median and p95 are not.
+  The stopped-daemon worst case (185 ms, one launch of 150) is above it; the median and p95 are not.
 - **Warm ready:** meets the target of 100 ms or less.
 - **Idle CPU:** meets the aim.
-- **Long-history first text:** 66 ms median. On attach the client replays every committed event of the session, about 5,000 frames, before the new reply shows.
-  The client now draws once per batch of events and wraps only what it shows, which brought this down from 168 ms in the first S1 run.
+- **Long-history first text:** 63 ms median. On attach the client replays every committed event of the session (200 turns of about 60 words, so thousands of frames; the bench does not count them) before the new reply shows.
+  The client now draws once per batch of events instead of once per event; with the other client changes in the same revision this came down from 168 ms in the first S1 run. The bench does not isolate which change caused it, and the client still wraps the whole transcript on every draw.
   Paging the transcript on attach is the next step and belongs with the S2 events-after/watch work.
 - **Not measured yet:** key echo and typing latency, fragment-to-visible latency, PSS, bytes written and restart-to-recovered time. No claim is made about them.

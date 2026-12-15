@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::ids::BUILD;
 use crate::paths::{socket_state, Paths};
 use crate::protocol::{
-    read_line, write_json, Request, RequestEnvelope, Response, ResponseEnvelope, PROTOCOL,
+    encode, read_line, Request, RequestEnvelope, Response, ResponseEnvelope, PROTOCOL,
 };
 
 /// How long a client waits for a freshly started daemon to answer.
@@ -35,6 +35,22 @@ pub struct Conn {
     pub daemon_build: String,
     pub daemon_pid: u32,
     closed: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+pub enum RequestError {
+    /// Refused locally; the daemon never saw it.
+    NotSent(String),
+    /// Written (or partly written) and no answer came back.
+    Uncertain(String),
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::NotSent(m) | RequestError::Uncertain(m) => write!(f, "{m}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -77,7 +93,7 @@ impl Conn {
             .await
             .map_err(|e| ConnectError::Unreachable(e.to_string()))?;
         match stream.peer_cred() {
-            Ok(c) if c.uid() == crate::paths::euid() => {}
+            Ok(c) if crate::paths::peer_allowed(c.uid(), crate::paths::euid()) => {}
             _ => {
                 return Err(ConnectError::Fatal(format!(
                     "refusing {}: the listening process belongs to another user",
@@ -147,12 +163,21 @@ impl Conn {
     }
 
     pub async fn request(&self, body: Request) -> Result<Response, String> {
+        self.request_checked(body).await.map_err(|e| e.to_string())
+    }
+
+    /// Like `request`, but tells a request that never left this process
+    /// (`NotSent`) from one whose outcome is unknown (`Uncertain`).
+    pub async fn request_checked(&self, body: Request) -> Result<Response, RequestError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
-        self.send(id, body).await?;
+        if let Err(e) = self.send(id, body).await {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e);
+        }
         rx.await
-            .map_err(|_| "the daemon connection closed".to_string())
+            .map_err(|_| RequestError::Uncertain("the daemon connection closed".into()))
     }
 
     /// Subscribe to committed events of a session after `after`.
@@ -164,15 +189,25 @@ impl Conn {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         self.watches.lock().unwrap().insert(id, tx);
-        self.send(id, Request::Watch { session, after }).await?;
+        if let Err(e) = self.send(id, Request::Watch { session, after }).await {
+            self.watches.lock().unwrap().remove(&id);
+            return Err(e.to_string());
+        }
         Ok(rx)
     }
 
-    async fn send(&self, id: u64, body: Request) -> Result<(), String> {
+    async fn send(&self, id: u64, body: Request) -> Result<(), RequestError> {
+        // Encode first: a message too large for the protocol is refused here
+        // and nothing reaches the daemon.
+        let line = encode(&RequestEnvelope { id, body })
+            .map_err(|e| RequestError::NotSent(format!("cannot send: {e}")))?;
         let mut w = self.writer.lock().await;
-        write_json(&mut *w, &RequestEnvelope { id, body })
+        w.write_all(&line)
             .await
-            .map_err(|e| format!("cannot reach the daemon: {e}"))
+            .map_err(|e| RequestError::Uncertain(format!("cannot reach the daemon: {e}")))?;
+        w.flush()
+            .await
+            .map_err(|e| RequestError::Uncertain(format!("cannot reach the daemon: {e}")))
     }
 
     /// Resolves when the daemon side of the connection closes.

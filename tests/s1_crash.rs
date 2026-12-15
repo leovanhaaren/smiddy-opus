@@ -76,6 +76,75 @@ fn racing_cancels_record_one_terminal_and_nothing_settles_later() {
 }
 
 #[test]
+fn a_cancel_acknowledged_before_settlement_wins() {
+    // The reply has fully streamed, but its end is not recorded yet when the
+    // cancel arrives: the acknowledged cancel must be the one transition.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "terminal_delay_ms=800")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("cs", &s, "quick #words=2");
+    wait_text(&mut c, &s, "word2.");
+    std::thread::sleep(Duration::from_millis(100));
+    let mut c2 = Client::connect(&home);
+    assert_eq!(
+        c2.call(json!({"type": "cancel", "session": s}))["type"],
+        "ok"
+    );
+    home.wait_for_kind("attempt.cancelled", 1, T);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(terminals(&home), 1);
+    assert_eq!(count(&home, "attempt.settled"), 0);
+    let conn = rusqlite::Connection::open(home.db()).unwrap();
+    let answers: i64 = conn
+        .query_row("SELECT COUNT(*) FROM answers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(answers, 0, "a cancelled attempt keeps no settled answer");
+}
+
+#[test]
+fn a_cancel_after_settlement_is_idle_and_changes_nothing() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("as", &s, "quick #words=2");
+    c.watch_until(&s, 0, T, is_terminal);
+    let r = c.call(json!({"type": "cancel", "session": s}));
+    assert_eq!(r["code"], "idle");
+    assert_eq!(count(&home, "attempt.settled"), 1);
+    assert_eq!(count(&home, "attempt.cancelled"), 0);
+}
+
+#[test]
+fn a_cancel_targets_the_attempt_it_marked() {
+    // Attempt 1 streams; a cancel marks it. Attempt 2 (a retry) then runs to
+    // the end without being cancelled by that earlier signal.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("t1", &s, "first #words=200 #delay=20");
+    wait_text(&mut c, &s, "word2");
+    assert_eq!(
+        c.call(json!({"type": "cancel", "session": s}))["type"],
+        "ok"
+    );
+    home.wait_for_kind("attempt.cancelled", 1, T);
+    let r = c.call(json!({"type": "retry", "command_id": "t1-r", "session": s, "turn": 1}));
+    assert_eq!(r["attempt"], 2);
+    let mut w = Client::connect(&home);
+    let ev = w.watch_until(&s, 0, Duration::from_secs(30), |e| {
+        is_terminal(e) && e["attempt"] == 2
+    });
+    assert_eq!(ev.last().unwrap()["kind"], "attempt.settled");
+    assert_eq!(count(&home, "attempt.cancelled"), 1);
+}
+
+#[test]
 fn cancel_while_waiting_for_the_provider() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
@@ -103,7 +172,7 @@ fn an_acknowledged_cancel_survives_a_crash_before_the_attempt_starts() {
         "ok"
     );
     // The daemon dies before the attempt could start.
-    home.kill_daemon(libc::SIGKILL);
+    // SIGKILL through the held Child, then reap it.
     drop(d);
     let _d = home.start_daemon();
     home.wait_for_kind("attempt.cancelled", 1, T);
@@ -136,7 +205,7 @@ fn a_failed_terminal_write_faults_the_daemon_instead_of_leaving_a_stuck_turn() {
     assert_eq!(r["code"], "storage", "{r}");
     // A restart recovers from the log: the attempt is interrupted, the
     // session usable again.
-    home.kill_daemon(libc::SIGKILL);
+    // SIGKILL through the held Child, then reap it.
     drop(d);
     let _d = home.start_daemon();
     home.wait_for_kind("attempt.interrupted", 1, T);
@@ -157,7 +226,7 @@ fn sigkill_mid_stream_then_restart_marks_interrupted_without_retry() {
     // Capture what was committed before the kill.
     let before: Vec<Value> = home.events();
     let seq_before = before.last().unwrap()["seq"].as_i64().unwrap();
-    home.kill_daemon(libc::SIGKILL);
+    // SIGKILL through the held Child, then reap it.
     drop(d);
     // Every row committed before the kill survives it, unchanged.
     let after_kill = home.events();
@@ -234,7 +303,7 @@ fn admitted_but_unstarted_turns_start_after_restart() {
     let s = c.open();
     assert_eq!(c.submit("pre", &s, "queued #words=2")["type"], "admitted");
     drop(c);
-    home.kill_daemon(libc::SIGKILL);
+    // SIGKILL through the held Child, then reap it.
     drop(d);
     assert_eq!(count(&home, "attempt.started"), 0);
     let _d = home.start_daemon();

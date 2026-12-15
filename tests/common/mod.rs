@@ -144,22 +144,59 @@ impl Home {
         panic!("daemon did not become ready");
     }
 
-    /// The pid in `run/daemon.pid`, only if that process still holds this
-    /// home's daemon lock, so a stale or reused pid is never signalled.
-    pub fn verified_daemon_pid(&self) -> Option<i32> {
-        let pid = self.daemon_pid().filter(|p| *p > 1)?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.path.join("run/daemon.lock"))
-            .ok()?;
-        use std::os::fd::AsRawFd;
-        // Holding the lock ourselves means no daemon owns this home.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
-            return None;
+    /// The pid of the daemon answering on this home's socket, from the
+    /// kernel's peer credentials of a live connection, never from a file.
+    /// The answer must also carry the pid in its hello and the pid file must
+    /// agree. `Absent` only when nothing listens (connection refused or no
+    /// socket); anything unexpected is `Unknown`, and callers fail closed.
+    pub fn daemon_identity(&self) -> DaemonIdentity {
+        let socket = self.socket();
+        match std::fs::symlink_metadata(&socket) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DaemonIdentity::Absent,
+            Err(e) => return DaemonIdentity::Unknown(format!("socket: {e}")),
+            Ok(_) => {}
         }
-        Some(pid)
+        let stream = match UnixStream::connect(&socket) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
+                return DaemonIdentity::Absent
+            }
+            Err(e) => return DaemonIdentity::Unknown(format!("connect: {e}")),
+        };
+        let peer = match peer_pid(&stream) {
+            Some(p) if p > 1 => p,
+            other => return DaemonIdentity::Unknown(format!("peer pid {other:?}")),
+        };
+        let hello = match hello_on(stream) {
+            Ok(h) => h,
+            Err(e) => return DaemonIdentity::Unknown(format!("hello: {e}")),
+        };
+        if hello["pid"].as_i64() != Some(peer as i64) || self.daemon_pid() != Some(peer) {
+            return DaemonIdentity::Unknown(format!(
+                "peer {peer}, hello {}, pid file {:?}",
+                hello["pid"],
+                self.daemon_pid()
+            ));
+        }
+        DaemonIdentity::Running(peer)
+    }
+
+    /// The verified daemon pid, `None` when no daemon runs. Panics when the
+    /// state cannot be established, rather than guessing.
+    pub fn verified_daemon_pid(&self) -> Option<i32> {
+        match self.daemon_identity() {
+            DaemonIdentity::Running(p) => Some(p),
+            DaemonIdentity::Absent => None,
+            DaemonIdentity::Unknown(why) => {
+                panic!("cannot verify the daemon of {}: {why}", self.path.display())
+            }
+        }
+    }
+
+    /// True when no daemon of ours serves this home: nothing listens, or
+    /// what listens is not a smiddy daemon whose pid file names it.
+    pub fn no_daemon(&self) -> bool {
+        !matches!(self.daemon_identity(), DaemonIdentity::Running(_))
     }
 
     /// Wait until `pid` exited. A daemon this home spawned is reaped through
@@ -170,10 +207,9 @@ impl Home {
         loop {
             {
                 let mut owned = self.owned.lock().unwrap();
-                if let Some(pos) = owned.iter().position(|d| d.0.id() as i32 == pid) {
+                if let Some(pos) = owned.iter().position(|d| d.pid() == pid) {
                     if owned[pos].0.try_wait().unwrap().is_some() {
-                        let d = owned.remove(pos);
-                        std::mem::forget(d);
+                        owned.remove(pos);
                         return true;
                     }
                 } else if !alive(pid) {
@@ -187,26 +223,41 @@ impl Home {
         }
     }
 
-    /// Signal the daemon that owns this home and wait until it is gone.
+    /// Signal the daemon serving this home and wait until it is gone. Only a
+    /// pid verified through the live socket (see `daemon_identity`) is ever
+    /// signalled; a daemon held as a Child is reaped through its handle.
+    /// When ownership cannot be verified nothing is signalled.
     pub fn kill_daemon(&self, signal: i32) {
-        let Some(pid) = self.verified_daemon_pid() else {
-            return;
+        let pid = match self.daemon_identity() {
+            DaemonIdentity::Running(p) => p,
+            DaemonIdentity::Absent => return,
+            DaemonIdentity::Unknown(why) => {
+                eprintln!(
+                    "not signalling any daemon for {}: {why}",
+                    self.path.display()
+                );
+                return;
+            }
         };
-        // A daemon we spawned directly is reaped through its Child handle.
         let mut owned = self.owned.lock().unwrap();
-        if let Some(pos) = owned.iter().position(|d| d.0.id() as i32 == pid) {
+        if let Some(pos) = owned.iter().position(|d| d.pid() == pid) {
             let mut d = owned.remove(pos);
+            drop(owned);
             unsafe { libc::kill(pid, signal) };
             let _ = d.0.wait();
-            std::mem::forget(d);
             return;
         }
         drop(owned);
         unsafe { libc::kill(pid, signal) };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && unsafe { libc::kill(pid, 0) } == 0 {
+        while Instant::now() < deadline && alive(pid) {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Kill a daemon this test holds directly and reap it.
+    pub fn kill_owned(&self, d: Daemon) {
+        drop(d);
     }
 
     /// Run a command with a deadline; kill and reap it if it hangs.
@@ -290,14 +341,70 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        self.kill_daemon(libc::SIGKILL);
+        // Daemons held as Children first, then a client-started one that the
+        // live socket identifies; nothing else is signalled.
         self.owned.lock().unwrap().clear();
+        self.kill_daemon(libc::SIGKILL);
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
-/// A daemon this test started; killed and reaped on drop.
+#[derive(Debug, PartialEq)]
+pub enum DaemonIdentity {
+    /// Nothing listens on the socket.
+    Absent,
+    /// Verified: peer credentials, hello and pid file agree.
+    Running(i32),
+    /// Could not be established; never act on it.
+    Unknown(String),
+}
+
+/// One bounded hello exchange that reports failures instead of panicking.
+fn hello_on(mut stream: UnixStream) -> Result<Value, String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    let req = json!({"id": 1, "type": "hello", "protocol": 1, "build": "test"});
+    writeln!(stream, "{req}").map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(stream.take(64 * 1024))
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if v["type"] == "hello" {
+        Ok(v)
+    } else {
+        Err(v.to_string())
+    }
+}
+
+/// Pid of the process at the other end of a connected Unix socket, from
+/// the kernel (SO_PEERCRED on Linux, LOCAL_PEERPID on macOS).
+pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    // A clone shares the file status flags; restore blocking mode after.
+    let s = stream.try_clone().ok()?;
+    s.set_nonblocking(true).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .ok()?;
+    let pid = rt.block_on(async move {
+        let t = tokio::net::UnixStream::from_std(s).ok()?;
+        t.peer_cred().ok()?.pid()
+    });
+    stream.set_nonblocking(false).ok()?;
+    pid
+}
+
+/// A daemon this test started; killed and reaped through its own handle on
+/// drop. It never signals anything but its Child.
 pub struct Daemon(pub Child);
+
+impl Daemon {
+    pub fn pid(&self) -> i32 {
+        self.0.id() as i32
+    }
+}
 
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -414,6 +521,22 @@ pub fn is_terminal(e: &Value) -> bool {
         e["kind"].as_str(),
         Some("attempt.settled" | "attempt.failed" | "attempt.cancelled" | "attempt.interrupted")
     )
+}
+
+/// Each frame's `text_start..text_end` covers exactly the text it holds,
+/// and frames follow each other without gaps.
+pub fn assert_frame_spans(events: &[Value]) {
+    let mut end = 0;
+    for f in events.iter().filter(|e| e["kind"] == "stream.frame") {
+        let text = smiddy::client::app::frame_text(&f["data"]);
+        let (s, e) = (
+            f["data"]["text_start"].as_u64().unwrap() as usize,
+            f["data"]["text_end"].as_u64().unwrap() as usize,
+        );
+        assert_eq!(s, end, "frame {} starts at {s}, expected {end}", f["seq"]);
+        assert_eq!(e - s, text.len(), "frame {} span vs its text", f["seq"]);
+        end = e;
+    }
 }
 
 pub fn frames_text(events: &[Value]) -> String {
