@@ -273,6 +273,39 @@ fn retry_then_immediate_detach_reports_a_running_retry() {
 }
 
 #[test]
+fn retry_or_send_then_immediate_detach_after_a_cancel_says_the_reply_runs() {
+    // QA: after a cancel, Ctrl+R (or Enter) with Ctrl+Q in one write exited
+    // silently while the new attempt ran.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let mut pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("connected", T);
+    pty.type_text("first #words=200 #delay=20\r");
+    pty.wait_for("word2", T);
+    pty.type_text("\x03");
+    pty.wait_for("Ctrl+R retries", T);
+    pty.type_text("\x12\x11");
+    assert!(pty.wait_exit(T).success());
+    pty.wait_for("The reply keeps running", T);
+    assert!(
+        !pty.contents().contains("was cancelled"),
+        "{}",
+        pty.contents()
+    );
+    home.wait_for_kind("attempt.retry_admitted", 1, T);
+    // The same for a new prompt sent right before detaching.
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.call(serde_json::json!({"type": "cancel", "session": s}));
+    home.wait_for_kind("attempt.cancelled", 2, T);
+    let mut pty = Pty::spawn(home.command(), 24, 140);
+    pty.wait_for("connected", T);
+    pty.type_text("next #words=200 #delay=20\r\x11");
+    assert!(pty.wait_exit(T).success());
+    pty.wait_for("The reply keeps running", T);
+}
+
+#[test]
 fn another_clients_retry_after_my_cancel_is_not_reported_as_cancelled() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
@@ -315,7 +348,7 @@ fn a_refused_client_sends_nothing_and_quits_without_losing_unseen_work() {
     let screen = refused.contents();
     assert!(!screen.contains("Enter send"), "{screen}");
     refused.type_text("never sent\r");
-    refused.wait_for("quitting discards it", T);
+    refused.wait_for("quitting discards your text", T);
     let screen = refused.contents();
     assert!(!screen.contains("waiting to be sent"), "{screen}");
     assert!(!screen.contains("kept"), "{screen}");

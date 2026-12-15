@@ -190,21 +190,44 @@ fn a_stop_notice_on_a_full_watcher_queue_is_delivered_after_the_backlog() {
     };
     wait("writer");
     wait("queue_full");
-    // Every event committed before the stop (the hung reply adds none).
-    let before_stop = home.events().len();
+    // The watch is now blocked sending a page it read earlier. Let the hung
+    // reply commit a keep-alive frame after that read, so an event exists
+    // that was committed before the stop but is not in the page in flight.
+    let last_seq = || home.events().last().unwrap()["seq"].as_i64().unwrap();
+    let seen = last_seq();
+    let deadline = std::time::Instant::now() + T;
+    while last_seq() <= seen {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no event after the scan"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The last event committed before the stop. The hung reply keeps
+    // committing keep-alive comment frames, so events committed after this
+    // point may legitimately precede the notice too.
+    let before_stop = home.events().last().unwrap()["seq"].as_i64().unwrap();
     let mut stopper = Client::connect(&home);
     assert_eq!(stopper.call(json!({"type": "stop"}))["type"], "stopping");
     // Give a notice queued at stop time every chance to be dropped.
     std::thread::sleep(Duration::from_millis(300));
     std::fs::write(gate.join("writer.release"), b"").unwrap();
-    let mut events = 0;
+    let mut seqs: Vec<i64> = Vec::new();
     let m = read_until(&mut watcher, Duration::from_secs(30), |m| {
         if m["type"] == "event" {
-            events += 1;
+            seqs.push(m["event"]["seq"].as_i64().unwrap());
         }
         m["type"] == "stopping"
     });
-    assert_eq!(events, before_stop, "every event before the notice");
+    // The notice comes after the whole backlog: every event up to the stop,
+    // in order and without gaps, and possibly later ones.
+    let expected: Vec<i64> = (1..=seqs.len() as i64).collect();
+    assert_eq!(seqs, expected, "events in order, without gaps");
+    assert!(
+        seqs.last().copied().unwrap_or(0) >= before_stop,
+        "the notice came before event {before_stop}: last {:?}",
+        seqs.last()
+    );
     assert_eq!(m["running"][0]["turn"], 61, "{m}");
     let mut cancel = home.command();
     cancel.arg("cancel");

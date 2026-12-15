@@ -445,7 +445,7 @@ impl App {
                 }
                 if !self.can_send() {
                     self.notify(
-                        "Nothing can be sent from this client. Copy your text if you need it: quitting discards it.",
+                        "Cannot send here; quitting discards your text.",
                         NoticeKind::Transient,
                     );
                     return Action::None;
@@ -548,7 +548,7 @@ impl App {
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let dim = Style::default().add_modifier(Modifier::DIM);
         let mut lines: Vec<Line<'static>> = Vec::new();
-        if self.turns.is_empty() && self.queued.is_none() {
+        if self.turns.is_empty() && self.queued.is_none() && self.can_send() {
             lines.push(Line::styled(
                 "Type a prompt and press Enter (Alt+Enter or Ctrl+J for a new line). Replies keep running if you detach.",
                 dim,
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(app.composer.text, "later");
         assert!(app.queued.is_none());
         let screen = render(&app, 160, 6);
-        assert!(screen.contains("quitting discards it"), "{screen}");
+        assert!(screen.contains("quitting discards your text"), "{screen}");
         assert!(!screen.contains("kept"), "{screen}");
     }
 
@@ -1093,6 +1093,26 @@ mod tests {
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         assert!(app.queued.is_none());
         assert!(!render(&app, 120, 8).contains("waiting to be sent"));
+    }
+
+    #[test]
+    fn a_client_that_cannot_send_says_so_in_full_at_80_columns_and_no_more() {
+        for link in [
+            Link::Stopped,
+            Link::Failed("the daemon is stopping; run `smiddy cancel`".into()),
+        ] {
+            let mut app = App::new();
+            app.link = link;
+            // No "type a prompt" invitation where nothing can be sent.
+            assert!(!render(&app, 80, 24).contains("Type a prompt"));
+            type_str(&mut app, "draft");
+            app.key(key(KeyCode::Enter));
+            let screen = render(&app, 80, 24);
+            assert!(
+                screen.contains("Cannot send here; quitting discards your text."),
+                "{screen}"
+            );
+        }
     }
 
     #[test]
@@ -1146,7 +1166,7 @@ mod tests {
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         let screen = render(&app, 200, 6);
         assert!(screen.contains("daemon stopped"), "{screen}");
-        assert!(screen.contains("quitting discards it"), "{screen}");
+        assert!(screen.contains("quitting discards your text"), "{screen}");
         assert!(!screen.contains("kept"), "{screen}");
         assert!(!screen.contains("stopping"), "{screen}");
         assert_eq!(app.composer.text, "hello");

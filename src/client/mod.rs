@@ -551,15 +551,25 @@ async fn run_loop(
             (Last::Cancelled(t, a), Some((lt, la, _))) if (*t, *a) == (lt, la) => {
                 exit.lines.push("The reply was cancelled.".into())
             }
-            (_, Some((_, _, TurnState::Waiting | TurnState::Streaming)))
-                if !matches!(app.link, Link::Stopped) =>
-            {
-                exit.lines
-                    .push("Detached. The reply keeps running; run `smiddy` to return to it.".into())
+            (last, latest) if !matches!(app.link, Link::Stopped) => {
+                let shown_running = matches!(
+                    latest,
+                    Some((_, _, TurnState::Waiting | TurnState::Streaming))
+                );
+                // An attempt this client just started whose events have not
+                // arrived yet: the local view still shows the turn (or its
+                // previous attempt) as ended.
+                let started_unseen = match (last, &latest) {
+                    (Last::Started(t, a), Some((lt, la, _))) => (*t, *a) != (*lt, *la),
+                    (Last::Started(..), None) => true,
+                    _ => false,
+                };
+                if shown_running || started_unseen {
+                    exit.lines.push(
+                        "Detached. The reply keeps running; run `smiddy` to return to it.".into(),
+                    )
+                }
             }
-            (Last::Started(..), None) if !matches!(app.link, Link::Stopped) => exit
-                .lines
-                .push("Detached. The reply keeps running; run `smiddy` to return to it.".into()),
             _ => {}
         }
     }

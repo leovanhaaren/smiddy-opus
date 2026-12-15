@@ -543,6 +543,10 @@ async fn watch_events(
     let _pending = NoticePending::new(&d);
     let mut notified = false;
     loop {
+        // Whether the stop was already requested when this scan began: only
+        // then has the scan covered every event committed before the stop,
+        // so the notice may follow it.
+        let stop_before_scan = *stop.borrow_and_update();
         loop {
             let scanned = if crate::hooks::hooks().watch_scan_fails() {
                 Err("test hook: watch scan failed".to_string())
@@ -590,7 +594,11 @@ async fn watch_events(
                 break;
             }
         }
-        if !notified && *stop.borrow_and_update() {
+        if !notified && !stop_before_scan && *stop.borrow() {
+            // The stop came during this scan: scan once more first.
+            continue;
+        }
+        if !notified && stop_before_scan {
             notified = true;
             let notice = ResponseEnvelope {
                 re: id,
