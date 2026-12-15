@@ -11,6 +11,8 @@ use ratatui::Frame;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
+use super::inspector::{Inspector, Outcome as InspectorOutcome, TurnHead};
+use crate::protocol::TurnSummary;
 use crate::store::Event;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +52,11 @@ pub enum Action {
     Cancel,
     Retry(i64),
     Quit,
+    /// Fetch an Inspector trace page of a turn after a seq.
+    Fetch {
+        turn: i64,
+        after: i64,
+    },
 }
 
 #[derive(Default)]
@@ -107,6 +114,9 @@ pub struct App {
     pub cursor_seq: i64,
     /// Lines scrolled up from the bottom; 0 follows the latest text.
     pub scroll_up: u16,
+    pub inspector: Option<Inspector>,
+    /// The turn at the bottom of the transcript view, when scrolled back.
+    viewed_turn: std::cell::Cell<Option<i64>>,
 }
 
 impl Default for App {
@@ -139,6 +149,97 @@ impl App {
             notice: None,
             cursor_seq: 0,
             scroll_up: 0,
+            inspector: None,
+            viewed_turn: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Replace the transcript with the daemon's turn summaries, consistent
+    /// with `high_water`; events after it follow through the watch.
+    pub fn apply_snapshot(&mut self, high_water: i64, turns: Vec<TurnSummary>) {
+        self.turns = turns
+            .into_iter()
+            .map(|t| Turn {
+                turn: t.turn,
+                prompt: t.prompt,
+                attempt: t.attempt,
+                reply: t.reply,
+                reasoning_bytes: t.reasoning_bytes,
+                state: state_of(&t.status, t.error),
+                superseded: t
+                    .superseded
+                    .into_iter()
+                    .map(|(a, text, s)| (a, text, state_of(&s, None)))
+                    .collect(),
+            })
+            .collect();
+        self.cursor_seq = high_water;
+        self.sync_heads();
+    }
+
+    fn heads(&self) -> Vec<TurnHead> {
+        self.turns
+            .iter()
+            .map(|t| TurnHead {
+                turn: t.turn,
+                prompt: t.prompt.clone(),
+                state: state_word(&t.state).to_string(),
+            })
+            .collect()
+    }
+
+    fn sync_heads(&mut self) {
+        let heads = self.heads();
+        if let Some(ins) = &mut self.inspector {
+            ins.set_heads(heads);
+        }
+    }
+
+    /// Ctrl+O: inspect the turn scrolled to, else the latest activity.
+    fn open_inspector(&mut self) -> Action {
+        let Some(session) = self.session.clone() else {
+            self.notice = Some("Not connected yet; nothing to inspect.".into());
+            return Action::None;
+        };
+        let Some(last) = self.turns.last().map(|t| t.turn) else {
+            self.notice = Some("Nothing to inspect yet.".into());
+            return Action::None;
+        };
+        let (turn, latest) = match self.viewed_turn.get() {
+            Some(t) if self.scroll_up > 0 => (t, false),
+            _ => (last, true),
+        };
+        let mut ins = Inspector::open(session, self.heads(), turn, latest);
+        let fetch = ins.wanted();
+        self.inspector = Some(ins);
+        match fetch {
+            Some((turn, after)) => Action::Fetch { turn, after },
+            None => Action::None,
+        }
+    }
+
+    /// After a lost trace request or a reconnect: what to fetch now.
+    pub fn trace_retry(&mut self, failed: Option<i64>) -> Action {
+        let Some(ins) = &mut self.inspector else {
+            return Action::None;
+        };
+        if let Some(t) = failed {
+            ins.page_failed(t);
+        }
+        match ins.wanted() {
+            Some((turn, after)) => Action::Fetch { turn, after },
+            None => Action::None,
+        }
+    }
+
+    /// A trace page for the Inspector arrived.
+    pub fn trace_page(&mut self, turn: i64, events: Vec<Event>, full: bool) -> Action {
+        match &mut self.inspector {
+            Some(ins) => match ins.page(turn, events, full) {
+                InspectorOutcome::Fetch { turn, after } => Action::Fetch { turn, after },
+                _ => Action::None,
+            },
+            None => Action::None,
         }
     }
 
@@ -164,8 +265,26 @@ impl App {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(ins) = &mut self.inspector {
+            return match key.code {
+                KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
+                KeyCode::Char('o') if ctrl => {
+                    self.inspector = None;
+                    Action::None
+                }
+                _ => match ins.key(key) {
+                    InspectorOutcome::Close => {
+                        self.inspector = None;
+                        Action::None
+                    }
+                    InspectorOutcome::Fetch { turn, after } => Action::Fetch { turn, after },
+                    InspectorOutcome::None => Action::None,
+                },
+            };
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
+            KeyCode::Char('o') if ctrl => self.open_inspector(),
             KeyCode::Char('c') if ctrl => {
                 if self.running() {
                     Action::Cancel
@@ -247,6 +366,16 @@ impl App {
             return;
         }
         self.cursor_seq = e.seq;
+        self.apply_transcript(e);
+        if e.kind != "stream.frame" {
+            self.sync_heads();
+        }
+        if let Some(ins) = &mut self.inspector {
+            ins.live(e);
+        }
+    }
+
+    fn apply_transcript(&mut self, e: &Event) {
         let turn_no = e.turn.unwrap_or(0);
         let attempt = e.attempt.unwrap_or(1);
         if e.kind == "turn.admitted" {
@@ -375,6 +504,14 @@ impl App {
 
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
+        if let Some(ins) = &self.inspector {
+            let mut status = self.status_text();
+            if let Some(n) = &self.notice {
+                status = format!("{n} · {status}");
+            }
+            ins.draw(f, area, &status);
+            return;
+        }
         let composer_h = composer_height(&self.composer.text, area.width);
         let [main, status, composer] = Layout::vertical([
             Constraint::Min(1),
@@ -389,15 +526,21 @@ impl App {
         let max_scroll = total.saturating_sub(main.height);
         let scroll = max_scroll.saturating_sub(self.scroll_up.min(max_scroll));
         f.render_widget(para.scroll((scroll, 0)), main);
+        self.viewed_turn
+            .set(self.turn_at_line(main.width, scroll + main.height.saturating_sub(1)));
 
         let mut status_line = self.status_text();
         if let Some(n) = &self.notice {
             status_line = format!("{n} · {status_line}");
         }
         let hints = if self.running() {
-            "Ctrl+C cancel · Ctrl+Q detach"
+            "Ctrl+C cancel · Ctrl+O inspect · Ctrl+Q detach"
+        } else if self.retryable().is_some() {
+            "Enter send · Ctrl+R retry · Ctrl+O inspect · Ctrl+Q detach"
+        } else if !self.turns.is_empty() {
+            "Enter send · Ctrl+O inspect · Ctrl+Q detach"
         } else {
-            "Enter send · Ctrl+R retry · Ctrl+Q detach"
+            "Enter send · Ctrl+Q detach"
         };
         let width = status.width as usize;
         let room = width.saturating_sub(hints.width() + 1);
@@ -429,6 +572,55 @@ impl App {
                 inner.y + row.min(inner.height - 1),
             ));
         }
+    }
+}
+
+impl App {
+    /// The turn whose text covers wrapped line `line` of the transcript.
+    fn turn_at_line(&self, width: u16, line: u16) -> Option<i64> {
+        let mut seen = 0usize;
+        let mut found = None;
+        let lines = self.transcript_with_turns();
+        for (l, turn) in lines {
+            seen += Paragraph::new(l)
+                .wrap(Wrap { trim: false })
+                .line_count(width)
+                .max(1);
+            if turn.is_some() {
+                found = turn;
+            }
+            if seen > line as usize {
+                break;
+            }
+        }
+        found
+    }
+
+    fn transcript_with_turns(&self) -> Vec<(Line<'static>, Option<i64>)> {
+        // Mirror `transcript`: blank separators then each turn's lines.
+        let lines = self.transcript();
+        let mut owners = Vec::with_capacity(lines.len());
+        let mut turn_iter = self.turns.iter().map(|t| t.turn);
+        let mut current: Option<i64> = None;
+        for l in &lines {
+            let starts_turn = l.spans.first().is_some_and(|s| s.content == "you: ");
+            if starts_turn {
+                current = turn_iter.next().or(current);
+            }
+            owners.push(current);
+        }
+        lines.into_iter().zip(owners).collect()
+    }
+}
+
+fn state_of(status: &str, error: Option<String>) -> TurnState {
+    match status {
+        "admitted" => TurnState::Waiting,
+        "running" => TurnState::Streaming,
+        "done" => TurnState::Done,
+        "failed" => TurnState::Failed(error.unwrap_or_else(|| "unknown error".into())),
+        "cancelled" => TurnState::Cancelled,
+        _ => TurnState::Interrupted,
     }
 }
 

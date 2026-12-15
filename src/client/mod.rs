@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod conn;
+pub mod inspector;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +41,11 @@ enum Msg {
         result: Result<Response, String>,
     },
     Reply(Result<Response, String>),
+    Snapshot(Arc<Conn>, Result<Response, String>),
+    Trace {
+        turn: i64,
+        result: Result<Response, String>,
+    },
 }
 
 /// Restores the terminal even when the client panics or errors out.
@@ -171,6 +177,26 @@ fn spawn_watch(conn: Arc<Conn>, session: String, after: i64, tx: mpsc::Unbounded
     });
 }
 
+fn spawn_trace(
+    conn: Arc<Conn>,
+    session: String,
+    turn: i64,
+    after: i64,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    tokio::spawn(async move {
+        let result = conn
+            .request(Request::Trace {
+                session,
+                turn,
+                after,
+                limit: inspector::TRACE_PAGE,
+            })
+            .await;
+        let _ = tx.send(Msg::Trace { turn, result });
+    });
+}
+
 fn spawn_request(conn: Arc<Conn>, req: Request, tx: mpsc::UnboundedSender<Msg>) {
     tokio::spawn(async move {
         let _ = tx.send(Msg::Reply(conn.request(req).await));
@@ -264,6 +290,11 @@ async fn run_loop(
                             );
                         }
                     }
+                    Action::Fetch { turn, after } => {
+                        if let (Some(c), Some(s)) = (&conn, &app.session) {
+                            spawn_trace(c.clone(), s.clone(), turn, after, tx.clone());
+                        }
+                    }
                     Action::None => {}
                 },
                 Msg::Resize => {}
@@ -274,7 +305,20 @@ async fn run_loop(
                         build: c.daemon_build.clone(),
                     };
                     app.session = Some(session.clone());
-                    spawn_watch(c.clone(), session.clone(), app.cursor_seq, tx.clone());
+                    if app.cursor_seq == 0 {
+                        // First attach: summaries at a consistent H, then
+                        // only events after H, instead of replaying history.
+                        let (c2, tx2, s2) = (c.clone(), tx.clone(), session.clone());
+                        tokio::spawn(async move {
+                            let r = c2.request(Request::Snapshot { session: s2 }).await;
+                            let _ = tx2.send(Msg::Snapshot(c2, r));
+                        });
+                    } else {
+                        spawn_watch(c.clone(), session.clone(), app.cursor_seq, tx.clone());
+                    }
+                    if let Action::Fetch { turn, after } = app.trace_retry(None) {
+                        spawn_trace(c.clone(), session.clone(), turn, after, tx.clone());
+                    }
                     // Resolve an uncertain submit by asking, never by resending.
                     if let Some((id, text)) = unacked.clone() {
                         let c2 = c.clone();
@@ -346,6 +390,53 @@ async fn run_loop(
                     }
                     unacked = None;
                 }
+                Msg::Snapshot(c, r) => match (r, &app.session) {
+                    (
+                        Ok(Response::Snapshot {
+                            high_water,
+                            turns,
+                            session,
+                        }),
+                        Some(s),
+                    ) if &session == s => {
+                        app.apply_snapshot(high_water, turns);
+                        spawn_watch(c, session, app.cursor_seq, tx.clone());
+                    }
+                    (Ok(Response::Error { message, .. }), _) => {
+                        app.notice = Some(message);
+                        spawn_watch(
+                            c,
+                            app.session.clone().unwrap_or_default(),
+                            app.cursor_seq,
+                            tx.clone(),
+                        );
+                    }
+                    // Connection lost; the watch end triggers a reconnect.
+                    _ => spawn_watch(
+                        c,
+                        app.session.clone().unwrap_or_default(),
+                        app.cursor_seq,
+                        tx.clone(),
+                    ),
+                },
+                Msg::Trace { turn, result } => match result {
+                    Ok(Response::Events { events, .. }) => {
+                        let full = events.len() as u32 >= inspector::TRACE_PAGE;
+                        if let Action::Fetch { turn, after } = app.trace_page(turn, events, full) {
+                            if let (Some(c), Some(s)) = (&conn, &app.session) {
+                                spawn_trace(c.clone(), s.clone(), turn, after, tx.clone());
+                            }
+                        }
+                    }
+                    Ok(Response::Error { message, .. }) => {
+                        app.notice = Some(message);
+                        app.trace_retry(Some(turn));
+                    }
+                    // Lost with the connection; asked again after reconnect.
+                    _ => {
+                        app.trace_retry(Some(turn));
+                    }
+                },
                 Msg::Reply(r) => {
                     if let Ok(Response::Error { message, .. }) = r {
                         app.notice = Some(message);

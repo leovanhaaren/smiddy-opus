@@ -2,6 +2,7 @@
 
 A small coding-agent harness in Rust: one binary that is both a terminal client and the persistent local daemon doing the work.
 Story S1 gives a streamed conversation you can leave and return to, recorded in an append-only SQLite event log.
+Story S2 adds the Inspector over that log and offline replay of a recorded turn.
 
 ## Try it
 
@@ -13,6 +14,11 @@ export OPENROUTER_API_KEY=...   # read by the daemon only
 
 The first `smiddy` starts the daemon in the background; later ones attach to it.
 Keys: Enter sends, Ctrl+C cancels the running reply, Ctrl+R retries an interrupted, failed or cancelled reply, Ctrl+Q detaches (the reply keeps running), PageUp/PageDown scroll.
+
+Ctrl+O opens the Inspector at the latest activity, or at the turn you scrolled to.
+In it, Up/Down move, Right/Enter drill in (on a chunk: expand it, then show its event JSON; `j` jumps to the JSON), Left collapses, End follows the latest chunk and Esc goes back one level.
+
+`smiddy replay` replays the latest turn offline with a simulated provider in a temporary store and reports whether the request digest, chunk order and end state match; see `smiddy replay --help`.
 
 `smiddy status` shows the daemon, `smiddy stop` stops it after running replies finish.
 
@@ -41,6 +47,7 @@ The socket grants control of the daemon to your user; smiddy is not a sandbox.
 ```sh
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 bench/startup.sh --out /tmp/bench.json   # startup and memory baseline, see bench/RESULTS.md
+bench/batching.sh --out /tmp/batch.json  # stream row batching comparison
 ```
 
 Tests and the bench run the real binary against a local fixture provider on a loopback port; nothing contacts a real model.

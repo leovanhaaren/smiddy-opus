@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### S2 - Inspect a live reply
+
+You can now try:
+
+- Press Ctrl+O while a reply streams, or after it finished, to open the Inspector at the latest activity.
+  Scroll the conversation back first to inspect that turn instead.
+- Walk the reply as turn, step, attempt, block and timed chunk: Right or Enter drills in, Left collapses, End follows the latest chunk, Esc goes back one level.
+  Each chunk shows its address (session, turn, step, attempt, seq, ordinal) and its time as the attempt's start plus an offset.
+- Press Enter on a chunk to expand it, and Enter or `j` again for its event JSON. Terminal control characters show escaped in every view.
+- Run `smiddy stop`, start `smiddy` again and find the same chunk at the same address with the same time.
+- Run `smiddy replay` to replay the latest turn offline through the runner with a simulated provider, at its original timing or `--speed 10`.
+  It checks the request digest, the chunk order and the end state; `--cut N` rehearses a stream that breaks off, which ends interrupted.
+  `--save FILE` writes the recording and `--from FILE` replays one.
+
+The client now attaches with turn summaries and loads a turn's full trace only when you open it in the Inspector.
+A client that stops reading is disconnected instead of buffered without bound; on reconnect it continues after the last event it received.
+
 ### S1 - Leave a reply running
 
 You can now try:

@@ -5,6 +5,7 @@ const USAGE: &str = "usage: smiddy [command]
   (none)    open the conversation, starting the daemon if needed
   status    show whether the daemon is running
   stop      stop the daemon after running replies finish
+  replay    replay a recorded turn offline (see `smiddy replay --help`)
   daemon    run the daemon in the foreground (normally started for you)
   version   print the build
 
@@ -17,6 +18,7 @@ fn main() -> ExitCode {
         Some("daemon") => smiddy::daemon::run(),
         Some("status") => status(false),
         Some("stop") => status(true),
+        Some("replay") => smiddy::replay::main(&args[1..]),
         Some("version" | "--version" | "-V") => {
             println!(
                 "smiddy {} (protocol {})",

@@ -46,9 +46,22 @@ pub enum Request {
         after: i64,
         limit: u32,
     },
+    /// Committed events of one turn after a cursor: an Inspector trace page.
+    Trace {
+        session: String,
+        turn: i64,
+        after: i64,
+        limit: u32,
+    },
+    /// Turn summaries consistent with the high-water seq `H` they carry.
+    Snapshot {
+        session: String,
+    },
     Watch {
         session: String,
         after: i64,
+        #[serde(default)]
+        filter: WatchFilter,
     },
     Status,
     Stop,
@@ -85,6 +98,11 @@ pub enum Response {
     Event {
         event: Event,
     },
+    Snapshot {
+        session: String,
+        high_water: i64,
+        turns: Vec<TurnSummary>,
+    },
     Status {
         pid: u32,
         build: String,
@@ -96,6 +114,43 @@ pub enum Response {
         code: String,
         message: String,
     },
+}
+
+/// Which events a watch delivers. Each watch keeps its own cursor.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchFilter {
+    /// Every committed event of the session.
+    #[default]
+    All,
+    /// Lifecycle events only, without `stream.frame` trace rows.
+    Summary,
+}
+
+impl WatchFilter {
+    pub fn admits(self, kind: &str) -> bool {
+        match self {
+            WatchFilter::All => true,
+            WatchFilter::Summary => kind != "stream.frame",
+        }
+    }
+}
+
+/// What a transcript needs of one turn, without its trace.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TurnSummary {
+    pub turn: i64,
+    pub prompt: String,
+    pub attempt: i64,
+    /// admitted, running, done, failed, cancelled or interrupted.
+    pub status: String,
+    pub reply: String,
+    pub reasoning_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Earlier attempts: (attempt, visible text, status).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<(i64, String, String)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

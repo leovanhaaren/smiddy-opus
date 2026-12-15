@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::ids::now_ms;
+use crate::protocol::{TurnSummary, WatchFilter};
 
 pub const SCHEMA_VERSION: i64 = 1;
 pub const EVENT_VERSION: u32 = 1;
@@ -93,6 +94,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              data TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS events_session_seq ON events(session, seq);
+         CREATE INDEX IF NOT EXISTS events_session_turn_seq ON events(session, turn, seq);
          CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
              BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
          CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
@@ -320,10 +322,185 @@ impl Store {
         .await
     }
 
+    /// The next page of a watch through its filter.
+    pub async fn watch_page(
+        &self,
+        session: String,
+        after: i64,
+        limit: u32,
+        filter: WatchFilter,
+    ) -> Result<Vec<Event>, String> {
+        if filter == WatchFilter::All {
+            return self.events_after(session, after, limit).await;
+        }
+        self.read(move |c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {EVENT_COLUMNS} FROM events WHERE session = ?1 AND seq > ?2
+                   AND kind <> 'stream.frame' ORDER BY seq LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![session, after, limit], row_to_event)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// One Inspector trace page: committed events of one turn after `after`.
+    pub async fn trace(
+        &self,
+        session: String,
+        turn: i64,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<Event>, String> {
+        self.read(move |c| trace_page(c, &session, turn, after, limit))
+            .await
+    }
+
+    /// Turn summaries and the high-water seq they are consistent with, read
+    /// in one transaction so no commit falls between them.
+    pub async fn snapshot(&self, session: String) -> Result<(i64, Vec<TurnSummary>), String> {
+        self.read(move |c| {
+            c.execute_batch("BEGIN")?;
+            let out = snapshot_in(c, &session);
+            // End the read transaction on every path: the connection goes
+            // back to the pool.
+            let end = c.execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" });
+            let out = out?;
+            end?;
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn high_water(&self) -> Result<i64, String> {
         self.read(|c| c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0)))
             .await
     }
+}
+
+pub fn trace_page(
+    c: &Connection,
+    session: &str,
+    turn: i64,
+    after: i64,
+    limit: u32,
+) -> rusqlite::Result<Vec<Event>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {EVENT_COLUMNS} FROM events WHERE session = ?1 AND turn = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(params![session, turn, after, limit], row_to_event)?;
+    rows.collect()
+}
+
+fn snapshot_in(c: &Connection, session: &str) -> rusqlite::Result<(i64, Vec<TurnSummary>)> {
+    let high_water: i64 =
+        c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let mut stmt = c.prepare_cached(
+        "SELECT t.turn, t.text, t.attempts, t.status, a.text, a.reasoning
+         FROM turns t LEFT JOIN answers a
+           ON a.session = t.session AND a.turn = t.turn AND a.attempt = t.attempts
+         WHERE t.session = ?1 ORDER BY t.turn",
+    )?;
+    type Row = (i64, String, i64, String, Option<String>, Option<String>);
+    let rows: Vec<Row> = stmt
+        .query_map([session], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut turns = Vec::with_capacity(rows.len());
+    for (turn, prompt, attempts, status, answer, reasoning) in rows {
+        // Settled answers are read whole; only unsettled attempts need their frames.
+        let (reply, reasoning_bytes) = match (answer, reasoning) {
+            (Some(a), Some(r)) => (a, r.len()),
+            _ => attempt_text(c, session, turn, attempts)?,
+        };
+        let mut superseded = Vec::new();
+        for a in 1..attempts {
+            let (text, _) = attempt_text(c, session, turn, a)?;
+            let (state, _) = attempt_end(c, session, turn, a)?;
+            superseded.push((a, text, state));
+        }
+        let error = if status == "failed" {
+            attempt_end(c, session, turn, attempts)?.1
+        } else {
+            None
+        };
+        turns.push(TurnSummary {
+            turn,
+            prompt,
+            attempt: attempts,
+            status,
+            reply,
+            reasoning_bytes,
+            error,
+            superseded,
+        });
+    }
+    Ok((high_water, turns))
+}
+
+fn attempt_text(
+    c: &Connection,
+    session: &str,
+    turn: i64,
+    attempt: i64,
+) -> rusqlite::Result<(String, usize)> {
+    let mut stmt = c.prepare_cached(
+        "SELECT data FROM events WHERE session = ?1 AND turn = ?2 AND attempt = ?3
+           AND kind = 'stream.frame' ORDER BY seq",
+    )?;
+    let mut text = String::new();
+    let mut reasoning = 0;
+    let rows = stmt.query_map(params![session, turn, attempt], |r| r.get::<_, String>(0))?;
+    for data in rows {
+        let v: Value = serde_json::from_str(&data?).unwrap_or(Value::Null);
+        for chunk in v["chunks"].as_array().into_iter().flatten() {
+            match chunk["k"].as_str() {
+                Some("text") => text.push_str(chunk["t"].as_str().unwrap_or("")),
+                Some("reasoning") => reasoning += chunk["t"].as_str().map_or(0, str::len),
+                _ => {}
+            }
+        }
+    }
+    Ok((text, reasoning))
+}
+
+/// The terminal state word of an attempt and its error message, if any.
+fn attempt_end(
+    c: &Connection,
+    session: &str,
+    turn: i64,
+    attempt: i64,
+) -> rusqlite::Result<(String, Option<String>)> {
+    let found: Option<(String, String)> = c
+        .query_row(
+            "SELECT kind, data FROM events WHERE session = ?1 AND turn = ?2 AND attempt = ?3
+               AND kind IN ('attempt.settled','attempt.failed','attempt.cancelled','attempt.interrupted')
+             ORDER BY seq LIMIT 1",
+            params![session, turn, attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match found {
+        Some((kind, data)) => {
+            let state = match kind.as_str() {
+                "attempt.settled" => "done",
+                "attempt.failed" => "failed",
+                "attempt.cancelled" => "cancelled",
+                _ => "interrupted",
+            };
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            (state.to_string(), v["error"].as_str().map(str::to_string))
+        }
+        None => ("running".to_string(), None),
+    })
 }
 
 fn restrict(path: &Path) {

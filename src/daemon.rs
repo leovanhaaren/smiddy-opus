@@ -17,7 +17,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::ids::BUILD;
 use crate::paths::{euid, socket_state, Paths, SocketState};
 use crate::protocol::{
-    read_line, write_json, Request, RequestEnvelope, Response, ResponseEnvelope, PROTOCOL,
+    read_line, write_json, Request, RequestEnvelope, Response, ResponseEnvelope, WatchFilter,
+    PROTOCOL,
 };
 use crate::session;
 use crate::store::Store;
@@ -33,10 +34,29 @@ pub struct Daemon {
     pub running: Mutex<HashMap<String, Running>>,
     pub stopping: AtomicBool,
     pub stop_signal: tokio::sync::Notify,
+    /// Where attempts get their stream: the configured provider, or a
+    /// recorded one for offline replay.
+    pub route: Route,
+}
+
+pub enum Route {
+    Http,
+    Simulated(Arc<crate::replay::SimProvider>),
 }
 
 const WATCH_PAGE: u32 = 512;
 const HEARTBEAT: Duration = Duration::from_secs(1);
+/// A client whose outbound queue stays full this long is disconnected. It
+/// reconnects and scans after its cursor, so it loses no committed event.
+const SLOW_CLIENT: Duration = Duration::from_secs(10);
+
+fn slow_client_limit() -> Duration {
+    std::env::var("SMIDDY_TEST_SLOW_CLIENT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(SLOW_CLIENT)
+}
 
 /// Exit code of a daemon that lost the start race; not an error.
 pub const LOST_RACE: i32 = 0;
@@ -104,6 +124,7 @@ pub fn run() -> Result<i32, String> {
             running: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             stop_signal: tokio::sync::Notify::new(),
+            route: Route::Http,
         });
         session::recover(&daemon).await?;
         crate::ids::log_line(&format!(
@@ -156,7 +177,7 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
     // Bounded: a client that stops reading slows only its own watch.
-    let (tx, mut rx) = mpsc::channel::<ResponseEnvelope>(256);
+    let (tx, mut rx) = mpsc::channel::<ResponseEnvelope>(64);
     let writer = tokio::spawn(async move {
         let mut w = w;
         while let Some(msg) = rx.recv().await {
@@ -168,10 +189,19 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
 
     let mut greeted = false;
     let mut watches: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let laggard = Arc::new(tokio::sync::Notify::new());
+    let mut lagged = false;
     loop {
-        let line = match read_line(&mut reader).await {
-            Ok(Some(l)) => l,
-            _ => break,
+        let line = tokio::select! {
+            l = read_line(&mut reader) => match l {
+                Ok(Some(l)) => l,
+                _ => break,
+            },
+            _ = laggard.notified() => {
+                crate::ids::log_line("disconnecting a client that stopped reading its watch");
+                lagged = true;
+                break;
+            }
         };
         let env: RequestEnvelope = match serde_json::from_slice(&line) {
             Ok(e) => e,
@@ -221,12 +251,21 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                 .await;
             continue;
         }
-        if let Request::Watch { session, after } = env.body {
-            let d = d.clone();
-            let tx = tx.clone();
-            watches.push(tokio::spawn(async move {
-                watch_events(d, tx, id, session, after).await
-            }));
+        if let Request::Watch {
+            session,
+            after,
+            filter,
+        } = env.body
+        {
+            let w = Watcher {
+                d: d.clone(),
+                tx: tx.clone(),
+                id,
+                session,
+                filter,
+                laggard: laggard.clone(),
+            };
+            watches.push(tokio::spawn(async move { w.run(after).await }));
             continue;
         }
         let body = handle(&d, env.body).await;
@@ -238,6 +277,10 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
         w.abort();
     }
     drop(tx);
+    // A laggard's writer may be stuck on a full socket; do not wait for it.
+    if lagged {
+        writer.abort();
+    }
     let _ = writer.await;
 }
 
@@ -287,6 +330,29 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
                 Err(e) => Response::error("storage", e),
             }
         }
+        Request::Trace {
+            session,
+            turn,
+            after,
+            limit,
+        } => {
+            let limit = limit.clamp(1, WATCH_PAGE);
+            match d.store.trace(session, turn, after, limit).await {
+                Ok(events) => match d.store.high_water().await {
+                    Ok(high_water) => Response::Events { events, high_water },
+                    Err(e) => Response::error("storage", e),
+                },
+                Err(e) => Response::error("storage", e),
+            }
+        }
+        Request::Snapshot { session } => match d.store.snapshot(session.clone()).await {
+            Ok((high_water, turns)) => Response::Snapshot {
+                session,
+                high_water,
+                turns,
+            },
+            Err(e) => Response::error("storage", e),
+        },
         Request::Watch { .. } => Response::error("invalid", "watch is handled per connection"),
         Request::Status => {
             let running = d.running.lock().unwrap().keys().cloned().collect();
@@ -317,59 +383,76 @@ fn unavailable(d: &Daemon) -> Response {
     }
 }
 
-/// Stream committed events after a cursor: subscribe to change hints first,
-/// then scan; rescan on every hint, lag or heartbeat. Hints may be dropped,
-/// committed events never are, since the cursor only advances by scanning.
-async fn watch_events(
+/// One watch: committed events of a session after its own cursor, through
+/// its own filter.
+struct Watcher {
     d: Arc<Daemon>,
     tx: mpsc::Sender<ResponseEnvelope>,
     id: u64,
     session: String,
-    mut cursor: i64,
-) {
-    let mut hints = d.store.subscribe();
-    loop {
+    filter: WatchFilter,
+    laggard: Arc<tokio::sync::Notify>,
+}
+
+impl Watcher {
+    /// Subscribe to change hints first, then scan; rescan on every hint, lag
+    /// or heartbeat. Hints may be dropped, committed events never are, since
+    /// the cursor only advances through scanned pages. Each page is read and
+    /// its reader returned before waiting on the client.
+    async fn run(self, mut cursor: i64) {
+        let mut hints = self.d.store.subscribe();
+        let limit = slow_client_limit();
         loop {
-            let page = match d
-                .store
-                .events_after(session.clone(), cursor, WATCH_PAGE)
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx
-                        .send(ResponseEnvelope {
-                            re: id,
-                            body: Response::error("storage", e),
-                        })
-                        .await;
-                    return;
-                }
-            };
-            let full = page.len() as u32 == WATCH_PAGE;
-            for event in page {
-                cursor = event.seq;
-                if tx
-                    .send(ResponseEnvelope {
-                        re: id,
-                        body: Response::Event { event },
-                    })
+            loop {
+                let page = match self
+                    .d
+                    .store
+                    .watch_page(self.session.clone(), cursor, WATCH_PAGE, self.filter)
                     .await
-                    .is_err()
                 {
-                    return;
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = self.send(Response::error("storage", e), limit).await;
+                        return;
+                    }
+                };
+                let full = page.len() as u32 == WATCH_PAGE;
+                for event in page {
+                    cursor = event.seq;
+                    if !self.send(Response::Event { event }, limit).await {
+                        return;
+                    }
+                }
+                if !full {
+                    break;
                 }
             }
-            if !full {
-                break;
+            loop {
+                let wait = tokio::time::timeout(HEARTBEAT, hints.recv()).await;
+                match wait {
+                    Ok(Ok(e))
+                        if e.session != self.session
+                            || e.seq <= cursor
+                            || !self.filter.admits(&e.kind) =>
+                    {
+                        continue
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                    _ => break,
+                }
             }
         }
-        loop {
-            let wait = tokio::time::timeout(HEARTBEAT, hints.recv()).await;
-            match wait {
-                Ok(Ok(e)) if e.session != session || e.seq <= cursor => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) => return,
-                _ => break,
+    }
+
+    /// False when the client is gone or too slow; a slow one is disconnected.
+    async fn send(&self, body: Response, limit: Duration) -> bool {
+        let msg = ResponseEnvelope { re: self.id, body };
+        match tokio::time::timeout(limit, self.tx.send(msg)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                self.laggard.notify_one();
+                false
             }
         }
     }

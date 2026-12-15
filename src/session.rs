@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::config::{load_inputs, resolve_credential, Config, Inputs};
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, Route};
 use crate::ids::{new_id, now_ms, sha256_hex};
 use crate::protocol::Response;
-use crate::providers::chat::{ChatDecoder, Delta, Settled};
+use crate::providers::chat::{ChatDecoder, DecodeError, Delta, Settled};
 use crate::providers::{request_body, request_digest, send, Message};
 use crate::store::{append, Event, NewEvent};
 
@@ -344,9 +344,30 @@ enum Outcome {
     Settled(Settled),
     Failed(String),
     Cancelled,
+    /// A simulated provider's recording ended before the stream finished.
+    Interrupted(String),
 }
 
-async fn run_attempt(
+/// Where an attempt's stream bytes come from.
+enum Body {
+    Http(reqwest::Response),
+    Sim(crate::replay::SimStream),
+}
+
+impl Body {
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Body::Http(r) => r
+                .chunk()
+                .await
+                .map(|c| c.map(|b| b.to_vec()))
+                .map_err(|e| crate::providers::describe_transport(&e)),
+            Body::Sim(s) => Ok(s.next().await),
+        }
+    }
+}
+
+pub async fn run_attempt(
     d: &Arc<Daemon>,
     session: &str,
     turn: i64,
@@ -470,19 +491,28 @@ async fn stream(
         Ok(p) => p.clone(),
         Err(e) => return Outcome::Failed(e),
     };
-    let key = match resolve_credential(&d.paths, &profile.credential) {
-        Ok(k) => k,
-        Err(e) => return Outcome::Failed(e),
+    let mut resp = match &d.route {
+        Route::Simulated(sim) => match sim.take(&start.body) {
+            Ok(s) => Body::Sim(s),
+            Err(e) => return Outcome::Failed(e),
+        },
+        Route::Http => {
+            let key = match resolve_credential(&d.paths, &profile.credential) {
+                Ok(k) => k,
+                Err(e) => return Outcome::Failed(e),
+            };
+            let resp = tokio::select! {
+                r = send(&d.http, &profile, &key, &start.body) => r,
+                _ = cancelled(cancel) => return Outcome::Cancelled,
+            };
+            drop(key);
+            match resp {
+                Ok(r) => Body::Http(r),
+                Err(e) => return Outcome::Failed(e.to_string()),
+            }
+        }
     };
-    let resp = tokio::select! {
-        r = send(&d.http, &profile, &key, &start.body) => r,
-        _ = cancelled(cancel) => return Outcome::Cancelled,
-    };
-    drop(key);
-    let mut resp = match resp {
-        Ok(r) => r,
-        Err(e) => return Outcome::Failed(e.to_string()),
-    };
+    let simulated = matches!(resp, Body::Sim(_));
     let mut decoder = ChatDecoder::new();
     loop {
         let deadline = frames.deadline();
@@ -510,10 +540,15 @@ async fn stream(
             Ok(None) => {
                 return match decoder.finish() {
                     Ok(s) => Outcome::Settled(s),
+                    // A recording that stops early is a daemon that stopped,
+                    // not a provider that failed.
+                    Err(DecodeError::Truncated) if simulated => {
+                        Outcome::Interrupted("the recording ends before the stream finished".into())
+                    }
                     Err(e) => Outcome::Failed(e.to_string()),
-                }
+                };
             }
-            Err(e) => return Outcome::Failed(crate::providers::describe_transport(&e)),
+            Err(e) => return Outcome::Failed(e),
         }
     }
 }
@@ -691,6 +726,11 @@ async fn terminal(
                 }
                 Outcome::Failed(e) => ("attempt.failed", "failed", (json!({ "error": e }), None)),
                 Outcome::Cancelled => ("attempt.cancelled", "cancelled", (json!({}), None)),
+                Outcome::Interrupted(reason) => (
+                    "attempt.interrupted",
+                    "interrupted",
+                    (json!({ "reason": reason, "retry": "explicit" }), None),
+                ),
             };
             let (data, settled) = data;
             let ev = append(

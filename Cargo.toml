@@ -26,6 +26,10 @@ vt100 = "0.16"
 name = "startup_bench"
 path = "bench/startup.rs"
 
+[[example]]
+name = "batching_bench"
+path = "bench/batching.rs"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

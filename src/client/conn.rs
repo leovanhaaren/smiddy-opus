@@ -136,7 +136,15 @@ impl Conn {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         self.watches.lock().unwrap().insert(id, tx);
-        self.send(id, Request::Watch { session, after }).await?;
+        self.send(
+            id,
+            Request::Watch {
+                session,
+                after,
+                filter: crate::protocol::WatchFilter::All,
+            },
+        )
+        .await?;
         Ok(rx)
     }
 
