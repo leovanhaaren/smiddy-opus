@@ -13,6 +13,17 @@ Data lives in SMIDDY_HOME (default ~/.smiddy).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Control commands take no arguments; anything extra (`--help`, a
+    // session id) is refused before anything is sent to the daemon.
+    if let Some(cmd @ ("status" | "stop" | "cancel")) = args.first().map(String::as_str) {
+        if args.len() > 1 {
+            eprintln!(
+                "smiddy: `{cmd}` takes no arguments (got {:?})\n\n{USAGE}",
+                &args[1..]
+            );
+            return ExitCode::from(2);
+        }
+    }
     let result = match args.first().map(String::as_str) {
         None => smiddy::client::run().map(|_| 0),
         Some("daemon") => smiddy::daemon::run(),

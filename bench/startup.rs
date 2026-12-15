@@ -61,18 +61,21 @@ fn rss_kib(pid: i32) -> u64 {
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .expect("run ps");
+    assert!(out.status.success(), "ps failed for pid {pid}");
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse()
         .unwrap_or_else(|_| panic!("cannot measure RSS of pid {pid}"))
 }
 
-/// CPU seconds (user+system) of a process, from `ps -o time=`.
-fn cpu_secs(pid: i32) -> f64 {
+/// CPU seconds (user+system) of a process, from `ps -o time=`, with the raw
+/// text it was parsed from.
+fn cpu_secs(pid: i32) -> (f64, String) {
     let out = std::process::Command::new("ps")
         .args(["-o", "time=", "-p", &pid.to_string()])
         .output()
         .expect("run ps");
+    assert!(out.status.success(), "ps failed for pid {pid}");
     let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert!(!t.is_empty(), "cannot measure CPU of pid {pid}");
     let mut secs = 0.0;
@@ -83,11 +86,17 @@ fn cpu_secs(pid: i32) -> f64 {
                 .parse::<f64>()
                 .unwrap_or_else(|_| panic!("unexpected ps time {t:?}"));
     }
-    secs
+    (secs, t)
 }
 
+/// Size of a file; a file that does not exist is 0 (a checkpointed WAL is
+/// removed), any other error aborts the bench rather than recording 0.
 fn file_size(p: &std::path::Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    match std::fs::metadata(p) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("cannot measure {}: {e}", p.display()),
+    }
 }
 
 #[derive(Default)]
@@ -234,14 +243,14 @@ fn main() {
     let _ = launch(&home, 0);
     let pid = home.answering_pid().expect("daemon running");
     let rss_before = rss_kib(pid);
-    let cpu_before = cpu_secs(pid);
+    let (cpu_before, cpu_raw_before) = cpu_secs(pid);
     std::thread::sleep(Duration::from_secs(o.idle_secs));
     assert_eq!(
         home.answering_pid(),
         Some(pid),
         "daemon exited during the idle window"
     );
-    let cpu_after = cpu_secs(pid);
+    let (cpu_after, cpu_raw_after) = cpu_secs(pid);
     let rss_after = rss_kib(pid);
     report["idle"] = json!({
         "secs": o.idle_secs,
@@ -249,7 +258,8 @@ fn main() {
         "daemon_cpu_percent_of_one_core": (cpu_after - cpu_before) / o.idle_secs as f64 * 100.0,
         "daemon_rss_kib_before": rss_before,
         "daemon_rss_kib_after": rss_after,
-        "note": "ps reports CPU time in 10 ms steps",
+        "note": "CPU time as reported by ps -o time; its resolution is platform-dependent",
+        "ps_time_raw": [cpu_raw_before, cpu_raw_after],
     });
     stop_daemon(&home);
     let bin = bin();

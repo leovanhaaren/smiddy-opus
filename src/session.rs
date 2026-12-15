@@ -19,6 +19,10 @@ use crate::store::{append, Event, NewEvent};
 /// Group window for `stream.frame` rows after the first visible delta.
 pub const FRAME_WINDOW: Duration = Duration::from_millis(16);
 pub const FRAME_BYTES: usize = 64 * 1024;
+/// Upper bound of a frame's serialized fields other than its chunks
+/// (`{"chunks":[],"text_start":N,"text_end":N,"closed_o":N}` with 20-digit
+/// numbers is under 100 bytes).
+const FRAME_META: usize = 128;
 /// Largest text piece one chunk may carry; bigger deltas are split at
 /// character boundaries so every frame fits the protocol limit.
 pub const CHUNK_TEXT_MAX: usize = 16 * 1024;
@@ -401,10 +405,7 @@ pub async fn cancel(d: &Arc<Daemon>, session: Option<String>) -> Response {
             Response::error("idle", "nothing is running in this session")
         }
         Ok(targets) => {
-            let hold = crate::hooks::hooks().cancel_signal_delay_ms;
-            if hold > 0 {
-                tokio::time::sleep(Duration::from_millis(hold)).await;
-            }
+            crate::hooks::hooks().barrier("cancel_signal").await;
             // Signal only the attempts that were marked, never a newer one.
             let running = d.running.lock().unwrap();
             for target in &targets {
@@ -768,7 +769,10 @@ impl<'a> FrameBuffer<'a> {
         // Close the open frame first if this chunk would overflow it. Text
         // offsets advance only after that, so each frame's range covers
         // exactly the text it holds.
-        if !self.chunks.is_empty() && self.bytes + size > FRAME_BYTES {
+        // Budget the whole serialized frame: each chunk plus its separator,
+        // and a fixed reserve for the frame's own fields and brackets.
+        let size = size + 1;
+        if !self.chunks.is_empty() && FRAME_META + self.bytes + size > FRAME_BYTES {
             self.flush().await?;
         }
         self.text_offset += text_len;
@@ -778,7 +782,7 @@ impl<'a> FrameBuffer<'a> {
             self.opened = Some(tokio::time::Instant::now());
         }
         let first_visible = visible && !self.first_visible_flushed;
-        if first_visible || barrier || self.bytes >= FRAME_BYTES {
+        if first_visible || barrier || FRAME_META + self.bytes >= FRAME_BYTES {
             if first_visible {
                 self.first_visible_flushed = true;
             }
@@ -1024,40 +1028,53 @@ pub async fn recover(d: &Arc<Daemon>) -> Result<(), String> {
         .write(|tx| {
             let mut events: Vec<Event> = Vec::new();
             let mut stmt = tx
-                .prepare("SELECT session, turn, attempts, status FROM turns WHERE status IN ('admitted','running')")
+                .prepare("SELECT session, turn, attempts, status, cancel_requested FROM turns WHERE status IN ('admitted','running')")
                 .map_err(|e| e.to_string())?;
-            let rows: Vec<(String, i64, i64, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            let rows: Vec<(String, i64, i64, String, bool)> = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<_, _>>()
                 .map_err(|e| e.to_string())?;
             drop(stmt);
             let mut start = Vec::new();
-            for (session, turn, attempt, status) in rows {
+            for (session, turn, attempt, status, cancel_requested) in rows {
                 // Admitted turns start (begin_attempt honours a durable cancel).
                 if status == "admitted" {
                     start.push((session, turn, attempt));
                     continue;
                 }
+                // A cancel acknowledged before the crash stays the outcome:
+                // the client was told "cancelled".
+                let (kind, new_status, data) = if cancel_requested {
+                    ("attempt.cancelled", "cancelled", json!({}))
+                } else {
+                    (
+                        "attempt.interrupted",
+                        "interrupted",
+                        json!({
+                            "reason": "the daemon stopped before the reply finished",
+                            "retry": "explicit",
+                        }),
+                    )
+                };
                 let ev = append(
                     tx,
                     NewEvent {
-                        kind: "attempt.interrupted",
+                        kind,
                         session: session.clone(),
                         turn: Some(turn),
                         step: Some(1),
                         attempt: Some(attempt),
-                        data: json!({
-                            "reason": "the daemon stopped before the reply finished",
-                            "retry": "explicit",
-                        }),
+                        data,
                         ..Default::default()
                     },
                 )
                 .map_err(|e| e.to_string())?;
                 tx.execute(
-                    "UPDATE turns SET status = 'interrupted' WHERE session = ?1 AND turn = ?2",
-                    params![session, turn],
+                    "UPDATE turns SET status = ?1 WHERE session = ?2 AND turn = ?3",
+                    params![new_status, session, turn],
                 )
                 .map_err(|e| e.to_string())?;
                 events.push(ev);

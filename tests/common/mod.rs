@@ -32,6 +32,9 @@ pub fn bin() -> String {
 pub struct Home {
     pub path: PathBuf,
     owned: Mutex<Vec<Daemon>>,
+    /// Device and inode of the directory this test created, so cleanup
+    /// can tell when `path` no longer is that directory.
+    identity: (u64, u64),
 }
 
 impl Home {
@@ -44,9 +47,11 @@ impl Home {
             let path = base.join(&name[..name.len().min(40)]);
             if std::fs::create_dir(&path).is_ok() {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let identity = dir_identity(&path).expect("new home");
                 return Home {
                     path,
                     owned: Mutex::new(Vec::new()),
+                    identity,
                 };
             }
         }
@@ -106,14 +111,12 @@ impl Home {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let child = cmd
-            .arg("daemon")
+        cmd.arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+            .process_group(0);
+        let child = spawn_child(&mut cmd).unwrap();
         self.wait_ready();
         Daemon(child)
     }
@@ -126,7 +129,7 @@ impl Home {
 
     /// Spawn the daemon with a prepared command and wait until it answers.
     pub fn spawn_daemon_with(&self, mut cmd: Command) -> Daemon {
-        let child = cmd.spawn().unwrap();
+        let child = spawn_child(&mut cmd).unwrap();
         self.wait_ready();
         Daemon(child)
     }
@@ -148,6 +151,11 @@ impl Home {
     /// (not a symlink) owned by us. Anything else is never acted on.
     fn run_dir_is_ours(&self) -> bool {
         use std::os::unix::fs::MetadataExt;
+        // The home itself must still be the directory this test created,
+        // not a link to (or a replacement by) another home.
+        if dir_identity(&self.path) != Some(self.identity) {
+            return false;
+        }
         match std::fs::symlink_metadata(self.path.join("run")) {
             Ok(m) => m.file_type().is_dir() && m.uid() == unsafe { libc::geteuid() },
             Err(_) => false,
@@ -231,7 +239,7 @@ impl Home {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            if let Ok(mut child) = cmd.spawn() {
+            if let Ok(mut child) = spawn_child(&mut cmd) {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
@@ -246,12 +254,10 @@ impl Home {
 
     /// Run a command with a deadline; kill and reap it if it hangs.
     pub fn output_within(&self, mut cmd: Command, timeout: Duration) -> std::process::Output {
-        let mut child = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut cmd).unwrap();
         let deadline = Instant::now() + timeout;
         loop {
             if child.try_wait().unwrap().is_some() {
@@ -338,6 +344,13 @@ impl Drop for Home {
         // remove_dir_all removes a symlinked run/ as a link, never its target.
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Device and inode of a real directory (never through a symlink).
+fn dir_identity(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p).ok()?;
+    m.file_type().is_dir().then(|| (m.dev(), m.ino()))
 }
 
 #[derive(Debug, PartialEq)]
@@ -542,6 +555,15 @@ pub struct Pty {
     pub started: Instant,
 }
 
+/// Serialises pty creation against process spawning (see `Pty::spawn`).
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Spawn a child while no pty is between creation and close-on-exec.
+pub fn spawn_child(cmd: &mut Command) -> std::io::Result<Child> {
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn()
+}
+
 impl Pty {
     pub fn spawn(mut cmd: Command, rows: u16, cols: u16) -> Pty {
         let (mut master, mut slave) = (0, 0);
@@ -551,6 +573,10 @@ impl Pty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // Held from openpty until close-on-exec is set: Pty spawns from
+        // other threads wait, so no child inherits these descriptors in
+        // between. Other spawns in these helpers go through `spawn_child`.
+        let guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rc = unsafe {
             libc::openpty(
                 &mut master,
@@ -566,8 +592,10 @@ impl Pty {
         // spawn clients from several threads); a leaked master keeps a
         // client's terminal open after its test is gone.
         for fd in [master, slave] {
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc, 0, "cannot set close-on-exec on the pty");
         }
+        drop(guard);
         let slave_fd = unsafe { OwnedFd::from_raw_fd(slave) };
         cmd.stdin(Stdio::from(slave_fd.try_clone().unwrap()))
             .stdout(Stdio::from(slave_fd.try_clone().unwrap()))
@@ -585,7 +613,7 @@ impl Pty {
             });
         }
         let started = Instant::now();
-        let child = cmd.spawn().expect("spawn smiddy in pty");
+        let child = spawn_child(&mut cmd).expect("spawn smiddy in pty");
         drop(cmd);
         let master = unsafe { std::fs::File::from_raw_fd(master) };
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));

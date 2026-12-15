@@ -19,14 +19,15 @@ The first `smiddy` starts the daemon in the background; later ones attach to it.
 | Alt+Enter, Ctrl+J | New line in the prompt (pasted text never sends by itself) |
 | Ctrl+C | Cancel the running reply |
 | Ctrl+R | Retry the latest reply after it was interrupted, failed or cancelled, as a new attempt |
-| Ctrl+Q | Detach; the reply keeps running. With unsent text in the composer, the first Ctrl+Q warns and a second one quits and discards it |
+| Ctrl+Q | Detach; the reply keeps running. With unsent text, or a prompt that can no longer be sent, the first Ctrl+Q warns, a second one quits and discards it, and any other key just dismisses the warning |
 | PageUp, PageDown | Scroll; the view stays put while text streams until you page back down |
 
 `smiddy status` shows the daemon and the replies it is running.
 `smiddy stop` stops admitting prompts and lets running replies finish, then the daemon exits.
 It does not wait for or cut short a reply: it lists the running replies (session, turn, attempt), and attached clients show "daemon stopping, N running · Ctrl+C to cancel".
-While it stops, a new `smiddy` is refused and says so.
+While it stops, a new `smiddy` is refused, says so and sends nothing.
 A reply that never ends keeps the daemon alive until you cancel it: `smiddy cancel` cancels every running reply, or press Ctrl+C in a client that was attached before the stop.
+`status`, `stop` and `cancel` take no arguments.
 A second `smiddy stop` changes nothing.
 A client only ever starts a daemon when it opens: once its daemon has gone away, for any reason, it shows "daemon stopped" and leaves restarting to you.
 

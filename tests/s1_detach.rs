@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -96,9 +96,22 @@ fn events_after_cursor_continue_without_gaps_or_duplicates() {
     assert_eq!(page["events"].as_array().unwrap().len(), rest.len());
 }
 
+/// Read messages until one matches, failing after `timeout`.
+fn read_until(c: &mut Client, timeout: Duration, mut f: impl FnMut(&Value) -> bool) -> Value {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let m = c.read();
+        if f(&m) {
+            return m;
+        }
+        assert!(std::time::Instant::now() < deadline, "not received");
+    }
+}
+
 #[test]
-fn a_watch_opened_after_a_stop_gets_the_notice_at_once() {
-    // A stop that lands between open and watch: the watch still learns of it.
+fn a_connection_that_opened_before_a_stop_can_still_watch_and_is_told() {
+    // Open, then stop, then watch on the same connection (the Open-to-Watch
+    // race of an attaching client): the watch runs and gets the notice.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
     let _d = home.start_daemon();
@@ -107,23 +120,102 @@ fn a_watch_opened_after_a_stop_gets_the_notice_at_once() {
     c.submit("w", &s, "slow #words=30 #delay=50");
     let mut stopper = Client::connect(&home);
     assert_eq!(stopper.call(json!({"type": "stop"}))["type"], "stopping");
-    let mut w = Client::connect(&home);
-    w.send(json!({"type": "watch", "session": s, "after": 0}));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let m = w.read();
-        if m["type"] == "stopping" {
-            assert_eq!(m["running"][0]["turn"], 1, "{m}");
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "no stop notice");
+    c.send(json!({"type": "watch", "session": s, "after": 0}));
+    let m = read_until(&mut c, Duration::from_secs(10), |m| {
+        m["type"] == "stopping" || m["type"] == "error"
+    });
+    assert_eq!(m["type"], "stopping", "{m}");
+    assert_eq!(m["running"][0]["turn"], 1, "{m}");
+}
+
+#[test]
+fn a_fresh_connection_cannot_watch_while_the_daemon_stops() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("w", &s, "slow #words=30 #delay=50");
+    let mut stopper = Client::connect(&home);
+    assert_eq!(stopper.call(json!({"type": "stop"}))["type"], "stopping");
+    let mut fresh = Client::connect(&home);
+    let r = fresh.call(json!({"type": "watch", "session": s, "after": 0}));
+    assert_eq!(r["type"], "error", "{r}");
+    assert_eq!(r["code"], "stopping");
+    assert!(
+        r["message"].as_str().unwrap().contains("smiddy cancel"),
+        "{r}"
+    );
+}
+
+#[test]
+fn a_stop_notice_on_a_full_watcher_queue_is_delivered_after_the_backlog() {
+    // Deterministic: the gate hook holds the watcher connection's writer at
+    // its first event, so the 256-message queue behind it fills with
+    // history; the daemon marks `queue_full` once a send has to wait. Only
+    // then is stop sent, so the stop meets a full queue (a notice offered
+    // to the queue at that moment would be dropped). After the writer is
+    // released, the notice must arrive, after every earlier event.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let gate = home.path.join("gate");
+    std::fs::create_dir(&gate).unwrap();
+    // Only the writer is held; it is armed below, after the history.
+    let hooks = format!("gate={}", gate.display());
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", hooks.as_str())]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    // More than 256 events of history, from short turns (no watch is held
+    // while this runs: the writer barrier is armed later).
+    for i in 0..60 {
+        let r = c.submit(&format!("h{i}"), &s, "h #words=3 #delay=0");
+        assert_eq!(r["type"], "admitted", "{r}");
+        home.wait_for_kind("attempt.settled", i + 1, T);
     }
+    let history = home.events().len();
+    assert!(history > 300, "{history} events");
+    c.submit("hang", &s, "forever #words=1 #hang");
+    home.wait_for_kind("attempt.started", 61, T);
+    // Arm the writer barrier only now.
+    std::fs::write(gate.join("writer.hold"), b"").unwrap();
+    let mut watcher = Client::connect(&home);
+    watcher.open();
+    watcher.send(json!({"type": "watch", "session": s, "after": 0}));
+    let wait = |name: &str| {
+        let deadline = std::time::Instant::now() + T;
+        while !gate.join(format!("{name}.reached")).exists() {
+            assert!(std::time::Instant::now() < deadline, "{name} not reached");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait("writer");
+    wait("queue_full");
+    // Every event committed before the stop (the hung reply adds none).
+    let before_stop = home.events().len();
+    let mut stopper = Client::connect(&home);
+    assert_eq!(stopper.call(json!({"type": "stop"}))["type"], "stopping");
+    // Give a notice queued at stop time every chance to be dropped.
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(gate.join("writer.release"), b"").unwrap();
+    let mut events = 0;
+    let m = read_until(&mut watcher, Duration::from_secs(30), |m| {
+        if m["type"] == "event" {
+            events += 1;
+        }
+        m["type"] == "stopping"
+    });
+    assert_eq!(events, before_stop, "every event before the notice");
+    assert_eq!(m["running"][0]["turn"], 61, "{m}");
+    let mut cancel = home.command();
+    cancel.arg("cancel");
+    assert!(home.output_within(cancel, T).status.success());
+    assert!(home.wait_no_daemon(T));
 }
 
 #[test]
 fn a_client_that_stops_reading_does_not_hold_the_daemon_up() {
-    // A watcher that never reads fills its queue; the stop notice cannot be
-    // delivered to it, and the daemon still exits once nothing runs.
+    // A watcher that never reads cannot get its stop notice; the daemon
+    // still exits after a short grace period once nothing runs.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
     let mut d = home.start_daemon();
@@ -133,6 +225,7 @@ fn a_client_that_stops_reading_does_not_hold_the_daemon_up() {
     c.watch_until(&s, 0, Duration::from_secs(60), is_terminal);
     // A watcher that asks for everything and never reads.
     let mut stalled = Client::connect(&home);
+    stalled.open();
     stalled.send(json!({"type": "watch", "session": s, "after": 0}));
     std::thread::sleep(Duration::from_millis(500));
     let mut stopper = Client::connect(&home);

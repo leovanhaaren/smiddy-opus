@@ -104,6 +104,31 @@ fn a_cancel_acknowledged_before_settlement_wins() {
 }
 
 #[test]
+fn a_cancel_acknowledged_mid_stream_survives_a_crash_before_its_terminal_commit() {
+    // The cancel is acknowledged ("cancelled") while the attempt's end is
+    // held back; the daemon dies before recording it. After restart the
+    // attempt is cancelled, as the client was told, not interrupted.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "terminal_delay_ms=5000")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("cx", &s, "long #words=200 #delay=20");
+    wait_text(&mut c, &s, "word2");
+    assert_eq!(
+        c.call(json!({"type": "cancel", "session": s}))["type"],
+        "cancelled"
+    );
+    // SIGKILL through the held Child, then reap it.
+    drop(d);
+    assert_eq!(count(&home, "attempt.cancelled"), 0, "not recorded yet");
+    let _d = home.start_daemon();
+    home.wait_for_kind("attempt.cancelled", 1, T);
+    assert_eq!(count(&home, "attempt.interrupted"), 0);
+    assert_eq!(terminals(&home), 1);
+}
+
+#[test]
 fn a_cancel_after_settlement_is_idle_and_changes_nothing() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
@@ -118,17 +143,42 @@ fn a_cancel_after_settlement_is_idle_and_changes_nothing() {
     assert_eq!(count(&home, "attempt.cancelled"), 0);
 }
 
+/// A directory for the daemon's `gate` hook, holding at `points`.
+fn gate_dir(home: &Home, points: &[&str]) -> std::path::PathBuf {
+    let dir = home.path.join("gate");
+    std::fs::create_dir(&dir).unwrap();
+    for p in points {
+        std::fs::write(dir.join(format!("{p}.hold")), b"").unwrap();
+    }
+    dir
+}
+
+fn wait_reached(dir: &std::path::Path, point: &str) {
+    let deadline = std::time::Instant::now() + T;
+    while !dir.join(format!("{point}.reached")).exists() {
+        assert!(std::time::Instant::now() < deadline, "{point} not reached");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn release(dir: &std::path::Path, point: &str) {
+    std::fs::write(dir.join(format!("{point}.release")), b"").unwrap();
+}
+
 #[test]
-fn a_delayed_cancel_signal_never_reaches_a_newer_retry() {
-    // The cancel of attempt 1 is recorded, but its signal is held back for
-    // 5 s. Attempt 1 ends as cancelled meanwhile and a retry starts attempt
-    // 2; when the held signal fires, it must not cancel attempt 2.
+fn a_held_cancel_signal_never_reaches_a_newer_retry() {
+    // The cancel of attempt 1 is recorded and its signal held at a barrier.
+    // Attempt 1 ends on its own (recorded as cancelled, since the cancel is
+    // durable), a retry registers attempt 2, and only then is the held
+    // signal released. It must not cancel attempt 2.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
-    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "cancel_signal_delay_ms=5000")]);
+    let gate = gate_dir(&home, &["cancel_signal"]);
+    let hooks = format!("gate={}", gate.display());
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", hooks.as_str())]);
     let mut c = Client::connect(&home);
     let s = c.open();
-    c.submit("t1", &s, "first #words=40 #delay=100");
+    c.submit("t1", &s, "first #words=10 #delay=50");
     wait_text(&mut c, &s, "word1");
     let canceller = {
         let home_path = home.path.clone();
@@ -138,10 +188,15 @@ fn a_delayed_cancel_signal_never_reaches_a_newer_retry() {
             c2.call(json!({"type": "cancel", "session": s}))
         })
     };
-    // Attempt 1 runs to its end (about 4 s) and is recorded as cancelled.
-    home.wait_for_kind("attempt.cancelled", 1, Duration::from_secs(15));
-    let r = c.call(json!({"type": "retry", "command_id": "t1-r", "session": s, "turn": 1}));
+    wait_reached(&gate, "cancel_signal");
+    home.wait_for_kind("attempt.cancelled", 1, T);
+    // A fresh connection: `c` still carries its watch.
+    let mut r2 = Client::connect(&home);
+    let r = r2.call(json!({"type": "retry", "command_id": "t1-r", "session": s, "turn": 1}));
     assert_eq!(r["attempt"], 2, "{r}");
+    // Attempt 2 is registered and running when the old signal goes out.
+    home.wait_for_kind("attempt.started", 2, T);
+    release(&gate, "cancel_signal");
     assert_eq!(canceller.join().unwrap()["type"], "cancelled");
     let mut w = Client::connect(&home);
     let ev = w.watch_until(&s, 0, Duration::from_secs(30), |e| {
@@ -153,12 +208,16 @@ fn a_delayed_cancel_signal_never_reaches_a_newer_retry() {
 
 #[test]
 fn stop_waits_for_an_admission_already_past_the_gate() {
-    // A submit passes the admission gate, then waits 1.5 s before it is
-    // written. A stop in that window must not exit under it: the prompt is
-    // admitted, its reply runs to the end, then the daemon exits.
+    // A submit passes the admission gate and is held at a barrier before it
+    // is written. Stop is sent while it is held. The daemon must not exit
+    // under it: once released, the prompt is admitted, its reply runs to
+    // the end, then the daemon exits. The refusal for a new client in that
+    // window still names `smiddy cancel`.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
-    let mut d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "admission_delay_ms=1500")]);
+    let gate = gate_dir(&home, &["admission"]);
+    let hooks = format!("gate={}", gate.display());
+    let mut d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", hooks.as_str())]);
     let mut c = Client::connect(&home);
     let s = c.open();
     let submitter = {
@@ -169,8 +228,22 @@ fn stop_waits_for_an_admission_already_past_the_gate() {
             c2.submit("late", &s, "late #words=3")
         })
     };
-    std::thread::sleep(Duration::from_millis(300));
+    wait_reached(&gate, "admission");
     assert_eq!(c.call(json!({"type": "stop"}))["type"], "stopping");
+    let mut fresh = Client::connect(&home);
+    let r = fresh.call(json!({"type": "open"}));
+    assert_eq!(r["code"], "stopping", "{r}");
+    assert!(
+        r["message"].as_str().unwrap().contains("smiddy cancel"),
+        "{r}"
+    );
+    assert!(r["message"].as_str().unwrap().contains("starting"), "{r}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        d.0.try_wait().unwrap().is_none(),
+        "exited under an admission"
+    );
+    release(&gate, "admission");
     let r = submitter.join().unwrap();
     assert_eq!(r["type"], "admitted", "{r}");
     let deadline = std::time::Instant::now() + T;

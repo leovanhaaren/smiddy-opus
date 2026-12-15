@@ -20,7 +20,7 @@ use crate::ids::new_id;
 use crate::paths::Paths;
 use crate::protocol::{Request, Response};
 use crate::session::MAX_PROMPT_BYTES;
-use app::{Action, App, Link, NoticeKind};
+use app::{Action, App, Link, NoticeKind, TurnState};
 use conn::{Conn, ConnectError, RequestError};
 
 /// How long Ctrl+Q waits for in-flight commands to be answered.
@@ -260,15 +260,26 @@ struct Unacked {
     text: String,
 }
 
-/// Where Ctrl+Q stands.
+/// Where Ctrl+Q stands. Confirmation itself lives in `App` (its key
+/// handling knows that only a second Ctrl+Q confirms).
 #[derive(PartialEq)]
 enum Quit {
     No,
-    /// Ctrl+Q was pressed with unsent text; the next Ctrl+Q discards it.
-    Confirm,
-    /// Waiting for commands already on their way; Ctrl+Q again leaves now.
+    /// Waiting for commands already on their way. Ctrl+Q again asks before
+    /// abandoning them.
     Finishing,
     Now,
+}
+
+/// What this client knows about the reply it last acted on, for the line
+/// printed when it detaches.
+#[derive(Clone, Debug, PartialEq)]
+enum Last {
+    None,
+    /// A prompt or retry was admitted as this attempt.
+    Started(i64, i64),
+    /// This client's cancel of this attempt was acknowledged.
+    Cancelled(i64, i64),
 }
 
 struct Client {
@@ -287,11 +298,11 @@ struct Client {
     in_flight: Vec<(u64, &'static str)>,
     next_req: u64,
     quit: Quit,
-    /// The last cancel was acknowledged and nothing was admitted since.
-    cancel_acked: bool,
-    /// A prompt or retry was admitted and its end has not been seen yet.
-    reply_started: bool,
-    /// Outcomes learned while finishing, reported in the shell.
+    last: Last,
+    /// The terminal closed: no one can answer a question any more.
+    input_closed: bool,
+    /// Outcomes the user may not have seen (failed or unsent commands),
+    /// repeated in the shell after detaching.
     outcomes: Vec<String>,
 }
 
@@ -343,9 +354,9 @@ impl Client {
 
     fn track(&mut self, app: &mut App, what: &'static str, req: Request) {
         let Some(c) = self.conn.clone() else {
-            app.notify(
+            self.outcome(
+                app,
                 format!("Not connected to the daemon, so the {what} was not sent."),
-                NoticeKind::Transient,
             );
             return;
         };
@@ -368,23 +379,61 @@ impl Client {
         self.conn.is_some() || self.connecting
     }
 
-    /// Note an outcome; while finishing it is reported in the shell too.
+    /// Show an outcome, and keep it for the shell: a notice can be cleared
+    /// by the very next key, Ctrl+Q included.
     fn outcome(&mut self, app: &mut App, text: String) {
-        if self.quit == Quit::Finishing {
-            self.outcomes.push(text.clone());
-        }
+        self.outcomes.push(text.clone());
         app.notify(text, NoticeKind::Transient);
     }
 
     /// The daemon refused or never received a prompt: give it back without
-    /// overwriting what the user typed since.
+    /// overwriting what the user typed since. A prompt returned while
+    /// finishing stops the detach, so it is never dropped silently.
     fn give_back(&mut self, app: &mut App, text: String, message: String, kind: NoticeKind) {
         if self.quit == Quit::Finishing {
-            self.outcomes
-                .push(format!("Your prompt was not sent: {message}"));
+            self.quit = Quit::No;
+            app.notify(
+                format!("{message} Your prompt is back in the composer; detaching stopped."),
+                NoticeKind::Sticky,
+            );
+            app.give_back(text);
+            return;
         }
         app.give_back(text);
         app.notify(message, kind);
+    }
+
+    /// What leaving now would lose, if anything.
+    fn would_lose(&self, app: &App) -> Option<&'static str> {
+        if !app.composer.text.trim().is_empty() {
+            Some("Unsent text is not kept.")
+        } else if self.busy_with_commands(app) && !self.can_progress() {
+            Some("Not sent and cannot be now.")
+        } else {
+            None
+        }
+    }
+
+    /// Ctrl+Q: leave, finish what is on its way first, or ask once.
+    fn request_quit(&mut self, app: &mut App) {
+        // Nobody is left to confirm when the terminal is gone.
+        if self.input_closed {
+            self.quit = if self.busy_with_commands(app) && self.can_progress() {
+                Quit::Finishing
+            } else {
+                Quit::Now
+            };
+            return;
+        }
+        if let Some(loss) = self.would_lose(app) {
+            app.confirming_quit = true;
+            app.notify(format!("{loss} Ctrl+Q again quits."), NoticeKind::Sticky);
+        } else if self.busy_with_commands(app) {
+            self.quit = Quit::Finishing;
+            app.notify("Sending before detaching...", NoticeKind::Sticky);
+        } else {
+            self.quit = Quit::Now;
+        }
     }
 }
 
@@ -409,8 +458,8 @@ async fn run_loop(
         in_flight: Vec::new(),
         next_req: 1,
         quit: Quit::No,
-        cancel_acked: false,
-        reply_started: false,
+        last: Last::None,
+        input_closed: false,
         outcomes: Vec::new(),
     };
     let mut quit_deadline: Option<tokio::time::Instant> = None;
@@ -420,7 +469,16 @@ async fn run_loop(
         let first = match quit_deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(m) => m,
-                Err(_) => break,
+                // Out of time: ask, never drop silently.
+                Err(_) if cl.input_closed => break,
+                Err(_) => {
+                    quit_deadline = None;
+                    cl.quit = Quit::No;
+                    app.confirming_quit = true;
+                    app.notify("No answer yet. Ctrl+Q again quits now.", NoticeKind::Sticky);
+                    term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+                    continue;
+                }
             },
             None => rx.recv().await,
         };
@@ -440,20 +498,27 @@ async fn run_loop(
             break;
         }
         if cl.quit == Quit::Finishing {
-            // Leave once everything on its way was answered, or nothing can
-            // reach the daemon any more.
-            if !cl.busy_with_commands(app) || !cl.can_progress() {
+            // Leave once everything on its way was answered. If it can no
+            // longer get there, ask instead of dropping it.
+            if !cl.busy_with_commands(app) {
                 break;
             }
-            if quit_deadline.is_none() {
-                // A connection still being made gets the time it needs.
-                let wait = if cl.conn.is_none() {
-                    conn::START_TIMEOUT + QUIT_ACK_WAIT
-                } else {
-                    QUIT_ACK_WAIT
-                };
-                quit_deadline = Some(tokio::time::Instant::now() + wait);
+            if !cl.can_progress() {
+                cl.quit = Quit::No;
+                quit_deadline = None;
+                cl.request_quit(app);
             }
+        } else {
+            quit_deadline = None;
+        }
+        if cl.quit == Quit::Finishing && quit_deadline.is_none() {
+            // A connection still being made gets the time it needs.
+            let wait = if cl.conn.is_none() {
+                conn::START_TIMEOUT + QUIT_ACK_WAIT
+            } else {
+                QUIT_ACK_WAIT
+            };
+            quit_deadline = Some(tokio::time::Instant::now() + wait);
         }
         term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
     }
@@ -469,22 +534,53 @@ async fn run_loop(
         exit.lines
             .push(format!("Your prompt was not sent: {}", preview(q)));
     }
+    let uncertain = !cl.in_flight.is_empty();
     for (_, what) in &cl.in_flight {
         exit.lines.push(format!(
             "The {what} you asked for may not have reached the daemon; run `smiddy` to check."
         ));
     }
-    let stopped = matches!(app.link, Link::Stopped);
-    if cl.cancel_acked {
-        exit.lines.push("The reply was cancelled.".into());
-    } else if (app.running() || cl.reply_started) && !stopped && cl.was_connected {
-        exit.lines
-            .push("Detached. The reply keeps running; run `smiddy` to return to it.".into());
+    // Only what this client knows for its own attempt, and nothing at all
+    // when a command's outcome is uncertain.
+    let latest = app
+        .turns
+        .last()
+        .map(|t| (t.turn, t.attempt, t.state.clone()));
+    if !uncertain && cl.was_connected {
+        match (&cl.last, latest) {
+            (Last::Cancelled(t, a), Some((lt, la, _))) if (*t, *a) == (lt, la) => {
+                exit.lines.push("The reply was cancelled.".into())
+            }
+            (_, Some((_, _, TurnState::Waiting | TurnState::Streaming)))
+                if !matches!(app.link, Link::Stopped) =>
+            {
+                exit.lines
+                    .push("Detached. The reply keeps running; run `smiddy` to return to it.".into())
+            }
+            (Last::Started(..), None) if !matches!(app.link, Link::Stopped) => exit
+                .lines
+                .push("Detached. The reply keeps running; run `smiddy` to return to it.".into()),
+            _ => {}
+        }
     }
     if !app.composer.text.trim().is_empty() {
         exit.lines.push("Your unsent draft was discarded.".into());
     }
+    // Everything printed after leaving the alternate screen is shown
+    // escaped: pasted text can carry terminal control sequences.
+    exit.lines = exit
+        .lines
+        .iter()
+        .map(|l| app::sanitize(l).replace('\n', " "))
+        .collect();
     Ok(exit)
+}
+
+fn is_quit_key(k: &KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    k.kind != KeyEventKind::Release
+        && k.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(k.code, KeyCode::Char('q') | KeyCode::Char('d'))
 }
 
 /// The start of a prompt, on one line, for messages in the shell.
@@ -500,37 +596,22 @@ fn preview(text: &str) -> String {
 fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
     match msg {
         Msg::Key(k) => {
-            // While finishing, only Ctrl+Q acts: it leaves at once.
+            // While finishing, keys are not dispatched (they could change
+            // what is waiting to be sent); only Ctrl+Q acts, and it asks.
             if cl.quit == Quit::Finishing {
-                if app.key(k) == Action::Quit {
-                    cl.quit = Quit::Now;
+                if is_quit_key(&k) {
+                    if app.confirming_quit {
+                        cl.quit = Quit::Now;
+                    } else {
+                        app.confirming_quit = true;
+                        app.notify("Still sending. Ctrl+Q again quits now.", NoticeKind::Sticky);
+                    }
                 }
                 return;
             }
-            let action = app.key(k);
-            if action != Action::Quit && cl.quit == Quit::Confirm {
-                cl.quit = Quit::No;
-                app.clear_sticky();
-            }
-            match action {
-                Action::Quit => {
-                    let draft = !app.composer.text.trim().is_empty();
-                    if draft && cl.quit == Quit::No {
-                        cl.quit = Quit::Confirm;
-                        app.notify(
-                            "Unsent text is not kept after quitting. Ctrl+Q again quits; any other key keeps editing.",
-                            NoticeKind::Sticky,
-                        );
-                    } else if cl.busy_with_commands(app) && cl.can_progress() {
-                        cl.quit = Quit::Finishing;
-                        app.notify(
-                            "Sending before detaching... Ctrl+Q again quits now.",
-                            NoticeKind::Sticky,
-                        );
-                    } else {
-                        cl.quit = Quit::Now;
-                    }
-                }
+            match app.key(k) {
+                Action::Quit => cl.request_quit(app),
+                Action::ConfirmQuit => cl.quit = Quit::Now,
                 Action::Submit(text) => {
                     if text.len() > MAX_PROMPT_BYTES {
                         cl.give_back(
@@ -570,8 +651,8 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
         }
         Msg::Paste(_) if cl.quit == Quit::Finishing => {}
         Msg::Paste(s) => {
-            if cl.quit == Quit::Confirm {
-                cl.quit = Quit::No;
+            if app.confirming_quit {
+                app.confirming_quit = false;
                 app.clear_sticky();
             }
             app.paste(&s)
@@ -579,7 +660,10 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
         Msg::Resize => {}
         // The terminal is gone: nobody can confirm, so finish what is on its
         // way and leave.
-        Msg::InputClosed => cl.quit = Quit::Finishing,
+        Msg::InputClosed => {
+            cl.input_closed = true;
+            cl.request_quit(app);
+        }
         Msg::Connected(c, session) => {
             cl.connecting = false;
             cl.was_connected = true;
@@ -623,15 +707,7 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 app.link = Link::Failed(error);
             }
         }
-        Msg::Event(e) => {
-            if matches!(
-                e.kind.as_str(),
-                "attempt.settled" | "attempt.failed" | "attempt.cancelled" | "attempt.interrupted"
-            ) {
-                cl.reply_started = false;
-            }
-            app.apply(&e)
-        }
+        Msg::Event(e) => app.apply(&e),
         Msg::Stopping(n) => {
             cl.stop_seen = true;
             app.link = Link::Stopping { running: n };
@@ -652,10 +728,9 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 return;
             }
             match result {
-                Ok(Response::Admitted { .. }) => {
+                Ok(Response::Admitted { turn, attempt, .. }) => {
                     cl.unacked = None;
-                    cl.cancel_acked = false;
-                    cl.reply_started = true;
+                    cl.last = Last::Started(turn, attempt);
                     app.clear_sticky();
                 }
                 // Refused for a reason that describes the current state
@@ -692,10 +767,9 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 return;
             }
             match result {
-                Ok(Response::Admitted { .. }) => {
+                Ok(Response::Admitted { turn, attempt, .. }) => {
                     cl.unacked = None;
-                    cl.cancel_acked = false;
-                    cl.reply_started = true;
+                    cl.last = Last::Started(turn, attempt);
                     app.clear_sticky();
                 }
                 Ok(Response::Unknown { .. }) => {
@@ -717,13 +791,13 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
         Msg::Reply { id, what, result } => {
             cl.in_flight.retain(|(i, _)| *i != id);
             match result {
-                Ok(Response::Cancelled { .. }) => {
-                    cl.cancel_acked = true;
-                    cl.reply_started = false;
+                Ok(Response::Cancelled { cancelled }) => {
+                    if let Some(c) = cancelled.last() {
+                        cl.last = Last::Cancelled(c.turn, c.attempt);
+                    }
                 }
-                Ok(Response::Admitted { .. }) => {
-                    cl.cancel_acked = false;
-                    cl.reply_started = true;
+                Ok(Response::Admitted { turn, attempt, .. }) => {
+                    cl.last = Last::Started(turn, attempt);
                 }
                 Ok(Response::Error { message, .. }) => {
                     cl.outcome(app, format!("The {what} did not happen: {message}"))

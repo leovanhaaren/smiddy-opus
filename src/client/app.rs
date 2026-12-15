@@ -58,6 +58,8 @@ pub enum Action {
     Cancel,
     Retry(i64),
     Quit,
+    /// Ctrl+Q again after the quit warning.
+    ConfirmQuit,
 }
 
 /// Why a notice is shown; notices tied to a state clear with that state.
@@ -139,6 +141,9 @@ pub struct App {
     /// Top row, height and bottom-most top row of the transcript area at
     /// the last draw.
     view: std::cell::Cell<(usize, usize, usize)>,
+    /// The first Ctrl+Q warned that leaving discards something; the next
+    /// key either confirms (Ctrl+Q) or only dismisses the warning.
+    pub confirming_quit: bool,
 }
 
 impl Default for App {
@@ -235,6 +240,7 @@ impl App {
             cursor_seq: 0,
             anchor: None,
             view: std::cell::Cell::new((0, 0, 0)),
+            confirming_quit: false,
         }
     }
 
@@ -246,6 +252,15 @@ impl App {
 
     pub fn notify(&mut self, text: impl Into<String>, kind: NoticeKind) {
         self.notice = Some((text.into(), kind));
+    }
+
+    /// Whether this client can still send prompts: not once its daemon is
+    /// stopping, stopped or unreachable for good.
+    pub fn can_send(&self) -> bool {
+        !matches!(
+            self.link,
+            Link::Stopping { .. } | Link::Stopped | Link::Failed(_)
+        )
     }
 
     fn retryable(&self) -> Option<i64> {
@@ -295,6 +310,28 @@ impl App {
         }
         self.clear_transient();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let quit_key = ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('d'));
+        if self.confirming_quit {
+            self.confirming_quit = false;
+            self.clear_sticky();
+            if quit_key {
+                return Action::ConfirmQuit;
+            }
+            // Any other key only dismisses the warning; it does not act.
+            if !matches!(
+                key.code,
+                KeyCode::Char(_)
+                    | KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) || ctrl
+            {
+                return Action::None;
+            }
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
             KeyCode::Char('c') if ctrl => {
@@ -406,22 +443,12 @@ impl App {
                 if self.composer.text.trim().is_empty() {
                     return Action::None;
                 }
-                match self.link {
-                    Link::Stopping { .. } => {
-                        self.notify(
-                            "The daemon is stopping, so nothing new is sent; your draft is kept.",
-                            NoticeKind::Transient,
-                        );
-                        return Action::None;
-                    }
-                    Link::Stopped => {
-                        self.notify(
-                            "Your draft is kept; quit with Ctrl+Q and run smiddy again to send it.",
-                            NoticeKind::Transient,
-                        );
-                        return Action::None;
-                    }
-                    _ => {}
+                if !self.can_send() {
+                    self.notify(
+                        "Nothing can be sent from this client. Copy your text if you need it: quitting discards it.",
+                        NoticeKind::Transient,
+                    );
+                    return Action::None;
                 }
                 if self.queued.is_some() {
                     self.notify(
@@ -512,7 +539,7 @@ impl App {
             Link::Stopping { running } => {
                 format!("daemon stopping, {running} running · Ctrl+C to cancel")
             }
-            Link::Stopped => "daemon stopped · run smiddy again to restart it".into(),
+            Link::Stopped => "daemon stopped · quit and run smiddy to start it again".into(),
             Link::Failed(m) => format!("cannot reach the daemon: {m}"),
         }
     }
@@ -576,7 +603,7 @@ impl App {
             }
             push_text(&mut lines, "error: ", bold, m);
             lines.push(Line::styled(
-                "  [your draft is kept; fix the problem and start smiddy again]",
+                "  [nothing can be sent from this client; quit with Ctrl+Q and run smiddy again]",
                 dim,
             ));
         }
@@ -628,8 +655,10 @@ impl App {
             parts.push("scrolled up · PageDown returns".into());
         }
         parts.push(self.status_text());
-        let stopped = matches!(self.link, Link::Stopping { .. } | Link::Stopped);
-        let hints = if self.running() {
+        let stopped = !self.can_send();
+        let hints = if self.confirming_quit {
+            "Ctrl+Q quit · other keys edit"
+        } else if self.running() {
             "Ctrl+C cancel · Ctrl+Q detach"
         } else if stopped {
             "Ctrl+Q quit"
@@ -1039,14 +1068,70 @@ mod tests {
     }
 
     #[test]
-    fn stopping_daemon_keeps_the_draft() {
+    fn a_stopping_daemon_sends_nothing_and_promises_nothing() {
         let mut app = App::new();
         app.link = Link::Stopping { running: 1 };
         type_str(&mut app, "later");
         assert!(render(&app, 100, 6).contains("daemon stopping, 1 running · Ctrl+C to cancel"));
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.composer.text, "later");
-        assert!(render(&app, 140, 6).contains("nothing new is sent; your draft is kept"));
+        assert!(app.queued.is_none());
+        let screen = render(&app, 160, 6);
+        assert!(screen.contains("quitting discards it"), "{screen}");
+        assert!(!screen.contains("kept"), "{screen}");
+    }
+
+    #[test]
+    fn a_failed_client_offers_no_send_and_queues_nothing() {
+        let mut app = App::new();
+        app.link = Link::Failed("the daemon is stopping; run `smiddy cancel`".into());
+        type_str(&mut app, "hello");
+        let screen = render(&app, 120, 8);
+        assert!(!screen.contains("Enter send"), "{screen}");
+        assert!(!screen.contains("kept"), "{screen}");
+        assert!(screen.contains("smiddy cancel"), "{screen}");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert!(app.queued.is_none());
+        assert!(!render(&app, 120, 8).contains("waiting to be sent"));
+    }
+
+    #[test]
+    fn the_quit_warning_fits_at_80_columns() {
+        let mut app = App::new();
+        app.apply(&ev(1, "turn.admitted", 1, 1, json!({"text": "q"})));
+        app.apply(&ev(2, "attempt.failed", 1, 1, json!({"error": "x"})));
+        type_str(&mut app, "draft");
+        app.confirming_quit = true;
+        app.notify(
+            "Unsent text is not kept. Ctrl+Q again quits.",
+            NoticeKind::Sticky,
+        );
+        let screen = render(&app, 80, 24);
+        assert!(
+            screen.contains("Unsent text is not kept. Ctrl+Q again quits."),
+            "{screen}"
+        );
+        assert!(screen.contains("Ctrl+Q quit · other keys edit"), "{screen}");
+    }
+
+    #[test]
+    fn after_the_quit_warning_only_ctrl_q_quits_and_enter_never_sends() {
+        let mut app = App::new();
+        type_str(&mut app, "unfinished");
+        app.confirming_quit = true;
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.composer.text, "unfinished");
+        assert!(!app.confirming_quit);
+        app.confirming_quit = true;
+        assert_eq!(app.key(ctrl('c')), Action::None);
+        app.confirming_quit = true;
+        assert_eq!(app.key(ctrl('r')), Action::None);
+        app.confirming_quit = true;
+        // Typing dismisses the warning and edits.
+        assert_eq!(app.key(key(KeyCode::Char('x'))), Action::None);
+        assert_eq!(app.composer.text, "unfinishedx");
+        app.confirming_quit = true;
+        assert_eq!(app.key(ctrl('q')), Action::ConfirmQuit);
     }
 
     #[test]
@@ -1061,7 +1146,8 @@ mod tests {
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         let screen = render(&app, 200, 6);
         assert!(screen.contains("daemon stopped"), "{screen}");
-        assert!(screen.contains("run smiddy again to send it"), "{screen}");
+        assert!(screen.contains("quitting discards it"), "{screen}");
+        assert!(!screen.contains("kept"), "{screen}");
         assert!(!screen.contains("stopping"), "{screen}");
         assert_eq!(app.composer.text, "hello");
     }

@@ -39,13 +39,9 @@ pub struct Daemon {
     /// Submits and retries past the admission gate whose attempt is not
     /// registered in `running` yet; a drain waits for them too.
     pub admitting: std::sync::atomic::AtomicUsize,
-    /// Live watches by (connection, request id), so a stop can queue its
-    /// notice on each one directly.
-    pub watchers: Mutex<HashMap<(u64, u64), mpsc::Sender<ResponseEnvelope>>>,
-    /// Stop notices queued but not yet written to their client; the daemon
-    /// does not exit before they are out.
+    /// Live watches that have not yet written their stop notice; a drain
+    /// waits for them, for a bounded grace period.
     pub notices_pending: std::sync::atomic::AtomicUsize,
-    next_conn: std::sync::atomic::AtomicU64,
 }
 
 /// Counts one admission in flight for as long as it lives.
@@ -167,9 +163,7 @@ pub fn run() -> Result<i32, String> {
             stop_signal: tokio::sync::Notify::new(),
             stop_notice,
             admitting: std::sync::atomic::AtomicUsize::new(0),
-            watchers: Mutex::new(HashMap::new()),
             notices_pending: std::sync::atomic::AtomicUsize::new(0),
-            next_conn: std::sync::atomic::AtomicU64::new(1),
         });
         session::recover(&daemon).await?;
         crate::ids::log_line(&format!(
@@ -273,35 +267,26 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
     // Bounded: a client that stops reading slows only its own watch.
-    let (tx, mut rx) = mpsc::channel::<ResponseEnvelope>(256);
-    let conn_id = d.next_conn.fetch_add(1, Ordering::SeqCst);
-    let writer_d = d.clone();
+    let (tx, mut rx) = mpsc::channel::<ResponseEnvelope>(CONN_QUEUE);
     let writer = tokio::spawn(async move {
         let mut w = w;
+        let mut held = false;
         while let Some(msg) = rx.recv().await {
-            // Only notices pushed on a watch are counted; a stop request's
-            // own reply is the same type but is not.
-            let notice = matches!(msg.body, Response::Stopping { .. }) && msg.re & NOTICE_BIT != 0;
-            let msg = ResponseEnvelope {
-                re: msg.re & !NOTICE_BIT,
-                body: msg.body,
-            };
-            let ok = write_json(&mut w, &msg).await.is_ok();
-            if notice {
-                writer_d.notices_pending.fetch_sub(1, Ordering::SeqCst);
+            // Test hook: hold this connection's writer at its first watch
+            // event, so the queue behind it fills (see `writer_queue`).
+            if !held && matches!(msg.body, Response::Event { .. }) {
+                held = true;
+                crate::hooks::hooks().barrier("writer").await;
             }
-            if !ok {
+            if write_json(&mut w, &msg).await.is_err() {
                 break;
-            }
-        }
-        // Notices still queued for a client that went away count as done.
-        while let Ok(msg) = rx.try_recv() {
-            if matches!(msg.body, Response::Stopping { .. }) && msg.re & NOTICE_BIT != 0 {
-                writer_d.notices_pending.fetch_sub(1, Ordering::SeqCst);
             }
         }
     });
 
+    // Whether this connection opened a session before a stop: only such a
+    // connection may watch while the daemon drains.
+    let mut attached_before_stop = false;
     let mut greeted = false;
     let mut watches: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
@@ -322,15 +307,6 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             }
         };
         let id = env.id;
-        if id & NOTICE_BIT != 0 {
-            let _ = tx
-                .send(ResponseEnvelope {
-                    re: 0,
-                    body: Response::error("invalid", "request id out of range"),
-                })
-                .await;
-            break;
-        }
         if !greeted {
             let Request::Hello { protocol, .. } = env.body else {
                 let _ = tx
@@ -367,11 +343,12 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             continue;
         }
         if let Request::Watch { session, after } = env.body {
-            // Registered before the stop flag is read, so a concurrent stop
-            // either finds this watch or the watch sees the flag.
-            d.watchers.lock().unwrap().insert((conn_id, id), tx.clone());
-            if d.stopping.load(Ordering::SeqCst) {
-                queue_notice(&d, &tx, id);
+            if d.stopping.load(Ordering::SeqCst) && !attached_before_stop {
+                let body = stopping_refusal(&d);
+                if tx.send(ResponseEnvelope { re: id, body }).await.is_err() {
+                    break;
+                }
+                continue;
             }
             let wd = d.clone();
             let tx = tx.clone();
@@ -380,12 +357,15 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
             }));
             continue;
         }
+        let opening = matches!(env.body, Request::Open { .. });
         let body = handle(&d, env.body).await;
+        if opening && matches!(body, Response::Session { .. }) {
+            attached_before_stop = true;
+        }
         if tx.send(ResponseEnvelope { re: id, body }).await.is_err() {
             break;
         }
     }
-    d.watchers.lock().unwrap().retain(|(c, _), _| *c != conn_id);
     for w in watches {
         w.abort();
     }
@@ -393,27 +373,64 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
     let _ = writer.await;
 }
 
+/// Messages queued per connection before its producers wait.
+const CONN_QUEUE: usize = 256;
+
 /// How long a drained daemon waits for stop notices to be written.
 const NOTICE_GRACE: Duration = Duration::from_secs(2);
 
-/// Marks a queued stop notice inside the connection; cleared before writing.
-/// Client request ids never reach this bit.
-const NOTICE_BIT: u64 = 1 << 63;
+/// Counts a watch in `notices_pending` until it sent its stop notice or
+/// ended.
+struct NoticePending<'a> {
+    d: &'a Daemon,
+    counted: std::cell::Cell<bool>,
+}
 
-/// Queue a stop notice on one watch, counted until its writer sends it.
-fn queue_notice(d: &Daemon, tx: &mpsc::Sender<ResponseEnvelope>, id: u64) {
-    d.notices_pending.fetch_add(1, Ordering::SeqCst);
-    let msg = ResponseEnvelope {
-        re: id | NOTICE_BIT,
-        body: Response::Stopping {
-            running: running_turns(d),
-        },
-    };
-    if tx.try_send(msg).is_err() {
-        // A full queue belongs to a client that stopped reading; it learns
-        // of the stop when the connection closes.
-        d.notices_pending.fetch_sub(1, Ordering::SeqCst);
+impl<'a> NoticePending<'a> {
+    fn new(d: &'a Daemon) -> Self {
+        d.notices_pending.fetch_add(1, Ordering::SeqCst);
+        NoticePending {
+            d,
+            counted: std::cell::Cell::new(true),
+        }
     }
+
+    fn done(&self) {
+        if self.counted.replace(false) {
+            self.d.notices_pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for NoticePending<'_> {
+    fn drop(&mut self) {
+        self.done();
+    }
+}
+
+/// The refusal a new client gets while the daemon stops. It always names
+/// `smiddy cancel`, since a reply still being admitted may hang too.
+fn stopping_refusal(d: &Daemon) -> Response {
+    let running = running_turns(d).len();
+    let admitting = d.admitting.load(Ordering::SeqCst);
+    let what = match (running, admitting) {
+        (0, 0) => "nothing is running any more".to_string(),
+        (n, 0) => format!(
+            "{n} repl{} still running",
+            if n == 1 { "y is" } else { "ies are" }
+        ),
+        (n, a) => format!(
+            "{} repl{} running or starting",
+            n + a,
+            if n + a == 1 { "y is" } else { "ies are" }
+        ),
+    };
+    Response::error(
+        "stopping",
+        format!(
+            "the daemon is stopping ({what}); run `smiddy cancel` to cancel running replies, then run smiddy again once it has stopped"
+        ),
+    )
 }
 
 async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
@@ -422,20 +439,7 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
         Request::Hello { .. } => Response::error("invalid", "already greeted"),
         // While stopping, nothing new attaches; `smiddy cancel` (or a client
         // attached before the stop) can still cancel what runs.
-        Request::Open { .. } if d.stopping.load(Ordering::SeqCst) => {
-            let running = running_turns(d);
-            let message = if running.is_empty() {
-                "the daemon is stopping; run smiddy again once it has stopped".to_string()
-            } else {
-                format!(
-                    "the daemon is stopping after {} running repl{}; run `smiddy cancel` to cancel {}, then run smiddy again",
-                    running.len(),
-                    if running.len() == 1 { "y" } else { "ies" },
-                    if running.len() == 1 { "it" } else { "them" },
-                )
-            };
-            Response::error("stopping", message)
-        }
+        Request::Open { .. } if d.stopping.load(Ordering::SeqCst) => stopping_refusal(d),
         Request::Open { session } => session::open(d, session, !refuse_new).await,
         Request::Submit {
             command_id,
@@ -445,10 +449,7 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
             let Some(_gate) = Admitting::enter(d).filter(|_| !d.store.faulted()) else {
                 return unavailable(d);
             };
-            let hold = crate::hooks::hooks().admission_delay_ms;
-            if hold > 0 {
-                tokio::time::sleep(Duration::from_millis(hold)).await;
-            }
+            crate::hooks::hooks().barrier("admission").await;
             session::submit(d, command_id, session, text).await
         }
         Request::Retry {
@@ -503,16 +504,6 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
         Request::Stop => {
             // Repeated stops only report; nothing is forced.
             if !d.stopping.swap(true, Ordering::SeqCst) {
-                let watchers: Vec<_> = d
-                    .watchers
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|((_, id), tx)| (*id, tx.clone()))
-                    .collect();
-                for (id, tx) in watchers {
-                    queue_notice(d, &tx, id);
-                }
                 d.stop_notice.send_replace(true);
             }
             d.stop_signal.notify_one();
@@ -546,6 +537,11 @@ async fn watch_events(
 ) {
     let mut hints = d.store.subscribe();
     let mut stop = d.stop_notice.subscribe();
+    // The stop notice is sent by this watch itself, in order with its events
+    // and through the same (awaited) send, so a full queue delays it rather
+    // than dropping it. A watch counts as pending until it has sent it.
+    let _pending = NoticePending::new(&d);
+    let mut notified = false;
     loop {
         loop {
             let scanned = if crate::hooks::hooks().watch_scan_fails() {
@@ -575,6 +571,10 @@ async fn watch_events(
             let full = page.len() as u32 == WATCH_PAGE;
             for event in page {
                 cursor = event.seq;
+                if tx.capacity() == 0 {
+                    // Test hook: the queue is full and this watch waits.
+                    crate::hooks::hooks().mark("queue_full");
+                }
                 if tx
                     .send(ResponseEnvelope {
                         re: id,
@@ -590,6 +590,19 @@ async fn watch_events(
                 break;
             }
         }
+        if !notified && *stop.borrow_and_update() {
+            notified = true;
+            let notice = ResponseEnvelope {
+                re: id,
+                body: Response::Stopping {
+                    running: running_turns(&d),
+                },
+            };
+            if tx.send(notice).await.is_err() {
+                return;
+            }
+            _pending.done();
+        }
         loop {
             tokio::select! {
                 wait = tokio::time::timeout(HEARTBEAT, hints.recv()) => match wait {
@@ -597,9 +610,8 @@ async fn watch_events(
                     Ok(Err(broadcast::error::RecvError::Closed)) => return,
                     _ => break,
                 },
-                // On stop, rescan once more so the client has every event
-                // committed before the daemon exits.
-                _ = stop.changed() => break,
+                // On stop, rescan once more and send the notice.
+                _ = stop.changed(), if !notified => break,
             }
         }
     }

@@ -513,16 +513,69 @@ fn cleanup_of_a_home_with_a_symlinked_run_dir_leaves_the_other_daemon_alone() {
 }
 
 #[test]
-fn a_client_started_daemon_is_stopped_over_its_socket_without_signals() {
+fn cleanup_of_a_home_whose_root_became_a_symlink_leaves_the_other_daemon_alone() {
+    let fixture = FixtureProvider::start().unwrap();
+    let other = Home::with_fixture(&fixture);
+    let mut other_daemon = other.start_daemon();
+    let other_pid = other_daemon.pid();
+    let mut c = Client::connect(&other);
+    let s = c.open();
+    c.submit("busy", &s, "forever #words=1 #hang");
+    {
+        // A home whose own directory is replaced by a link to the other
+        // home after the test created it.
+        let home = Home::new();
+        std::fs::remove_dir(&home.path).unwrap();
+        std::os::unix::fs::symlink(&other.path, &home.path).unwrap();
+        assert!(!home.stop_detached_daemon(Duration::from_millis(300)));
+        // Home drops here and runs its cleanup as well; remove_dir_all on
+        // a symlink removes only the link.
+    }
+    assert!(
+        other_daemon.0.try_wait().unwrap().is_none(),
+        "the other home's daemon was stopped"
+    );
+    assert_eq!(other.answering_pid(), Some(other_pid));
+    assert_eq!(
+        other
+            .kinds()
+            .iter()
+            .filter(|k| *k == "attempt.cancelled")
+            .count(),
+        0,
+        "the other home's reply was cancelled"
+    );
+}
+
+#[test]
+fn cleanup_stops_a_client_started_daemon_gracefully_not_by_signal() {
+    // A daemon a client started, with a reply that never ends. Killing it
+    // by pid would leave its socket and pid file behind and record nothing;
+    // asking it (cancel, then stop) records the cancel and removes both.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
-    let pty = Pty::spawn(home.command(), 24, 120);
+    let mut pty = Pty::spawn(home.command(), 24, 120);
     pty.wait_for("connected", T);
-    assert!(home.answering_pid().is_some());
+    pty.type_text("forever #words=1 #hang\r");
+    pty.wait_for("word1", T);
     assert!(pty.quit().success());
     assert!(
         home.stop_detached_daemon(T),
         "the daemon stopped on request"
     );
     assert_eq!(home.daemon_state(), DaemonState::Absent);
+    assert!(
+        !home.socket().exists(),
+        "socket removed by the daemon itself"
+    );
+    assert!(
+        !home.path.join("run/daemon.pid").exists(),
+        "pid file removed"
+    );
+    let kinds = home.kinds();
+    assert!(kinds.iter().any(|k| k == "attempt.cancelled"), "{kinds:?}");
+    assert!(
+        !kinds.iter().any(|k| k == "attempt.interrupted"),
+        "{kinds:?}"
+    );
 }

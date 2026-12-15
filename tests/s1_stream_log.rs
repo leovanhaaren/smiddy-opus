@@ -358,7 +358,7 @@ fn large_replies_split_at_64_kib() {
         .collect();
     for f in &frames {
         let size = f["data"].to_string().len();
-        assert!(size <= 64 * 1024 + 1024, "frame of {size} bytes");
+        assert!(size <= 64 * 1024, "frame of {size} bytes");
     }
     // Independent expectation: the fixture's own pieces.
     let expected: String = smiddy::dev::reply_pieces(
@@ -424,6 +424,35 @@ fn oversized_non_text_fields_never_produce_unreadable_events() {
     for e in &replay {
         assert!(e.to_string().len() < 256 * 1024, "event too large");
     }
+}
+
+#[test]
+fn escaped_and_many_small_chunks_keep_every_frame_within_64_kib() {
+    // Control characters (six bytes each once escaped) and thousands of
+    // tiny deltas, through the real recording path.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("ctl", &s, "ctl #ctl=200000");
+    let ev = c.watch_until(&s, 0, Duration::from_secs(60), is_terminal);
+    assert_eq!(ev.last().unwrap()["kind"], "attempt.settled");
+    c.submit("tiny", &s, "tiny #words=20000 #delay=0");
+    let ev = c.watch_until(&s, 0, Duration::from_secs(60), |e| {
+        is_terminal(e) && e["turn"] == 2
+    });
+    assert_eq!(ev.last().unwrap()["kind"], "attempt.settled");
+    let frames: Vec<&Value> = ev.iter().filter(|e| e["kind"] == "stream.frame").collect();
+    for f in &frames {
+        let size = f["data"].to_string().len();
+        assert!(size <= 64 * 1024, "frame of {size} bytes");
+    }
+    // The control-character reply comes back exactly.
+    let first: Vec<Value> = ev.iter().filter(|e| e["turn"] == 1).cloned().collect();
+    let text = frames_text(&first);
+    assert_eq!(text.matches('\u{1}').count(), 200_000);
+    assert_frame_spans(&first);
 }
 
 #[test]

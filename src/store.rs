@@ -15,9 +15,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::ids::now_ms;
 
-/// Version 1 is the first published layout; version 2 adds
-/// `turns.cancel_requested` and length-prefixed admission digests.
-pub const SCHEMA_VERSION: i64 = 2;
+/// The first release layout. Versions 1 and 2 were written by pre-release
+/// builds and are refused, never migrated.
+pub const SCHEMA_VERSION: i64 = 3;
 pub const EVENT_VERSION: u32 = 1;
 /// Writer queue depth; producers wait when it is full.
 pub const QUEUE: usize = 256;
@@ -104,30 +104,81 @@ fn schema_version(conn: &Connection) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
-/// Check the version before touching anything, then create the schema in
-/// one transaction, so a database of another version is never modified.
-/// There is no migration: earlier versions were pre-release builds.
-fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
-    let empty: bool =
-        conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
-            r.get(0)
-        })?;
-    let found = schema_version(conn)?;
-    match found.as_deref() {
-        Some(v) if v == SCHEMA_VERSION.to_string() => {}
-        None if empty => {}
-        other => {
-            let what = match other {
-                Some(v) => format!("schema version {v}"),
-                None => "an unrecognised layout".into(),
-            };
-            return Err(rusqlite::Error::InvalidParameterName(format!(
-                "the event log has {what}, and this build reads only version {SCHEMA_VERSION}; \
-                 earlier versions were pre-release builds without a migration. \
-                 Use the build that wrote it, or move the data/ directory aside to start fresh"
-            )));
+/// Decide whether an existing event log may be opened, without any chance
+/// of changing it: the database and its sidecar files are copied into a
+/// private directory and only the copy is opened. Opening the original
+/// read-write, even just to read its schema, could roll back a hot journal
+/// or checkpoint a WAL. `Ok(())` for a missing or empty file or the current
+/// version.
+fn check_compatible(path: &Path) -> Result<(), String> {
+    let main = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        Ok(m) => m,
+    };
+    let sidecars = ["-wal", "-journal"];
+    let has_sidecar = sidecars
+        .iter()
+        .any(|ext| Path::new(&format!("{}{ext}", path.display())).exists());
+    if main.len() == 0 && !has_sidecar {
+        return Ok(());
+    }
+    let scratch = scratch_dir(path)?;
+    let copy = scratch.join("inspect.sqlite");
+    let result = (|| {
+        let fail = |e: &dyn std::fmt::Display| format!("cannot inspect the event log: {e}");
+        std::fs::copy(path, &copy).map_err(|e| fail(&e))?;
+        for ext in sidecars {
+            let side = format!("{}{ext}", path.display());
+            if Path::new(&side).exists() {
+                std::fs::copy(&side, format!("{}{ext}", copy.display())).map_err(|e| fail(&e))?;
+            }
+        }
+        let conn = Connection::open(&copy).map_err(|e| fail(&e))?;
+        let empty: bool = conn
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| fail(&e))?;
+        let found = schema_version(&conn).map_err(|e| fail(&e))?;
+        match found.as_deref() {
+            Some(v) if v == SCHEMA_VERSION.to_string() => Ok(()),
+            None if empty => Ok(()),
+            other => {
+                let what = match other {
+                    Some(v) => format!("schema version {v}"),
+                    None => "an unrecognised layout".into(),
+                };
+                Err(format!(
+                    "the event log has {what}, and this build reads only version {SCHEMA_VERSION}; \
+                     earlier versions were pre-release builds without a migration. \
+                     Use the build that wrote it, or move the data/ directory aside to start fresh"
+                ))
+            }
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// A new owner-only directory next to the database, for inspecting copies.
+fn scratch_dir(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    for n in 0..100u32 {
+        let dir = parent.join(format!(".inspect-{}-{n}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot inspect the event log: {e}")),
         }
     }
+    Err("cannot inspect the event log: no scratch directory".into())
+}
+
+/// Create the schema in one transaction; only after `check_compatible`
+/// accepted the file.
+fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -261,6 +312,7 @@ pub const EVENT_COLUMNS: &str = "seq, v, kind, ts, session, turn, step, attempt,
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, String> {
+        check_compatible(path)?;
         let mut conn = Connection::open(path).map_err(|e| format!("cannot open event log: {e}"))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| format!("cannot open event log: {e}"))?;
@@ -644,6 +696,100 @@ mod tests {
             .collect()
     }
 
+    /// A database left as a crashed writer leaves it: WAL mode with
+    /// committed but uncheckpointed frames in the -wal file, written by a
+    /// child process that exits without closing (so nothing checkpoints).
+    fn crashed_wal_db(path: &Path, version: &str) {
+        let script = format!(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '{version}');
+             CREATE TABLE turns (session TEXT, turn INTEGER, status TEXT,
+                 cancel_requested INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO turns VALUES ('s', 1, 'running', 0);"
+        );
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(&script).unwrap();
+        // Leak the connection: no close, no checkpoint, WAL stays.
+        std::mem::forget(c);
+    }
+
+    #[test]
+    fn a_crashed_pre_release_wal_database_is_refused_without_recovery() {
+        // Version 2 is what the build before this one wrote.
+        for version in ["2", "1"] {
+            let path = temp_db(&format!("walcrash{version}"));
+            crashed_wal_db(&path, version);
+            let wal = format!("{}-wal", path.display());
+            assert!(
+                std::fs::metadata(&wal)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false),
+                "fixture has WAL contents"
+            );
+            let before = snapshot(&path);
+            let err = Store::open(&path).err().unwrap();
+            assert!(err.contains(&format!("schema version {version}")), "{err}");
+            assert_eq!(snapshot(&path), before, "database or sidecars changed");
+            // No scratch directory is left behind.
+            let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with(".inspect"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_hot_rollback_journal_is_not_rolled_back_by_the_refusal() {
+        let path = temp_db("hotjournal");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');",
+            )
+            .unwrap();
+        }
+        // A hot journal: a rollback journal next to the database, as a
+        // writer that died mid-transaction leaves it.
+        let journal = format!("{}-journal", path.display());
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA cache_size=1;
+                 BEGIN; UPDATE meta SET value = 'changed';",
+            )
+            .unwrap();
+            // Force the change to the database file so the journal is hot:
+            // more dirty pages than the cache holds spill to disk.
+            c.execute_batch(
+                "CREATE TABLE pad (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+                 INSERT INTO pad SELECT randomblob(900) FROM n;",
+            )
+            .unwrap();
+            assert!(Path::new(&journal).exists(), "fixture has a journal");
+            // Copy the journal and the half-written database while the
+            // transaction is open, then roll back the original.
+            {
+                let held_db = std::fs::read(&path).unwrap();
+                let held_journal = std::fs::read(&journal).unwrap();
+                c.execute_batch("ROLLBACK").unwrap();
+                drop(c);
+                std::fs::write(&path, held_db).unwrap();
+                std::fs::write(&journal, held_journal).unwrap();
+            }
+        }
+        let before = snapshot(&path);
+        let err = Store::open(&path).err().unwrap();
+        assert!(err.contains("reads only version 3"), "{err}");
+        assert_eq!(snapshot(&path), before, "journal or database changed");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn pre_release_databases_are_refused_byte_for_byte_unchanged() {
         // Version 1 in both shapes the pre-release builds wrote (with and
@@ -672,7 +818,7 @@ mod tests {
             }
             let before = snapshot(&path);
             let err = Store::open(&path).err().unwrap();
-            assert!(err.contains("reads only version 2"), "{name}: {err}");
+            assert!(err.contains("reads only version 3"), "{name}: {err}");
             assert!(err.contains("data/"), "{err}");
             assert_eq!(snapshot(&path), before, "{name}: file changed");
             let _ = std::fs::remove_dir_all(path.parent().unwrap());

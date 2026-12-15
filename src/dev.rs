@@ -307,6 +307,18 @@ fn serve(
         out.flush()?;
         return Ok(());
     }
+    if let Some(n) = directive(&user, "ctl").and_then(|v| v.parse::<usize>().ok()) {
+        // n control characters (U+0001), sent as 4 KiB deltas.
+        let text = "\u{1}".repeat(n);
+        for piece in text.as_bytes().chunks(4096) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            out.write_all(frame(json!({"content": piece}), Value::Null, None).as_bytes())?;
+        }
+        out.write_all(frame(json!({}), json!("stop"), None).as_bytes())?;
+        out.write_all(b"data: [DONE]\n\n")?;
+        out.flush()?;
+        return Ok(());
+    }
     if let Some(n) = directive(&user, "bigcomment").and_then(|v| v.parse::<usize>().ok()) {
         out.write_all(format!(": {}\n\n", "c".repeat(n)).as_bytes())?;
         out.write_all(frame(json!({"content": "after"}), json!("stop"), None).as_bytes())?;

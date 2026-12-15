@@ -32,7 +32,7 @@ All values are in milliseconds over 150 launches (3 runs x 50): median / p95 / w
 | Measure | Value |
 |---|---|
 | Daemon RSS after 50 launches: stopped / warm / long history | about 7.8 MiB / 8.7 MiB / 17-22 MiB |
-| Daemon idle CPU, 60 s, one finished conversation | 0.00 s (below the 10 ms `ps` resolution) |
+| Daemon idle CPU, 60 s, one finished conversation | 0.00 s (`ps -o time` showed no change; its resolution on this machine is 10 ms) |
 | Daemon RSS before / after 60 s idle | 6,576 / 4,128 KiB |
 | Database after 50 short turns, checkpointed on stop | 200,704 B (WAL 0) |
 | Database with 250 turns (200 x 60 words + 50 short) | 1,269,760 B (WAL 0) |
@@ -44,7 +44,7 @@ All values are in milliseconds over 150 launches (3 runs x 50): median / p95 / w
   The stopped-daemon worst case (185 ms, one launch of 150) is above it; the median and p95 are not.
 - **Warm ready:** meets the target of 100 ms or less.
 - **Idle CPU:** meets the aim.
-- **Long-history first text:** 63 ms median. On attach the client replays every committed event of the session (200 turns of about 60 words, so thousands of frames; the bench does not count them) before the new reply shows.
+- **Long-history first text:** 63 ms median. On attach the client replays every committed event of the session (200 turns of about 60 words; the bench does not count the frames) before the new reply shows.
   The client now draws once per batch of events instead of once per event; with the other client changes in the same revision this came down from 168 ms in the first S1 run. The bench does not isolate which change caused it, and the client still wraps the whole transcript on every draw.
   Paging the transcript on attach is the next step and belongs with the S2 events-after/watch work.
 - **Not measured yet:** key echo and typing latency, fragment-to-visible latency, PSS, bytes written and restart-to-recovered time. No claim is made about them.
