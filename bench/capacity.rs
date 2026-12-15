@@ -382,6 +382,8 @@ fn switch(
             run.timeouts.push(format!(
                 "switch to {to} not shown within {SWITCH_TIMEOUT:?}"
             ));
+            // The screen goes to the log only, for diagnosis.
+            eprintln!("switch to {to} timed out; screen:\n{}", screen(pty));
             false
         }
     }

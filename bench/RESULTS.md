@@ -116,20 +116,35 @@ Raw samples (every echo, switch and RSS sample per run) and the summary are kept
 
 Values in milliseconds: median / p95 / worst over all runs of a point. RSS in KiB, median.
 
-| Dormant | Active | Key echo | Switch | Lost keys | Daemon RSS | Client RSS | DB+WAL live | Result |
+| Dormant | Active | Key echo | Switch | Lost keys | Daemon RSS | Client RSS | DB+WAL live (max) | Result |
 |---:|---:|---|---|---:|---:|---:|---:|---|
-| 0 | 1 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 0 | ... | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 100 | 1 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 100 | ... | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 1000 | 1 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 1000 | ... | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 0 | 1 | 0.42 / 0.47 / 4.1 | 0.41 / 0.44 / 0.8 | 0 | 7,648 | 4,944 | 4,308,544 B | pass |
+| 0 | 2 | 0.40 / 2.54 / 268.8 | 0.39 / 0.79 / 12.1 | 0 | 7,024 | 4,464 | 4,410,992 B | pass |
+| 0 | 4 | 0.36 / 0.86 / 326.9 | 0.35 / 1.25 / 7.1 | 0 | 7,952 | 4,736 | 4,611,720 B | pass |
+| 0 | 8 | 0.35 / 0.40 / 9.3 | 0.35 / 0.66 / 0.7 | 0 | 8,848 | 5,024 | 5,127,792 B | pass |
+| 0 | 16 | 0.35 / 0.40 / 3.8 | 0.35 / 0.67 / 0.8 | 0 | 10,128 | 5,232 | 6,070,280 B | pass |
+| 0 | 32 | 0.35 / 0.41 / 2.4 | 0.35 / 0.67 / 0.7 | 0 | 12,512 | 5,104 | 7,974,848 B | pass |
+| 0 | 64 | 0.37 / 0.78 / 11.0 | 0.36 / 0.75 / 1.4 | 0 | 15,200 | 5,328 | 12,088,792 B | pass |
+| 100 | 1 | 0.36 / 0.43 / 16.6 | 0.36 / 0.74 / 0.9 | 0 | 8,048 | 5,216 | 4,644,488 B | pass |
+| 100 | 2 | 0.35 / 0.41 / 1.5 | 0.35 / 0.67 / 0.7 | 0 | 8,640 | 5,328 | 4,763,320 B | pass |
+| 100 | 4 | 0.35 / 0.40 / 18.4 | 0.35 / 0.41 / 0.7 | 0 | 8,960 | 5,360 | 4,984,552 B | pass |
+| 100 | 8 | 0.35 / 0.77 / 10.6 | 0.36 / 0.71 / 0.8 | 0 | 9,280 | 5,344 | 5,414,632 B | pass |
+| 100 | 16 | 0.35 / 0.42 / 10.9 | 0.35 / 0.71 / 9.9 | 0 | 10,800 | 5,456 | 6,357,024 B | pass |
+| 100 | 32 | 0.35 / 0.40 / 1.2 | 0.35 / 0.40 / 0.7 | 0 | 13,120 | 5,600 | 8,392,856 B | pass |
+| 100 | 64 | 0.42 / 0.47 / 14.0 | 0.41 / 0.71 / 0.9 | 0 | 14,272 | 5,424 | 11,746,216 B | pass |
+| 1000 | 1 | 0.42 / 0.47 / 0.9 | 0.41 / 0.46 / 0.9 | 0 | 11,744 | 6,496 | 7,528,264 B | FAIL: run 3: switch to quiet not shown within 5s |
 
 | Dormant | Highest passing active | First failure |
 |---:|---:|---|
-| 0 | TBD | TBD |
-| 100 | TBD | TBD |
-| 1000 | TBD | TBD |
+| 0 | 64 (lower bound, still passing at the cap) | none |
+| 100 | 64 (lower bound, still passing at the cap) | none |
+| 1000 | not established | A=1: in 1 of 3 runs one switch to Q did not show within the 5 s switch deadline |
+
+**Open: intermittent switch timeout at 1,000 dormant sessions (under investigation).**
+At D=1000, A=1, one switch out of about 75 timed out in run 3 of the sweep (no screen was captured: the bench did not dump it then).
+A re-run of that point (5 runs, about 130 switches) passed every switch, with switch p95 0.77 ms; so far 1 of 8 runs at that point failed.
+The cause is not known yet: it may be a client or daemon fault or a bench timing artifact, and it is not counted as resolved.
+The bench now dumps the screen on a switch timeout, and the full D=1000 row (A = 1 ... 64) is being re-measured; its results follow in a bench-only commit.
 
 ### Reading
 
