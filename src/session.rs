@@ -19,11 +19,26 @@ use crate::store::{append, Event, NewEvent};
 /// Group window for `stream.frame` rows after the first visible delta.
 pub const FRAME_WINDOW: Duration = Duration::from_millis(16);
 pub const FRAME_BYTES: usize = 64 * 1024;
+/// Largest text piece one chunk may carry; bigger deltas are split at
+/// character boundaries so every frame fits the protocol limit.
+pub const CHUNK_TEXT_MAX: usize = 16 * 1024;
+/// Largest prompt the daemon admits, leaving room for event metadata and
+/// JSON escaping within one protocol message.
+pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
+/// How long to wait for the connection to close after `[DONE]`.
+const DRAIN_AFTER_DONE: Duration = Duration::from_secs(2);
 
 pub const ACTIVE: &str = "'admitted','running'";
 
+/// Digest of the admitted input. Each field is length-prefixed, so no two
+/// different (kind, session, payload) triples share an encoding.
 fn admission_digest(kind: &str, session: &str, payload: &str) -> String {
-    sha256_hex(format!("{kind}\0{session}\0{payload}").as_bytes())
+    let mut buf = Vec::new();
+    for field in [kind, session, payload] {
+        buf.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        buf.extend_from_slice(field.as_bytes());
+    }
+    sha256_hex(&buf)
 }
 
 fn store_revision(
@@ -103,7 +118,18 @@ pub async fn submit(
     if command_id.is_empty() || command_id.len() > 128 {
         return Response::error("invalid", "command ID must be 1-128 bytes");
     }
+    if text.len() > MAX_PROMPT_BYTES {
+        return Response::error(
+            "too_large",
+            format!(
+                "the prompt is {} KiB; the limit is {} KiB",
+                text.len() / 1024,
+                MAX_PROMPT_BYTES / 1024
+            ),
+        );
+    }
     let digest = admission_digest("submit", &session, &text);
+    let fail = crate::hooks::hooks().take_fail_admission();
     // A duplicate must be answered even when inputs no longer load.
     let inputs = load_inputs(&d.paths);
     let started = {
@@ -161,6 +187,9 @@ pub async fn submit(
                     params![cmd, digest, sess, turn, ev.seq],
                 )
                 .map_err(|e| e.to_string())?;
+                if fail {
+                    return Err("test hook: admission write failed".into());
+                }
                 let r = Response::Admitted {
                     command_id: cmd,
                     session: sess,
@@ -237,7 +266,7 @@ pub async fn retry(d: &Arc<Daemon>, command_id: String, session: String, turn: i
                 )
                 .map_err(|e| e.to_string())?;
                 tx.execute(
-                    "UPDATE turns SET status = 'admitted', attempts = ?1 WHERE session = ?2 AND turn = ?3",
+                    "UPDATE turns SET status = 'admitted', attempts = ?1, cancel_requested = 0 WHERE session = ?2 AND turn = ?3",
                     params![attempt, sess, turn],
                 )
                 .map_err(|e| e.to_string())?;
@@ -324,13 +353,33 @@ pub fn spawn_attempt(d: Arc<Daemon>, session: String, turn: i64, attempt: i64) {
     });
 }
 
-pub fn cancel(d: &Arc<Daemon>, session: &str) -> Response {
-    match d.running.lock().unwrap().get(session) {
-        Some((_, _, tx)) => {
-            let _ = tx.send(true);
+/// Record the cancel durably, then signal the running attempt. A daemon
+/// that dies after the acknowledgment never starts the turn again.
+pub async fn cancel(d: &Arc<Daemon>, session: String) -> Response {
+    let sess = session.clone();
+    let marked = d
+        .store
+        .write(move |tx| {
+            let n = tx
+                .execute(
+                    &format!(
+                        "UPDATE turns SET cancel_requested = 1 WHERE session = ?1 AND status IN ({ACTIVE})"
+                    ),
+                    [&sess],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok((n, vec![]))
+        })
+        .await;
+    match marked {
+        Ok(0) => Response::error("idle", "nothing is running in this session"),
+        Ok(_) => {
+            if let Some((_, _, tx)) = d.running.lock().unwrap().get(&session) {
+                let _ = tx.send(true);
+            }
             Response::Ok
         }
-        None => Response::error("idle", "nothing is running in this session"),
+        Err(e) => Response::error("storage", e),
     }
 }
 
@@ -353,43 +402,54 @@ async fn run_attempt(
     attempt: i64,
     mut cancel: watch::Receiver<bool>,
 ) {
-    if *cancel.borrow() {
-        terminal(d, session, turn, attempt, Outcome::Cancelled, None).await;
-        return;
+    let delay = crate::hooks::hooks().begin_delay_ms;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     let start = match begin_attempt(d, session, turn, attempt).await {
-        Ok(s) => s,
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            // Cancelled durably before it started.
+            terminal(d, session, turn, attempt, Outcome::Cancelled, None).await;
+            return;
+        }
         Err(e) => {
-            crate::ids::log_line(&format!("cannot start attempt: {e}"));
+            // The turn stays admitted in the log; refuse new work rather
+            // than leave an active turn nothing will run.
+            d.store.set_fault(&format!("cannot start attempt: {e}"));
             return;
         }
     };
     let mut frames = FrameBuffer::new(d, session, turn, attempt, start.started);
-    let outcome = stream(d, &start, &mut frames, &mut cancel).await;
+    let mut outcome = stream(d, &start, &mut frames, &mut cancel).await;
     if let Err(e) = frames.flush().await {
-        crate::ids::log_line(&format!("cannot record stream frame: {e}"));
+        outcome = Outcome::Failed(format!("cannot record the stream: {e}"));
     }
     terminal(d, session, turn, attempt, outcome, Some(start.started)).await;
 }
 
 /// Commit the attempt and its full request inputs before any HTTP.
+/// `Ok(None)` when a durable cancel arrived first.
 async fn begin_attempt(
     d: &Arc<Daemon>,
     session: &str,
     turn: i64,
     attempt: i64,
-) -> Result<Start, String> {
+) -> Result<Option<Start>, String> {
     let sess = session.to_string();
-    let (config, body) = d
+    let started = d
         .store
         .write(move |tx| {
-            let (text, system_rev, config_rev): (String, String, String) = tx
+            let (text, system_rev, config_rev, cancel): (String, String, String, bool) = tx
                 .query_row(
-                    "SELECT text, system_rev, config_rev FROM turns WHERE session = ?1 AND turn = ?2 AND status = 'admitted' AND attempts = ?3",
+                    "SELECT text, system_rev, config_rev, cancel_requested FROM turns WHERE session = ?1 AND turn = ?2 AND status = 'admitted' AND attempts = ?3",
                     params![sess, turn, attempt],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .map_err(|e| format!("turn is not waiting to start: {e}"))?;
+            if cancel {
+                return Ok((None, vec![]));
+            }
             let rev = |id: &str| -> Result<String, String> {
                 tx.query_row("SELECT content FROM revisions WHERE id = ?1", [id], |r| r.get(0))
                     .map_err(|e| format!("missing pinned revision {id}: {e}"))
@@ -450,14 +510,14 @@ async fn begin_attempt(
                 params![sess, turn],
             )
             .map_err(|e| e.to_string())?;
-            Ok(((config, body), vec![ev]))
+            Ok((Some((config, body)), vec![ev]))
         })
         .await?;
-    Ok(Start {
+    Ok(started.map(|(config, body)| Start {
         config,
         body,
         started: Instant::now(),
-    })
+    }))
 }
 
 async fn stream(
@@ -484,8 +544,14 @@ async fn stream(
         Err(e) => return Outcome::Failed(e.to_string()),
     };
     let mut decoder = ChatDecoder::new();
+    // After `[DONE]` only the end of the body may follow; a provider that
+    // keeps the connection open must not keep the session busy.
+    let mut drain_until: Option<tokio::time::Instant> = None;
     loop {
-        let deadline = frames.deadline();
+        let deadline = match (frames.deadline(), drain_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let chunk = tokio::select! {
             c = resp.chunk() => c,
             _ = cancelled(cancel) => return Outcome::Cancelled,
@@ -493,28 +559,38 @@ async fn stream(
                 if let Err(e) = frames.flush().await {
                     return Outcome::Failed(e);
                 }
+                if drain_until.is_some_and(|t| tokio::time::Instant::now() >= t) {
+                    return settle(decoder);
+                }
                 continue;
             }
         };
         match chunk {
-            Ok(Some(bytes)) => match decoder.push(&bytes) {
-                Ok(deltas) => {
-                    for delta in deltas {
-                        if let Err(e) = frames.push(delta).await {
-                            return Outcome::Failed(e);
-                        }
+            Ok(Some(bytes)) => {
+                let pushed = decoder.push(&bytes);
+                // Record what decoded before any error, then fail.
+                for delta in pushed.deltas {
+                    if let Err(e) = frames.push(delta).await {
+                        return Outcome::Failed(e);
                     }
                 }
-                Err(e) => return Outcome::Failed(e.to_string()),
-            },
-            Ok(None) => {
-                return match decoder.finish() {
-                    Ok(s) => Outcome::Settled(s),
-                    Err(e) => Outcome::Failed(e.to_string()),
+                if let Some(e) = pushed.error {
+                    return Outcome::Failed(e.to_string());
+                }
+                if decoder.is_done() && drain_until.is_none() {
+                    drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_DONE);
                 }
             }
+            Ok(None) => return settle(decoder),
             Err(e) => return Outcome::Failed(crate::providers::describe_transport(&e)),
         }
+    }
+}
+
+fn settle(decoder: ChatDecoder) -> Outcome {
+    match decoder.finish() {
+        Ok(s) => Outcome::Settled(s),
+        Err(e) => Outcome::Failed(e.to_string()),
     }
 }
 
@@ -573,6 +649,45 @@ impl<'a> FrameBuffer<'a> {
     }
 
     async fn push(&mut self, delta: Delta) -> Result<(), String> {
+        // Split large text so no single chunk, and so no frame, can exceed
+        // the protocol's message limit.
+        match delta {
+            Delta::Text(t) if t.len() > CHUNK_TEXT_MAX => {
+                for piece in split_at_chars(&t, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::Text(piece.to_string())).await?;
+                }
+                Ok(())
+            }
+            Delta::Reasoning(t) if t.len() > CHUNK_TEXT_MAX => {
+                for piece in split_at_chars(&t, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::Reasoning(piece.to_string())).await?;
+                }
+                Ok(())
+            }
+            Delta::ToolCall {
+                index,
+                id,
+                name,
+                arguments,
+            } if arguments.len() > CHUNK_TEXT_MAX => {
+                let mut first = true;
+                for piece in split_at_chars(&arguments, CHUNK_TEXT_MAX) {
+                    self.push_one(Delta::ToolCall {
+                        index,
+                        id: if first { id.clone() } else { None },
+                        name: if first { name.clone() } else { None },
+                        arguments: piece.to_string(),
+                    })
+                    .await?;
+                    first = false;
+                }
+                Ok(())
+            }
+            d => self.push_one(d).await,
+        }
+    }
+
+    async fn push_one(&mut self, delta: Delta) -> Result<(), String> {
         let o = self.started.elapsed().as_millis() as i64;
         let (chunk, visible, barrier) = match delta {
             Delta::Text(t) => {
@@ -595,7 +710,12 @@ impl<'a> FrameBuffer<'a> {
             Delta::Comment(c) => (json!({"o": o, "k": "comment", "t": c}), false, false),
             Delta::Done => (json!({"o": o, "k": "done"}), false, true),
         };
-        self.bytes += chunk.to_string().len();
+        let size = chunk.to_string().len();
+        // Close the open frame first if this chunk would overflow it.
+        if !self.chunks.is_empty() && self.bytes + size > FRAME_BYTES {
+            self.flush().await?;
+        }
+        self.bytes += size;
         self.chunks.push(chunk);
         if self.opened.is_none() {
             self.opened = Some(tokio::time::Instant::now());
@@ -648,6 +768,22 @@ impl<'a> FrameBuffer<'a> {
     }
 }
 
+/// Split `s` into pieces of at most `max` bytes at character boundaries.
+fn split_at_chars(s: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    out.push(rest);
+    out
+}
+
 /// Record the one terminal transition of an attempt.
 async fn terminal(
     d: &Arc<Daemon>,
@@ -659,9 +795,13 @@ async fn terminal(
 ) {
     let offset = started.map(|s| s.elapsed().as_millis() as i64);
     let sess = session.to_string();
+    let fail = crate::hooks::hooks().fail_terminal;
     let result = d
         .store
         .write(move |tx| {
+            if fail {
+                return Err("test hook: terminal write failed".into());
+            }
             let status: Option<String> = tx
                 .query_row(
                     "SELECT status FROM turns WHERE session = ?1 AND turn = ?2 AND attempts = ?3",
@@ -732,7 +872,11 @@ async fn terminal(
         })
         .await;
     if let Err(e) = result {
-        crate::ids::log_line(&format!("cannot record end of attempt: {e}"));
+        // The turn would stay active with nothing running it. Refuse new
+        // work; a restart marks the attempt interrupted from the log.
+        d.store.set_fault(&format!(
+            "cannot record end of attempt {turn}.{attempt}: {e}"
+        ));
     }
 }
 
@@ -754,6 +898,7 @@ pub async fn recover(d: &Arc<Daemon>) -> Result<(), String> {
             drop(stmt);
             let mut start = Vec::new();
             for (session, turn, attempt, status) in rows {
+                // Admitted turns start (begin_attempt honours a durable cancel).
                 if status == "admitted" {
                     start.push((session, turn, attempt));
                     continue;
@@ -843,5 +988,36 @@ pub async fn open(d: &Arc<Daemon>, session: Option<String>) -> Response {
         },
         Ok(Err(())) => Response::error("not_found", "no such session"),
         Err(e) => Response::error("storage", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_are_unambiguous() {
+        assert_ne!(
+            admission_digest("submit", "S", "a\0b"),
+            admission_digest("submit", "S\0a", "b")
+        );
+        assert_ne!(
+            admission_digest("submit", "S", "x"),
+            admission_digest("retry", "S", "x")
+        );
+        assert_eq!(
+            admission_digest("submit", "S", "x"),
+            admission_digest("submit", "S", "x")
+        );
+    }
+
+    #[test]
+    fn splits_on_char_boundaries() {
+        let s = "a\u{e9}\u{1f600}b".repeat(10);
+        for max in 1..9 {
+            let pieces = split_at_chars(&s, max.max(4));
+            assert_eq!(pieces.concat(), s);
+            assert!(pieces.iter().all(|p| p.len() <= max.max(4)));
+        }
     }
 }

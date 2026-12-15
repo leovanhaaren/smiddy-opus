@@ -17,18 +17,27 @@ fn client_detaches_and_reattaches_to_a_running_reply() {
     pty.wait_for("connected", T);
     pty.type_text("long one #words=120 #delay=25\r");
     pty.wait_for("word3", T);
-    let detached_at = home.events().len();
     assert!(pty.quit().success());
+    // Measured after the client is gone, so frames committed during its
+    // shutdown cannot count as progress.
+    let text_at_detach = frames_text(&home.events());
 
-    // The daemon keeps going without any client.
-    std::thread::sleep(Duration::from_millis(400));
-    let kinds = home.kinds();
+    // The daemon keeps going without any client: new text-bearing frames.
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        let text = frames_text(&home.events());
+        if text.len() > text_at_detach.len() + 20 {
+            assert!(text.starts_with(&text_at_detach));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no new text while detached"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
-        kinds.len() > detached_at,
-        "frames kept arriving after detach"
-    );
-    assert!(
-        !kinds.iter().any(|k| k == "attempt.settled"),
+        !home.kinds().iter().any(|k| k == "attempt.settled"),
         "still running"
     );
 

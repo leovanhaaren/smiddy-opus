@@ -12,9 +12,21 @@ export OPENROUTER_API_KEY=...   # read by the daemon only
 ```
 
 The first `smiddy` starts the daemon in the background; later ones attach to it.
-Keys: Enter sends, Ctrl+C cancels the running reply, Ctrl+R retries an interrupted, failed or cancelled reply, Ctrl+Q detaches (the reply keeps running), PageUp/PageDown scroll.
 
-`smiddy status` shows the daemon, `smiddy stop` stops it after running replies finish.
+| Key | Does |
+|---|---|
+| Enter | Send the prompt |
+| Alt+Enter, Ctrl+J | New line in the prompt (pasted text never sends by itself) |
+| Ctrl+C | Cancel the running reply |
+| Ctrl+R | Retry the latest reply after it was interrupted, failed or cancelled, as a new attempt |
+| Ctrl+Q | Detach; the reply keeps running and an unsent draft is kept for next time |
+| PageUp, PageDown | Scroll; the view stays put while text streams until you page back down |
+
+`smiddy status` shows the daemon.
+`smiddy stop` stops admitting prompts and lets running replies finish, then the daemon exits.
+It does not wait for or cut short a reply: it reports how many are running, attached clients show "daemon stopping, N running · Ctrl+C to cancel", and they do not start a new daemon while it drains.
+A reply that never ends keeps the daemon alive until you cancel it.
+A second `smiddy stop` changes nothing.
 
 ## Files
 
@@ -26,12 +38,13 @@ Everything lives in `SMIDDY_HOME` (default `~/.smiddy`):
 | `prompts/system.md` | The system prompt; edits apply from the next turn |
 | `secrets.json` | Optional, mode 600: `{"name": "key"}` for `"credential": {"secret": "name"}` |
 | `data/events.sqlite` | The event log (WAL, `synchronous=FULL`) |
+| `drafts/` | Unsent prompts kept across detach |
 | `run/` | Private socket, lock and pid of the daemon |
 | `logs/daemon.log` | Daemon diagnostics |
 
 A credential reference is either `{"env": "VAR"}` (an environment variable of the daemon process) or `{"secret": "name"}`.
-Keys never reach the client, the event log or the logs.
-A new terminal does not change the daemon's environment: after changing a key variable, run `smiddy stop` and start again.
+Keys never reach the client, the event log or the logs, and provider error messages are not recorded, since they can echo the request.
+A new terminal does not change the daemon's environment: after changing a key variable, run `smiddy stop`, wait until `smiddy status` says it is not running, then start `smiddy` again from a terminal that has the new value.
 
 The socket path must fit the platform limit (about 100 bytes), so keep `SMIDDY_HOME` short.
 The socket grants control of the daemon to your user; smiddy is not a sandbox.
@@ -44,11 +57,22 @@ bench/startup.sh --out /tmp/bench.json   # startup and memory baseline, see benc
 ```
 
 Tests and the bench run the real binary against a local fixture provider on a loopback port; nothing contacts a real model.
-To try the client without a key, start the fixture provider (development only) and point a throwaway home at it:
+Some tests set `SMIDDY_TEST_HOOKS` to inject a delay or a failed write at a named point in the daemon (see `src/hooks.rs`); it is test-only, does nothing unless set, and the daemon logs it when active.
+
+To try the client without a key, use the fixture provider (development only) and a throwaway home.
+In a first terminal:
 
 ```sh
-export SMIDDY_HOME=/tmp/smiddy-dev SMIDDY_DEV_KEY=unused
-smiddy dev fixture-provider    # prints its base URL, e.g. http://127.0.0.1:50123/v1
+export SMIDDY_HOME="$(mktemp -d /tmp/smiddy-dev-XXXXXX)"
+./target/release/smiddy dev fixture-provider   # prints its base URL, e.g. http://127.0.0.1:50123/v1
 ```
 
-then write `$SMIDDY_HOME/config.json` with that URL as `base_url`, `"credential": {"env": "SMIDDY_DEV_KEY"}` and any `model`.
+In a second terminal, with `URL` set to the printed base URL and `SMIDDY_HOME` to the same directory:
+
+```sh
+printf '{"provider":"fixture","providers":{"fixture":{"base_url":"%s","model":"fixture/echo","credential":{"env":"SMIDDY_DEV_KEY"}}}}\n' "$URL" > "$SMIDDY_HOME/config.json"
+SMIDDY_DEV_KEY=unused ./target/release/smiddy
+```
+
+The fixture echoes the first line of the system prompt and your prompt, then streams numbered words.
+Stop with `./target/release/smiddy stop`, end the fixture with Ctrl+C, and remove `$SMIDDY_HOME`.

@@ -17,7 +17,8 @@ use crate::ids::now_ms;
 
 pub const SCHEMA_VERSION: i64 = 1;
 pub const EVENT_VERSION: u32 = 1;
-const QUEUE: usize = 256;
+/// Writer queue depth; producers wait when it is full.
+pub const QUEUE: usize = 256;
 const MAX_JOBS_PER_TX: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -77,8 +78,36 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
+fn schema_version(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT value FROM meta WHERE key='schema_version'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Check the version before touching anything, then create the schema in
+/// one transaction, so an unsupported database is never modified.
+fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    match schema_version(conn)? {
+        Some(v) if v != SCHEMA_VERSION.to_string() => {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "database schema version {v} is not supported by this build (expects {SCHEMA_VERSION})"
+            )))
+        }
+        _ => {}
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS events (
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +125,10 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
              BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
          CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+             BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+         -- INSERT OR REPLACE deletes without firing delete triggers.
+         CREATE TRIGGER IF NOT EXISTS events_no_replace BEFORE INSERT ON events
+             WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq)
              BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
          CREATE TABLE IF NOT EXISTS sessions (
              id TEXT PRIMARY KEY,
@@ -125,6 +158,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              config_rev TEXT NOT NULL,
              status TEXT NOT NULL,
              attempts INTEGER NOT NULL,
+             -- Durable cancel intent; set before a cancel is acknowledged.
+             cancel_requested INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (session, turn)
          );
          CREATE TABLE IF NOT EXISTS answers (
@@ -139,28 +174,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY (session, turn, attempt)
          );",
     )?;
-    let found: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key='schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match found {
-        None => {
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
-                [SCHEMA_VERSION.to_string()],
-            )?;
-        }
-        Some(v) if v == SCHEMA_VERSION.to_string() => {}
-        Some(v) => {
-            return Err(rusqlite::Error::InvalidParameterName(format!(
-            "database schema version {v} is not supported by this build (expects {SCHEMA_VERSION})"
-        )))
-        }
-    }
-    Ok(())
+    tx.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    tx.commit()
 }
 
 /// Append an event inside a writer transaction and return it with its seq.
@@ -221,8 +239,8 @@ pub const EVENT_COLUMNS: &str = "seq, v, kind, ts, session, turn, step, attempt,
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, String> {
-        let conn = open(path).map_err(|e| format!("cannot open event log: {e}"))?;
-        migrate(&conn).map_err(|e| format!("cannot prepare event log: {e}"))?;
+        let mut conn = open(path).map_err(|e| format!("cannot open event log: {e}"))?;
+        migrate(&mut conn).map_err(|e| format!("cannot prepare event log: {e}"))?;
         restrict(path);
         let (jobs, rx) = mpsc::channel::<Job>(QUEUE);
         let (hints, _) = broadcast::channel(1024);
@@ -245,6 +263,16 @@ impl Store {
 
     pub fn faulted(&self) -> bool {
         self.faulted.load(Ordering::SeqCst)
+    }
+
+    /// Stop accepting writes after a failure the daemon cannot recover from
+    /// in place; a restart recovers from the last commit.
+    pub fn set_fault(&self, why: &str) {
+        if !self.faulted.swap(true, Ordering::SeqCst) {
+            crate::ids::log_line(&format!(
+                "storage fault: {why}; new admissions are refused until restart"
+            ));
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -278,6 +306,19 @@ impl Store {
         rx.await.map_err(|_| "event writer stopped".to_string())??;
         let value = slot.lock().unwrap().take();
         value.ok_or_else(|| "write produced no value".to_string())
+    }
+
+    /// Inspect the writer connection from inside a writer transaction:
+    /// the pragma value and the name of the thread that ran it.
+    pub async fn writer_pragma(&self, name: &'static str) -> Result<(String, String), String> {
+        self.write(move |tx| {
+            let v: rusqlite::types::Value = tx
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let thread = std::thread::current().name().unwrap_or("").to_string();
+            Ok(((format!("{v:?}"), thread), vec![]))
+        })
+        .await
     }
 
     /// Run `f` on a pooled read connection off the async threads.
@@ -372,9 +413,15 @@ fn writer_loop(
             }
         };
         let mut outcomes: Vec<(DoneFn, JobResult)> = Vec::with_capacity(batch.len());
-        for job in batch {
+        let mut jobs = batch.into_iter();
+        let mut lost: Option<String> = None;
+        for job in jobs.by_ref() {
             let result = match tx.execute_batch("SAVEPOINT job") {
-                Err(e) => Err(format!("storage fault: {e}")),
+                Err(e) => {
+                    lost = Some(e.to_string());
+                    outcomes.push((job.done, Err(String::new())));
+                    break;
+                }
                 Ok(()) => {
                     let r = (job.run)(&tx);
                     let end = if r.is_ok() {
@@ -382,13 +429,34 @@ fn writer_loop(
                     } else {
                         "ROLLBACK TO job; RELEASE job"
                     };
-                    match tx.execute_batch(end) {
-                        Ok(()) => r,
-                        Err(e) => Err(format!("storage fault: {e}")),
+                    let ended = tx.execute_batch(end);
+                    // A statement can roll back the whole transaction (for
+                    // example RAISE(ROLLBACK)); savepoints after that would
+                    // each commit on their own, so stop the batch here.
+                    if let Err(e) = ended {
+                        lost = Some(e.to_string());
+                    } else if tx.is_autocommit() {
+                        lost = Some("the transaction was rolled back".into());
                     }
+                    r
                 }
             };
             outcomes.push((job.done, result));
+            if lost.is_some() {
+                break;
+            }
+        }
+        if let Some(why) = lost {
+            // Nothing in this batch committed. Jobs not yet run were never
+            // attempted; report them as failed writes, never as admitted.
+            drop(tx);
+            for (done, _) in outcomes {
+                done(Err(format!("storage fault: {why}")));
+            }
+            for job in jobs {
+                (job.done)(Err(format!("storage fault: {why}")));
+            }
+            continue;
         }
         if let Err(e) = tx.commit() {
             fault(&faulted, &e);
@@ -425,4 +493,123 @@ fn fault(flag: &AtomicBool, e: &rusqlite::Error) {
     crate::ids::log_line(&format!(
         "storage fault: {e}; new admissions are refused until restart"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("smiddy-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("events.sqlite")
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn insert_meta(tx: &Transaction, key: &str) -> Result<((), Vec<Event>), String> {
+        tx.execute("INSERT INTO meta(key, value) VALUES (?1, 'x')", [key])
+            .map_err(|e| e.to_string())?;
+        Ok(((), vec![]))
+    }
+
+    #[test]
+    fn a_job_that_rolls_back_the_transaction_fails_the_whole_batch() {
+        let path = temp_db("rollback");
+        rt().block_on(async {
+            let store = Store::open(&path).unwrap();
+            // Hold the writer so the next three jobs share one batch.
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = {
+                let s = store.clone();
+                tokio::spawn(async move {
+                    s.write(move |_| {
+                        release_rx.recv().unwrap();
+                        Ok(((), vec![]))
+                    })
+                    .await
+                })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let a = {
+                let s = store.clone();
+                tokio::spawn(async move { s.write(|tx| insert_meta(tx, "a")).await })
+            };
+            let bad = {
+                let s = store.clone();
+                tokio::spawn(async move {
+                    s.write(|tx| {
+                        // A statement that rolls back the whole transaction.
+                        tx.execute_batch(
+                            "CREATE TEMP TRIGGER boom BEFORE INSERT ON meta WHEN NEW.key = 'b'
+                             BEGIN SELECT RAISE(ROLLBACK, 'boom'); END;",
+                        )
+                        .map_err(|e| e.to_string())?;
+                        insert_meta(tx, "b")
+                    })
+                    .await
+                })
+            };
+            let c = {
+                let s = store.clone();
+                tokio::spawn(async move { s.write(|tx| insert_meta(tx, "c")).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let (ra, rb, rc) = (a.await.unwrap(), bad.await.unwrap(), c.await.unwrap());
+            assert!(rb.is_err());
+            // Whatever each caller was told must match what is on disk.
+            let on_disk = |k: &'static str| {
+                let s = store.clone();
+                async move {
+                    s.read(move |c| {
+                        c.query_row("SELECT COUNT(*) FROM meta WHERE key = ?1", [k], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            assert_eq!(ra.is_ok(), on_disk("a").await == 1, "a: {ra:?}");
+            assert_eq!(rc.is_ok(), on_disk("c").await == 1, "c: {rc:?}");
+            assert_eq!(on_disk("b").await, 0);
+        });
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_without_being_modified() {
+        let path = temp_db("newer");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '99');",
+            )
+            .unwrap();
+        }
+        let tables = || {
+            let c = Connection::open(&path).unwrap();
+            let mut s = c
+                .prepare("SELECT name FROM sqlite_master ORDER BY name")
+                .unwrap();
+            s.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let before = tables();
+        let err = Store::open(&path).err().unwrap();
+        assert!(err.contains("schema version 99"), "{err}");
+        assert_eq!(tables(), before);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 }

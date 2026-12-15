@@ -35,7 +35,7 @@ fn client_starts_detached_daemon_and_keeps_early_keys() {
 
     // Submitting before the daemon is ready queues the prompt.
     pty.type_text("\r");
-    pty.wait_for("will send when the daemon is ready", T);
+    pty.wait_for("waiting to be sent", T);
 
     pty.wait_for("connected", T);
     pty.wait_for("You said: hello early.", T);
@@ -61,7 +61,7 @@ fn client_starts_detached_daemon_and_keeps_early_keys() {
     let mut c = Client::try_connect(&home).unwrap();
     let hello = c.hello().unwrap();
     assert_eq!(hello["protocol"], 1);
-    assert!(hello["build"].as_str().unwrap().starts_with("0.1.0+"));
+    assert_eq!(hello["build"], smiddy::ids::BUILD);
     assert_eq!(hello["pid"], daemon);
 
     // Closing the client leaves the daemon running.

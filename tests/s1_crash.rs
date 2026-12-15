@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(15);
@@ -18,37 +18,55 @@ fn terminals(home: &Home) -> usize {
     home.events().iter().filter(|e| is_terminal(e)).count()
 }
 
+fn wait_text(c: &mut Client, s: &str, needle: &str) -> Vec<Value> {
+    let mut text = String::new();
+    c.watch_until(s, 0, T, |e| {
+        if e["kind"] == "stream.frame" {
+            text.push_str(&smiddy::client::app::frame_text(&e["data"]));
+        }
+        text.contains(needle)
+    })
+}
+
 #[test]
-fn cancel_mid_stream_records_one_terminal_transition() {
+fn racing_cancels_record_one_terminal_and_nothing_settles_later() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
     let _d = home.start_daemon();
     let mut c = Client::connect(&home);
     let s = c.open();
-    c.submit("k1", &s, "stop me #words=200 #delay=20");
-    let mut text = String::new();
-    c.watch_until(&s, 0, T, |e| {
-        if e["kind"] == "stream.frame" {
-            text.push_str(&smiddy::client::app::frame_text(&e["data"]));
-        }
-        text.contains("word2")
-    });
-    // Two cancels race; only one transition is recorded.
-    let mut c2 = Client::connect(&home);
-    assert_eq!(
-        c2.call(json!({"type": "cancel", "session": s}))["type"],
-        "ok"
-    );
-    let _ = c2.call(json!({"type": "cancel", "session": s}));
+    // A short reply (about one second) so a late settlement would show.
+    c.submit("k1", &s, "stop me #words=40 #delay=25");
+    wait_text(&mut c, &s, "word2");
+    // Four clients cancel at the same moment.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let b = barrier.clone();
+            let mut cl = Client::connect(&home);
+            let s = s.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                cl.call(json!({"type": "cancel", "session": s}))["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+        })
+        .collect();
+    let answers: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(answers.iter().any(|a| a == "ok"), "{answers:?}");
     home.wait_for_kind("attempt.cancelled", 1, T);
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(terminals(&home), 1);
+    // Wait past the time the provider would have finished.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(terminals(&home), 1, "{:?}", home.kinds());
     assert_eq!(count(&home, "attempt.cancelled"), 1);
+    assert_eq!(count(&home, "attempt.settled"), 0);
+    let mut c2 = Client::connect(&home);
     assert_eq!(
         c2.call(json!({"type": "cancel", "session": s}))["code"],
         "idle"
     );
-    // Partial text stays in the log; nothing was settled.
     assert!(frames_text(&home.events()).contains("word1"));
     let conn = rusqlite::Connection::open(home.db()).unwrap();
     let answers: i64 = conn
@@ -72,6 +90,61 @@ fn cancel_while_waiting_for_the_provider() {
 }
 
 #[test]
+fn an_acknowledged_cancel_survives_a_crash_before_the_attempt_starts() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    // Hold every attempt back before it is committed as started.
+    let d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "begin_delay_ms=5000")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    assert_eq!(c.submit("cc", &s, "never #words=2")["type"], "admitted");
+    assert_eq!(
+        c.call(json!({"type": "cancel", "session": s}))["type"],
+        "ok"
+    );
+    // The daemon dies before the attempt could start.
+    home.kill_daemon(libc::SIGKILL);
+    drop(d);
+    let _d = home.start_daemon();
+    home.wait_for_kind("attempt.cancelled", 1, T);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(count(&home, "attempt.started"), 0);
+    assert!(
+        fixture.requests().is_empty(),
+        "the cancelled turn never ran"
+    );
+}
+
+#[test]
+fn a_failed_terminal_write_faults_the_daemon_instead_of_leaving_a_stuck_turn() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "fail_terminal")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("t1", &s, "end me #words=2");
+    // The end of the attempt cannot be recorded: new work is refused with a
+    // storage error rather than an unexplained "busy".
+    let deadline = std::time::Instant::now() + T;
+    let r = loop {
+        let r = c.submit("t2", &s, "next");
+        if r["code"] == "storage" || std::time::Instant::now() > deadline {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(r["code"], "storage", "{r}");
+    // A restart recovers from the log: the attempt is interrupted, the
+    // session usable again.
+    home.kill_daemon(libc::SIGKILL);
+    drop(d);
+    let _d = home.start_daemon();
+    home.wait_for_kind("attempt.interrupted", 1, T);
+    let mut c = Client::connect(&home);
+    assert_eq!(c.submit("t3", &s, "again #words=1")["type"], "admitted");
+}
+
+#[test]
 fn sigkill_mid_stream_then_restart_marks_interrupted_without_retry() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
@@ -79,26 +152,29 @@ fn sigkill_mid_stream_then_restart_marks_interrupted_without_retry() {
     let mut c = Client::connect(&home);
     let s = c.open();
     c.submit("x1", &s, "crash #words=300 #delay=10");
-    let mut frames = 0;
-    c.watch_until(&s, 0, T, |e| {
-        frames += (e["kind"] == "stream.frame") as usize;
-        frames >= 4
-    });
+    wait_text(&mut c, &s, "word4");
     drop(c);
+    // Capture what was committed before the kill.
+    let before: Vec<Value> = home.events();
+    let seq_before = before.last().unwrap()["seq"].as_i64().unwrap();
     home.kill_daemon(libc::SIGKILL);
     drop(d);
-    let prefix_before = frames_text(&home.events());
-    let seq_before = home.events().last().unwrap()["seq"].as_i64().unwrap();
-    assert!(prefix_before.contains("word"));
+    // Every row committed before the kill survives it, unchanged.
+    let after_kill = home.events();
+    assert!(after_kill.len() >= before.len());
+    assert_eq!(&after_kill[..before.len()], &before[..]);
+    let prefix_before = frames_text(&after_kill);
+    let seq_killed = after_kill.last().unwrap()["seq"].as_i64().unwrap();
+    assert!(seq_killed >= seq_before);
 
     let _d = home.start_daemon();
     home.wait_for_kind("attempt.interrupted", 1, T);
     // No silent retry: give the daemon time, then check nothing new started.
     std::thread::sleep(Duration::from_millis(500));
     let events = home.events();
-    let after: Vec<_> = events
+    assert_eq!(&events[..after_kill.len()], &after_kill[..]);
+    let after: Vec<&str> = events[after_kill.len()..]
         .iter()
-        .filter(|e| e["seq"].as_i64().unwrap() > seq_before)
         .map(|e| e["kind"].as_str().unwrap())
         .collect();
     assert_eq!(after, vec!["attempt.interrupted"]);
@@ -126,7 +202,7 @@ fn sigkill_mid_stream_then_restart_marks_interrupted_without_retry() {
     let busy = c.call(json!({"type": "retry", "command_id": "retry-2", "session": s, "turn": 1}));
     assert_eq!(busy["code"], "busy");
 
-    c.watch_until(&s, seq_before, Duration::from_secs(30), |e| {
+    c.watch_until(&s, seq_killed, Duration::from_secs(30), |e| {
         e["kind"] == "attempt.settled"
     });
     assert_eq!(fixture.requests().len(), 2);
@@ -149,41 +225,18 @@ fn sigkill_mid_stream_then_restart_marks_interrupted_without_retry() {
 
 #[test]
 fn admitted_but_unstarted_turns_start_after_restart() {
-    // Simulate a crash between admission and attempt start by writing the
-    // state a dead daemon would leave, then starting a daemon on it.
+    // A crash between admission and attempt start: the hook holds the
+    // attempt back, the kill lands in that window, the restart runs it.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
-    let d = home.start_daemon();
+    let d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "begin_delay_ms=5000")]);
     let mut c = Client::connect(&home);
     let s = c.open();
+    assert_eq!(c.submit("pre", &s, "queued #words=2")["type"], "admitted");
     drop(c);
     home.kill_daemon(libc::SIGKILL);
     drop(d);
-    {
-        let conn = rusqlite::Connection::open(home.db()).unwrap();
-        let system = std::fs::read_to_string(home.path.join("prompts/system.md")).unwrap();
-        let config = std::fs::read_to_string(home.path.join("config.json")).unwrap();
-        for (id, kind, content) in [
-            ("system-x", "system", system),
-            ("config-x", "config", config),
-        ] {
-            conn.execute(
-                "INSERT INTO revisions(id, kind, content, first_seen_ms) VALUES (?1, ?2, ?3, 0)",
-                rusqlite::params![id, kind, content],
-            )
-            .unwrap();
-        }
-        conn.execute(
-            "INSERT INTO events(v, kind, ts, session, turn, attempt, data) VALUES (1, 'turn.admitted', 0, ?1, 1, 1, '{\"text\":\"queued #words=2\"}')",
-            [&s],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO turns VALUES (?1, 1, 'pre', 'queued #words=2', 'system-x', 'config-x', 'admitted', 1)",
-            [&s],
-        )
-        .unwrap();
-    }
+    assert_eq!(count(&home, "attempt.started"), 0);
     let _d = home.start_daemon();
     home.wait_for_kind("attempt.settled", 1, T);
     assert_eq!(fixture.requests().len(), 1);

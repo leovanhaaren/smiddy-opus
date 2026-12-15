@@ -16,9 +16,25 @@ fn main() {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
+    // Rerun when the checkout moves (HEAD, the branch ref, the index) and
+    // when sources change, so a rebuilt binary never keeps an old identity.
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
         println!("cargo:rerun-if-changed={dir}/HEAD");
         println!("cargo:rerun-if-changed={dir}/index");
+        // Branch refs live in the common dir (shared by worktrees); packed
+        // refs are covered by packed-refs.
+        let common = git(&["rev-parse", "--git-common-dir"]).unwrap_or(dir.clone());
+        if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {
+            if std::path::Path::new(&format!("{common}/{r}")).exists() {
+                println!("cargo:rerun-if-changed={common}/{r}");
+            }
+        }
+        if std::path::Path::new(&format!("{common}/packed-refs")).exists() {
+            println!("cargo:rerun-if-changed={common}/packed-refs");
+        }
+    }
+    for path in ["src", "Cargo.toml", "Cargo.lock", "build.rs"] {
+        println!("cargo:rerun-if-changed={path}");
     }
     let sha = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"])

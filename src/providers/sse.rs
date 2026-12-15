@@ -14,15 +14,19 @@ pub enum SseItem {
 #[derive(Debug, PartialEq)]
 pub enum SseError {
     InvalidUtf8,
-    LineTooLong,
+    /// One event (its pending line plus joined data lines) exceeds `MAX_EVENT`.
+    TooLarge,
 }
 
-const MAX_LINE: usize = 8 << 20;
+/// Upper bound for one event. Larger events fail the stream rather than
+/// grow memory without limit; recording splits big deltas further.
+pub const MAX_EVENT: usize = 8 << 20;
 
 #[derive(Default)]
 pub struct SseParser {
     buf: Vec<u8>,
     data: Option<String>,
+    started: bool,
 }
 
 impl SseParser {
@@ -30,8 +34,20 @@ impl SseParser {
         Self::default()
     }
 
+    /// Items completed before an error stay in `out`.
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<SseItem>) -> Result<(), SseError> {
         self.buf.extend_from_slice(bytes);
+        if !self.started {
+            // A byte order mark may only open the stream; strip it once.
+            const BOM: &[u8] = b"\xef\xbb\xbf";
+            if self.buf.len() < BOM.len() && BOM.starts_with(&self.buf) {
+                return Ok(());
+            }
+            if self.buf.starts_with(BOM) {
+                self.buf.drain(..BOM.len());
+            }
+            self.started = true;
+        }
         let mut start = 0;
         while let Some(pos) = self.buf[start..].iter().position(|&b| b == b'\n') {
             let end = start + pos;
@@ -39,13 +55,23 @@ impl SseParser {
             if line.last() == Some(&b'\r') {
                 line = &line[..line.len() - 1];
             }
-            let line = std::str::from_utf8(line).map_err(|_| SseError::InvalidUtf8)?;
+            let line = match std::str::from_utf8(line) {
+                Ok(l) => l,
+                Err(_) => {
+                    self.buf.drain(..start);
+                    return Err(SseError::InvalidUtf8);
+                }
+            };
             Self::line(&mut self.data, line, out);
             start = end + 1;
+            if self.data.as_ref().map_or(0, String::len) > MAX_EVENT {
+                self.buf.drain(..start);
+                return Err(SseError::TooLarge);
+            }
         }
         self.buf.drain(..start);
-        if self.buf.len() > MAX_LINE {
-            return Err(SseError::LineTooLong);
+        if self.buf.len() + self.data.as_ref().map_or(0, String::len) > MAX_EVENT {
+            return Err(SseError::TooLarge);
         }
         Ok(())
     }
@@ -129,6 +155,45 @@ mod tests {
             p.push(b"data: \xff\n\n", &mut out),
             Err(SseError::InvalidUtf8)
         );
+    }
+
+    #[test]
+    fn leading_bom_is_stripped_even_when_split() {
+        let input = b"\xef\xbb\xbfdata: first\n\ndata: \xef\xbb\xbf kept\n\n";
+        for piece in 1..=4 {
+            let out = parse_in_pieces(input, piece);
+            assert_eq!(
+                out,
+                vec![
+                    SseItem::Data("first".into()),
+                    SseItem::Data("\u{feff} kept".into())
+                ],
+                "piece {piece}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_events_fail() {
+        let mut p = SseParser::new();
+        let mut out = Vec::new();
+        let line = format!("data: {}\n", "x".repeat(MAX_EVENT / 2));
+        p.push(line.as_bytes(), &mut out).unwrap();
+        assert_eq!(p.push(line.as_bytes(), &mut out), Err(SseError::TooLarge));
+        let mut p = SseParser::new();
+        let big = vec![b'x'; MAX_EVENT + 1];
+        assert_eq!(p.push(&big, &mut out), Err(SseError::TooLarge));
+    }
+
+    #[test]
+    fn items_before_an_error_are_kept() {
+        let mut p = SseParser::new();
+        let mut out = Vec::new();
+        assert_eq!(
+            p.push(b"data: ok\n\ndata: \xff\n\n", &mut out),
+            Err(SseError::InvalidUtf8)
+        );
+        assert_eq!(out, vec![SseItem::Data("ok".into())]);
     }
 
     #[test]

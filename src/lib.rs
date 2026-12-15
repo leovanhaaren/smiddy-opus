@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod dev;
+pub mod hooks;
 pub mod ids;
 pub mod paths;
 pub mod protocol;

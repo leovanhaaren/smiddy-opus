@@ -15,6 +15,8 @@ pub struct Paths {
     pub data: PathBuf,
     pub logs: PathBuf,
     pub prompts: PathBuf,
+    /// Unsent composer drafts the client keeps across detach, per session.
+    pub drafts: PathBuf,
     pub socket: PathBuf,
     pub lock: PathBuf,
     pub pid: PathBuf,
@@ -60,12 +62,27 @@ impl Paths {
             config: home.join("config.json"),
             system_prompt: prompts.join("system.md"),
             secrets: home.join("secrets.json"),
+            drafts: home.join("drafts"),
             home,
             run,
             data,
             logs,
             prompts,
         }
+    }
+
+    /// Check an existing layout without creating anything, before a client
+    /// trusts a socket it finds. `Ok(false)` when the run directory is absent.
+    pub fn check_existing(&self) -> Result<bool, String> {
+        check_socket_len(&self.socket)?;
+        match fs::symlink_metadata(&self.run) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("cannot inspect {}: {e}", self.run.display())),
+            Ok(_) => {}
+        }
+        check_dir(&self.home, false)?;
+        check_dir(&self.run, true)?;
+        Ok(true)
     }
 
     /// Create missing directories owner-only and refuse unsafe existing ones.
@@ -171,15 +188,115 @@ pub fn socket_state(socket: &Path) -> Result<SocketState, String> {
     }
 }
 
-/// `secrets.json` must be a regular owner-only file.
-pub fn check_secret_file(path: &Path) -> Result<(), String> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if !meta.is_file() || meta.uid() != euid() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(format!(
+/// Read `secrets.json`: opened without following links, then checked on the
+/// opened descriptor (regular, owned by us, mode 600), so a file swapped in
+/// after the check is never read.
+pub fn read_secret_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let refuse = || {
+        format!(
             "refusing {}: it must be a regular file you own with mode 600",
+            path.display()
+        )
+    };
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => refuse(),
+            _ => format!("cannot read {}: {e}", path.display()),
+        })?;
+    let meta = f.metadata().map_err(|_| refuse())?;
+    if !meta.is_file() || meta.uid() != euid() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(refuse());
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text)
+        .map_err(|_| format!("cannot read {}", path.display()))?;
+    Ok(text)
+}
+
+/// Open a private file for writing without following links, refusing
+/// anything but a regular file we own. `truncate` replaces the contents
+/// (only after the checks), otherwise writes append.
+pub fn open_private(path: &Path, truncate: bool) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = fs::OpenOptions::new();
+    o.create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    if truncate {
+        o.write(true);
+    } else {
+        o.append(true);
+    }
+    let f = o.open(path).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) => format!("refusing {}: it is a symlink", path.display()),
+        _ => format!("cannot open {}: {e}", path.display()),
+    })?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.uid() != euid() {
+        return Err(format!(
+            "refusing {}: not a regular file you own",
             path.display()
         ));
     }
-    Ok(())
+    if meta.permissions().mode() & 0o077 != 0 {
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {}: {e}", path.display()))?;
+    }
+    if truncate {
+        f.set_len(0)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(f)
+}
+
+/// Where the client keeps a session's unsent draft; `None` for an id that
+/// is not a plain file name.
+pub fn draft_path(paths: &Paths, session: &str) -> Option<PathBuf> {
+    let ok = !session.is_empty()
+        && session.len() <= 64
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| paths.drafts.join(format!("{session}.txt")))
+}
+
+/// Save (or, when empty, remove) a session's draft, owner-only.
+pub fn save_draft(paths: &Paths, session: &str, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let Some(path) = draft_path(paths, session) else {
+        return Err("cannot save the draft: unexpected session id".into());
+    };
+    if text.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(());
+    }
+    ensure_dir(&paths.drafts, true)?;
+    let mut f = open_private(&path, true)?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("cannot save the draft: {e}"))
+}
+
+/// Take a session's saved draft, removing the file.
+pub fn take_draft(paths: &Paths, session: &str) -> Option<String> {
+    let path = draft_path(paths, session)?;
+    check_dir(&paths.drafts, true).ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.uid() != euid() {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    Some(text)
+}
+
+/// Device and inode of a path, without following links.
+pub fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }

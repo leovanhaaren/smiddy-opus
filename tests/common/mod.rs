@@ -31,6 +31,7 @@ pub fn bin() -> String {
 /// daemon it may have started.
 pub struct Home {
     pub path: PathBuf,
+    owned: Mutex<Vec<Daemon>>,
 }
 
 impl Home {
@@ -43,7 +44,10 @@ impl Home {
             let path = base.join(&name[..name.len().min(40)]);
             if std::fs::create_dir(&path).is_ok() {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-                return Home { path };
+                return Home {
+                    path,
+                    owned: Mutex::new(Vec::new()),
+                };
             }
         }
         panic!("cannot create a temporary home");
@@ -85,6 +89,7 @@ impl Home {
         c.env("SMIDDY_HOME", &self.path)
             .env(KEY_ENV, SENTINEL)
             .env_remove("SMIDDY_TEST_CONNECT_DELAY_MS")
+            .env_remove("SMIDDY_TEST_HOOKS")
             // Never let a test reach a real provider with the user's key.
             .env_remove("OPENROUTER_API_KEY");
         c
@@ -92,8 +97,16 @@ impl Home {
 
     /// Start `smiddy daemon` directly and wait until it answers.
     pub fn start_daemon(&self) -> Daemon {
-        let child = self
-            .command()
+        self.start_daemon_env(&[])
+    }
+
+    /// Start the daemon with extra environment (for example test hooks).
+    pub fn start_daemon_env(&self, env: &[(&str, &str)]) -> Daemon {
+        let mut cmd = self.command();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let child = cmd
             .arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -105,10 +118,10 @@ impl Home {
         Daemon(child)
     }
 
-    /// Start a daemon that outlives this handle; `Home`'s drop still stops it.
+    /// Start a daemon that `Home` owns and stops on drop.
     pub fn spawn_daemon_detached(&self) {
         let d = self.start_daemon();
-        std::mem::forget(d);
+        self.owned.lock().unwrap().push(d);
     }
 
     /// Spawn the daemon with a prepared command and wait until it answers.
@@ -131,15 +144,93 @@ impl Home {
         panic!("daemon did not become ready");
     }
 
+    /// The pid in `run/daemon.pid`, only if that process still holds this
+    /// home's daemon lock, so a stale or reused pid is never signalled.
+    pub fn verified_daemon_pid(&self) -> Option<i32> {
+        let pid = self.daemon_pid().filter(|p| *p > 1)?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.path.join("run/daemon.lock"))
+            .ok()?;
+        use std::os::fd::AsRawFd;
+        // Holding the lock ourselves means no daemon owns this home.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+            return None;
+        }
+        Some(pid)
+    }
+
+    /// Wait until `pid` exited. A daemon this home spawned is reaped through
+    /// its Child handle (a zombie still answers `kill(pid, 0)`); others are
+    /// polled. Returns whether it is gone.
+    pub fn wait_gone(&self, pid: i32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let mut owned = self.owned.lock().unwrap();
+                if let Some(pos) = owned.iter().position(|d| d.0.id() as i32 == pid) {
+                    if owned[pos].0.try_wait().unwrap().is_some() {
+                        let d = owned.remove(pos);
+                        std::mem::forget(d);
+                        return true;
+                    }
+                } else if !alive(pid) {
+                    return true;
+                }
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Signal the daemon that owns this home and wait until it is gone.
     pub fn kill_daemon(&self, signal: i32) {
-        if let Some(pid) = self.daemon_pid() {
-            unsafe {
-                libc::kill(pid, signal);
+        let Some(pid) = self.verified_daemon_pid() else {
+            return;
+        };
+        // A daemon we spawned directly is reaped through its Child handle.
+        let mut owned = self.owned.lock().unwrap();
+        if let Some(pos) = owned.iter().position(|d| d.0.id() as i32 == pid) {
+            let mut d = owned.remove(pos);
+            unsafe { libc::kill(pid, signal) };
+            let _ = d.0.wait();
+            std::mem::forget(d);
+            return;
+        }
+        drop(owned);
+        unsafe { libc::kill(pid, signal) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && unsafe { libc::kill(pid, 0) } == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Run a command with a deadline; kill and reap it if it hangs.
+    pub fn output_within(&self, mut cmd: Command, timeout: Duration) -> std::process::Output {
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return child.wait_with_output().unwrap();
             }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline && alive(pid) {
-                std::thread::sleep(Duration::from_millis(5));
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "command did not finish within {timeout:?}; stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -200,6 +291,7 @@ impl Home {
 impl Drop for Home {
     fn drop(&mut self) {
         self.kill_daemon(libc::SIGKILL);
+        self.owned.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -439,6 +531,20 @@ impl Pty {
         }
     }
 
+    /// Wait for the client to exit on its own.
+    pub fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            if Instant::now() > deadline {
+                panic!("client did not exit; screen:\n{}", self.contents());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Ctrl+Q detaches; wait for the client to exit.
     pub fn quit(mut self) -> std::process::ExitStatus {
         self.type_text("\x11");
@@ -482,14 +588,8 @@ pub fn daemon_log_pids(home: &Home) -> (Vec<i32>, Vec<i32>) {
     (winners, losers)
 }
 
-/// True while `pid` runs. Reaps it when it is our exited child, since a
-/// zombie still answers `kill(pid, 0)`.
+/// True while a process that is not our child runs (daemons started by a
+/// client are not our children). Never reaps, so it cannot race the owner.
 pub fn alive(pid: i32) -> bool {
-    unsafe {
-        let mut status = 0;
-        if libc::waitpid(pid, &mut status, libc::WNOHANG) == pid {
-            return false;
-        }
-        libc::kill(pid, 0) == 0
-    }
+    pid > 1 && unsafe { libc::kill(pid, 0) == 0 }
 }

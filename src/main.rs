@@ -61,9 +61,24 @@ fn status(stop: bool) -> Result<i32, String> {
             Err(ConnectError::Fatal(m)) => return Err(m),
         };
         if stop {
-            conn.request(Request::Stop).await?;
-            println!("daemon: stopping after running replies finish");
-            return Ok(0);
+            return match conn.request(Request::Stop).await? {
+                Response::Stopping { running } if running.is_empty() => {
+                    println!("daemon: stopping (pid {})", conn.daemon_pid);
+                    Ok(0)
+                }
+                Response::Stopping { running } => {
+                    println!(
+                        "daemon: stopping after {} running repl{} finish{} (pid {}); nothing new is admitted",
+                        running.len(),
+                        if running.len() == 1 { "y" } else { "ies" },
+                        if running.len() == 1 { "es" } else { "" },
+                        conn.daemon_pid
+                    );
+                    println!("        to stop sooner, open smiddy and cancel them with Ctrl+C");
+                    Ok(0)
+                }
+                other => Err(format!("unexpected reply {other:?}")),
+            };
         }
         match conn.request(Request::Status).await? {
             Response::Status {
@@ -72,8 +87,10 @@ fn status(stop: bool) -> Result<i32, String> {
                 protocol,
                 high_water,
                 running,
+                stopping,
             } => {
-                println!("daemon: running, pid {pid}, build {build}, protocol {protocol}");
+                let state = if stopping { "stopping (draining)" } else { "running" };
+                println!("daemon: {state}, pid {pid}, build {build}, protocol {protocol}");
                 println!("events: {high_water}");
                 println!("running replies: {}", running.len());
                 Ok(0)

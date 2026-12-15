@@ -15,7 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::ids::BUILD;
-use crate::paths::{euid, socket_state, Paths, SocketState};
+use crate::paths::{euid, identity, open_private, socket_state, Paths, SocketState};
 use crate::protocol::{
     read_line, write_json, Request, RequestEnvelope, Response, ResponseEnvelope, PROTOCOL,
 };
@@ -33,9 +33,13 @@ pub struct Daemon {
     pub running: Mutex<HashMap<String, Running>>,
     pub stopping: AtomicBool,
     pub stop_signal: tokio::sync::Notify,
+    /// Tells attached watches that an explicit stop is draining.
+    pub stop_notice: watch::Sender<bool>,
 }
 
 const WATCH_PAGE: u32 = 512;
+/// Byte budget for one `events` page, under the protocol limit.
+const PAGE_BYTES: usize = 2 << 20;
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// Exit code of a daemon that lost the start race; not an error.
@@ -69,14 +73,24 @@ pub fn run() -> Result<i32, String> {
         return Err(format!("cannot lock daemon lock: {err}"));
     }
 
-    // We hold the lifetime lock, so any socket file is stale unless a
+    // We hold the lifetime lock, so a socket file is stale unless some
     // process without the lock serves it; then refuse rather than steal.
+    // Only a refused connection proves nobody listens.
     if socket_state(&paths.socket)? == SocketState::OwnedSocket {
-        if std::os::unix::net::UnixStream::connect(&paths.socket).is_ok() {
-            return Err(format!(
+        match std::os::unix::net::UnixStream::connect(&paths.socket) {
+            Ok(_) => {
+                return Err(format!(
                 "refusing to replace {}: something answers on it without holding the daemon lock",
                 paths.socket.display()
-            ));
+            ))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {}
+            Err(e) => {
+                return Err(format!(
+                    "refusing to replace {}: cannot tell whether it is stale ({e})",
+                    paths.socket.display()
+                ))
+            }
         }
         std::fs::remove_file(&paths.socket)
             .map_err(|e| format!("cannot remove stale socket: {e}"))?;
@@ -94,9 +108,14 @@ pub fn run() -> Result<i32, String> {
             .map_err(|e| format!("cannot bind {}: {e}", paths.socket.display()))?;
         std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("cannot restrict socket: {e}"))?;
-        let mut pid = std::fs::File::create(&paths.pid).map_err(|e| e.to_string())?;
+        // Remember what we bound, so shutdown removes only our own socket.
+        let bound = identity(&paths.socket);
+        let mut pid = open_private(&paths.pid, true)?;
         writeln!(pid, "{}", std::process::id()).map_err(|e| e.to_string())?;
+        let pid_identity = identity(&paths.pid);
+        crate::hooks::log_if_active();
 
+        let (stop_notice, _) = watch::channel(false);
         let daemon = Arc::new(Daemon {
             http: crate::providers::http_client()?,
             paths: paths.clone(),
@@ -104,6 +123,7 @@ pub fn run() -> Result<i32, String> {
             running: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             stop_signal: tokio::sync::Notify::new(),
+            stop_notice,
         });
         session::recover(&daemon).await?;
         crate::ids::log_line(&format!(
@@ -113,6 +133,10 @@ pub fn run() -> Result<i32, String> {
 
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|e| e.to_string())?;
+        // Explicit stop drains: no new admissions, but clients can still
+        // attach, watch and cancel until nothing runs.
+        let mut draining = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
         loop {
             tokio::select! {
                 conn = listener.accept() => {
@@ -122,30 +146,39 @@ pub fn run() -> Result<i32, String> {
                     }
                 }
                 _ = term.recv() => break,
-                _ = daemon.stop_signal.notified() => break,
+                _ = daemon.stop_signal.notified(), if !draining => {
+                    draining = true;
+                }
+                _ = tick.tick(), if draining => {
+                    if daemon.running.lock().unwrap().is_empty() {
+                        break;
+                    }
+                }
             }
         }
-        drain(&daemon).await;
+        daemon.stopping.store(true, Ordering::SeqCst);
         // Fold the WAL into the database so a stopped home is one file.
         let _ = daemon
             .store
             .read(|c| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())))
             .await;
-        let _ = std::fs::remove_file(&paths.socket);
-        let _ = std::fs::remove_file(&paths.pid);
+        remove_if_same(&paths.socket, bound);
+        remove_if_same(&paths.pid, pid_identity);
         Ok::<(), String>(())
     });
     drop(lock);
     result.map(|_| 0)
 }
 
-/// Explicit stop: refuse new admissions, let running replies finish, then exit.
-async fn drain(d: &Arc<Daemon>) {
-    d.stopping.store(true, Ordering::SeqCst);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !d.running.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+/// Remove `path` only if it is still the file we created.
+fn remove_if_same(path: &std::path::Path, ours: Option<(u64, u64)>) {
+    if ours.is_some() && identity(path) == ours {
+        let _ = std::fs::remove_file(path);
     }
+}
+
+fn running_sessions(d: &Daemon) -> Vec<String> {
+    d.running.lock().unwrap().keys().cloned().collect()
 }
 
 async fn connection(d: Arc<Daemon>, stream: UnixStream) {
@@ -272,7 +305,7 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
             session::retry(d, command_id, session, turn).await
         }
         Request::Query { command_id } => session::query(d, command_id).await,
-        Request::Cancel { session } => session::cancel(d, &session),
+        Request::Cancel { session } => session::cancel(d, session).await,
         Request::Events {
             session,
             after,
@@ -280,28 +313,44 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
         } => {
             let limit = limit.clamp(1, WATCH_PAGE);
             match d.store.events_after(session, after, limit).await {
-                Ok(events) => match d.store.high_water().await {
-                    Ok(high_water) => Response::Events { events, high_water },
-                    Err(e) => Response::error("storage", e),
-                },
+                Ok(mut events) => {
+                    // Keep the page within the byte budget; the client asks
+                    // again after the last event it got.
+                    let mut size = 0;
+                    let mut keep = 0;
+                    for e in &events {
+                        size += serde_json::to_string(e).map(|s| s.len()).unwrap_or(0);
+                        if keep > 0 && size > PAGE_BYTES {
+                            break;
+                        }
+                        keep += 1;
+                    }
+                    events.truncate(keep);
+                    match d.store.high_water().await {
+                        Ok(high_water) => Response::Events { events, high_water },
+                        Err(e) => Response::error("storage", e),
+                    }
+                }
                 Err(e) => Response::error("storage", e),
             }
         }
         Request::Watch { .. } => Response::error("invalid", "watch is handled per connection"),
-        Request::Status => {
-            let running = d.running.lock().unwrap().keys().cloned().collect();
-            Response::Status {
-                pid: std::process::id(),
-                build: BUILD.to_string(),
-                protocol: PROTOCOL,
-                high_water: d.store.high_water().await.unwrap_or(0),
-                running,
-            }
-        }
+        Request::Status => Response::Status {
+            pid: std::process::id(),
+            build: BUILD.to_string(),
+            protocol: PROTOCOL,
+            high_water: d.store.high_water().await.unwrap_or(0),
+            running: running_sessions(d),
+            stopping: d.stopping.load(Ordering::SeqCst),
+        },
         Request::Stop => {
+            // Repeated stops only report; nothing is forced.
             d.stopping.store(true, Ordering::SeqCst);
+            d.stop_notice.send_replace(true);
             d.stop_signal.notify_one();
-            Response::Ok
+            Response::Stopping {
+                running: running_sessions(d),
+            }
         }
     }
 }
@@ -328,19 +377,45 @@ async fn watch_events(
     mut cursor: i64,
 ) {
     let mut hints = d.store.subscribe();
+    let mut stop = d.stop_notice.subscribe();
+    let mut told_stop = false;
     loop {
-        loop {
-            let page = match d
-                .store
-                .events_after(session.clone(), cursor, WATCH_PAGE)
+        if *stop.borrow_and_update() && !told_stop {
+            told_stop = true;
+            let notice = Response::Stopping {
+                running: running_sessions(&d),
+            };
+            if tx
+                .send(ResponseEnvelope {
+                    re: id,
+                    body: notice,
+                })
                 .await
+                .is_err()
             {
+                return;
+            }
+        }
+        loop {
+            let scanned = if crate::hooks::hooks().take_watch_error() {
+                Err("test hook: watch scan failed".to_string())
+            } else {
+                d.store
+                    .events_after(session.clone(), cursor, WATCH_PAGE)
+                    .await
+            };
+            let page = match scanned {
                 Ok(p) => p,
                 Err(e) => {
+                    // End the watch explicitly so the client reconnects from
+                    // its cursor instead of waiting forever.
+                    crate::ids::log_line(&format!("watch ended: {e}"));
                     let _ = tx
                         .send(ResponseEnvelope {
                             re: id,
-                            body: Response::error("storage", e),
+                            body: Response::WatchEnded {
+                                reason: "the daemon could not read the event log".into(),
+                            },
                         })
                         .await;
                     return;
@@ -365,11 +440,13 @@ async fn watch_events(
             }
         }
         loop {
-            let wait = tokio::time::timeout(HEARTBEAT, hints.recv()).await;
-            match wait {
-                Ok(Ok(e)) if e.session != session || e.seq <= cursor => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) => return,
-                _ => break,
+            tokio::select! {
+                wait = tokio::time::timeout(HEARTBEAT, hints.recv()) => match wait {
+                    Ok(Ok(e)) if e.session != session || e.seq <= cursor => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                    _ => break,
+                },
+                _ = stop.changed(), if !told_stop => break,
             }
         }
     }

@@ -63,6 +63,58 @@ fn system_prompt_edit_applies_to_the_next_turn_only() {
 }
 
 #[test]
+fn inputs_are_pinned_at_admission_not_at_dispatch() {
+    // The attempt is held back after admission; both files change in that
+    // window. The request must still use what was admitted.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    home.write("prompts/system.md", "Pinned prompt.\n");
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", "begin_delay_ms=600")]);
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    assert_eq!(c.submit("pin", &s, "go #words=1")["type"], "admitted");
+    home.write("prompts/system.md", "Edited too late.\n");
+    home.write(
+        "config.json",
+        &fixture
+            .config_json(KEY_ENV)
+            .replace("fixture/echo", "fixture/late"),
+    );
+    c.watch_until(&s, 0, T, is_terminal);
+    let reqs = fixture.requests();
+    assert_eq!(reqs[0].system(), "Pinned prompt.\n");
+    assert_eq!(reqs[0].body["model"], "fixture/echo");
+}
+
+#[test]
+fn retry_after_edits_reuses_the_admitted_inputs() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    home.write("prompts/system.md", "Original.\n");
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let s = c.open();
+    c.submit("r1", &s, "fails #truncate #words=1");
+    c.watch_until(&s, 0, T, is_terminal);
+    home.write("prompts/system.md", "Changed.\n");
+    home.write(
+        "config.json",
+        &fixture
+            .config_json(KEY_ENV)
+            .replace("fixture/echo", "fixture/changed"),
+    );
+    let r =
+        c.call(serde_json::json!({"type": "retry", "command_id": "r2", "session": s, "turn": 1}));
+    assert_eq!(r["type"], "admitted");
+    home.wait_for_kind("attempt.failed", 2, T);
+    let reqs = fixture.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].system(), "Original.\n");
+    assert_eq!(reqs[1].body["model"], "fixture/echo");
+    assert_eq!(reqs[0].body, reqs[1].body);
+}
+
+#[test]
 fn config_edit_applies_to_the_next_turn_and_invalid_config_is_reported() {
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);

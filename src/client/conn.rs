@@ -20,6 +20,9 @@ use crate::protocol::{
 
 /// How long a client waits for a freshly started daemon to answer.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one connection and hello may take before the listener counts
+/// as unresponsive.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
 type Watches = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Response>>>>;
@@ -51,12 +54,37 @@ impl std::fmt::Display for ConnectError {
 }
 
 impl Conn {
-    /// Connect and complete the versioned hello.
+    /// Connect and complete the versioned hello within `HELLO_TIMEOUT`.
     pub async fn connect(paths: &Paths) -> Result<Conn, ConnectError> {
+        match tokio::time::timeout(HELLO_TIMEOUT, Self::connect_inner(paths)).await {
+            Ok(r) => r,
+            Err(_) => Err(ConnectError::Fatal(format!(
+                "something listens on {} but does not answer; check `ps` for a stuck smiddy daemon",
+                paths.socket.display()
+            ))),
+        }
+    }
+
+    async fn connect_inner(paths: &Paths) -> Result<Conn, ConnectError> {
+        // Check the directories every time, not only when starting a daemon.
+        if !paths.check_existing().map_err(ConnectError::Fatal)? {
+            return Err(ConnectError::Unreachable(
+                "no daemon has run here yet".into(),
+            ));
+        }
         socket_state(&paths.socket).map_err(ConnectError::Fatal)?;
         let stream = UnixStream::connect(&paths.socket)
             .await
             .map_err(|e| ConnectError::Unreachable(e.to_string()))?;
+        match stream.peer_cred() {
+            Ok(c) if c.uid() == crate::paths::euid() => {}
+            _ => {
+                return Err(ConnectError::Fatal(format!(
+                    "refusing {}: the listening process belongs to another user",
+                    paths.socket.display()
+                )))
+            }
+        }
         let (r, w) = stream.into_split();
         let pending: Pending = Arc::default();
         let watches: Watches = Arc::default();
@@ -108,11 +136,11 @@ impl Conn {
                 conn.daemon_pid = pid;
                 Ok(conn)
             }
-            Response::Hello { protocol, .. } => Err(ConnectError::Fatal(format!(
-                "the running daemon speaks protocol {protocol}, this client {PROTOCOL}; stop it with `smiddy stop` and start again"
+            Response::Hello { protocol, pid, .. } => Err(ConnectError::Fatal(format!(
+                "the running daemon (pid {pid}) speaks protocol {protocol}, this client {PROTOCOL}; stop it with the smiddy build that started it, or `kill {pid}`, then start again"
             ))),
             Response::Error { message, .. } => Err(ConnectError::Fatal(format!(
-                "the running daemon refused this client: {message}; stop it with `smiddy stop` and start again"
+                "the running daemon refused this client: {message}; stop it with the smiddy build that started it (see logs/daemon.log for its pid), then start again"
             ))),
             other => Err(ConnectError::Fatal(format!("unexpected hello reply: {other:?}"))),
         }
@@ -156,11 +184,7 @@ impl Conn {
 /// Start `smiddy daemon` detached from this terminal and process group.
 pub fn spawn_daemon(paths: &Paths) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find own executable: {e}"))?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.daemon_log)
-        .map_err(|e| format!("cannot open daemon log: {e}"))?;
+    let log = crate::paths::open_private(&paths.daemon_log, false)?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
         .env("SMIDDY_HOME", &paths.home)

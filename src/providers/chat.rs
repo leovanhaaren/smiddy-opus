@@ -72,6 +72,43 @@ impl std::fmt::Display for DecodeError {
     }
 }
 
+/// Result of feeding bytes to the decoder.
+#[derive(Debug, Default, PartialEq)]
+pub struct Pushed {
+    pub deltas: Vec<Delta>,
+    pub error: Option<DecodeError>,
+}
+
+/// Describe a provider error without its message text: provider messages can
+/// echo request data, including the credential, so only a numeric code (or a
+/// short identifier made of safe characters) and a fixed category are kept.
+fn provider_error_summary(err: &Value) -> String {
+    let code = match err.get("code") {
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.len() <= 32
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
+        {
+            Some(s.clone())
+        }
+        _ => None,
+    };
+    let kind = match code.as_deref() {
+        Some("401" | "403") => {
+            "the provider denied the request; check the credential reference in config.json"
+        }
+        Some("402") => "the provider requires payment or credit",
+        Some("429") => "the provider is rate limiting requests",
+        _ => "the provider reported an error in the stream",
+    };
+    match code {
+        Some(c) => format!("{kind} (code {c})"),
+        None => kind.to_string(),
+    }
+}
+
 #[derive(Default)]
 struct CallAcc {
     id: Option<String>,
@@ -97,25 +134,36 @@ impl ChatDecoder {
         Self::default()
     }
 
-    /// Feed bytes; returns deltas in wire order. After an error every call fails.
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, DecodeError> {
+    /// Feed bytes. Returns the deltas decoded in wire order and, if the
+    /// stream went bad, the error. Deltas completed before the error are
+    /// returned too, so what is recorded never depends on how the transport
+    /// split the bytes. After an error every call fails.
+    pub fn push(&mut self, bytes: &[u8]) -> Pushed {
         if let Some(e) = &self.failed {
-            return Err(e.clone());
+            return Pushed {
+                deltas: Vec::new(),
+                error: Some(e.clone()),
+            };
         }
-        let r = self.push_inner(bytes);
-        if let Err(e) = &r {
+        let mut deltas = Vec::new();
+        let error = self.push_inner(bytes, &mut deltas).err();
+        if let Some(e) = &error {
             self.failed = Some(e.clone());
         }
-        r
+        Pushed { deltas, error }
     }
 
-    fn push_inner(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, DecodeError> {
+    /// True once `[DONE]` arrived; nothing after it may follow.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn push_inner(&mut self, bytes: &[u8], out: &mut Vec<Delta>) -> Result<(), DecodeError> {
         let mut items = Vec::new();
-        self.sse.push(bytes, &mut items).map_err(|e| match e {
+        let parsed = self.sse.push(bytes, &mut items).map_err(|e| match e {
             SseError::InvalidUtf8 => DecodeError::InvalidUtf8,
-            SseError::LineTooLong => DecodeError::Malformed("line too long".into()),
-        })?;
-        let mut out = Vec::new();
+            SseError::TooLarge => DecodeError::Malformed("event too large".into()),
+        });
         for item in items {
             match item {
                 SseItem::Comment(c) => out.push(Delta::Comment(c)),
@@ -128,25 +176,19 @@ impl ChatDecoder {
                         out.push(Delta::Done);
                         continue;
                     }
-                    self.frame(&d, &mut out)?;
+                    self.frame(&d, out)?;
                 }
             }
         }
-        Ok(out)
+        parsed
     }
 
     fn frame(&mut self, data: &str, out: &mut Vec<Delta>) -> Result<(), DecodeError> {
+        // serde_json's messages name positions, never the input text.
         let v: Value =
             serde_json::from_str(data).map_err(|e| DecodeError::Malformed(e.to_string()))?;
         if let Some(err) = v.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unspecified error");
-            let code = err.get("code").map(|c| c.to_string()).unwrap_or_default();
-            return Err(DecodeError::Provider(
-                format!("{code} {msg}").trim().to_string(),
-            ));
+            return Err(DecodeError::Provider(provider_error_summary(err)));
         }
         if let Some(id) = v.get("id").and_then(Value::as_str) {
             match &self.provider_id {
@@ -173,6 +215,11 @@ impl ChatDecoder {
                 self.delta(delta, out)?;
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                if reason == "error" {
+                    return Err(DecodeError::Provider(
+                        "the provider ended the reply with an error".into(),
+                    ));
+                }
                 match &self.finish {
                     None => {
                         self.finish = Some(reason.to_string());
@@ -306,22 +353,24 @@ mod tests {
         std::fs::read(path).expect("fixture exists")
     }
 
-    /// Decode in pieces of every size from 1 to 17 bytes and check the
-    /// result does not depend on how the bytes were split.
+    /// Decode in pieces of every size from 1 to 17 bytes and in one piece,
+    /// and check the result does not depend on how the bytes were split.
     fn decode_all(name: &str) -> (Vec<Delta>, Result<Settled, DecodeError>) {
-        let bytes = fixture(name);
+        decode_bytes(name, &fixture(name))
+    }
+
+    fn decode_bytes(name: &str, bytes: &[u8]) -> (Vec<Delta>, Result<Settled, DecodeError>) {
         let mut reference = None;
-        for piece in 1..=17 {
+        for piece in (1..=17).chain([bytes.len().max(1)]) {
             let mut d = ChatDecoder::new();
             let mut deltas = Vec::new();
             let mut err = None;
             for c in bytes.chunks(piece) {
-                match d.push(c) {
-                    Ok(mut v) => deltas.append(&mut v),
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
+                let mut pushed = d.push(c);
+                deltas.append(&mut pushed.deltas);
+                if let Some(e) = pushed.error {
+                    err = Some(e);
+                    break;
                 }
             }
             let result = match err {
@@ -414,9 +463,43 @@ mod tests {
     }
 
     #[test]
-    fn error_after_json_fails_closed() {
-        let (_, result) = decode_all("error_after_json");
-        assert!(matches!(result, Err(DecodeError::Provider(m)) if m.contains("Upstream")));
+    fn error_after_json_fails_closed_and_keeps_the_prefix() {
+        let (deltas, result) = decode_all("error_after_json");
+        assert!(matches!(&result, Err(DecodeError::Provider(m)) if m.contains("code 502")));
+        // The text before the error survives even when both frames arrive in one read.
+        assert!(deltas.contains(&Delta::Text("Partial".into())));
+    }
+
+    #[test]
+    fn provider_error_text_is_never_kept() {
+        // A provider may echo the request, credential included, in its message.
+        let (_, result) = decode_all("error_echoes_key");
+        let Err(DecodeError::Provider(m)) = result else {
+            panic!("expected a provider error");
+        };
+        assert!(!m.contains("sk-"), "{m}");
+        assert!(!m.contains("Bearer"), "{m}");
+        assert!(m.contains("denied") && m.contains("401"), "{m}");
+        // A code that is not a plain identifier is dropped too.
+        let odd = serde_json::json!({"code": "Bearer sk-x", "message": "m"});
+        assert_eq!(
+            provider_error_summary(&odd),
+            "the provider reported an error in the stream"
+        );
+    }
+
+    #[test]
+    fn an_error_finish_fails_closed() {
+        let (_, result) = decode_all("finish_error");
+        assert!(matches!(result, Err(DecodeError::Provider(_))));
+    }
+
+    #[test]
+    fn a_leading_bom_does_not_drop_the_first_frame() {
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend(fixture("multiline_no_usage"));
+        let (_, result) = decode_bytes("bom", &bytes);
+        assert_eq!(result.unwrap().text, "Hello, world");
     }
 
     #[test]
@@ -440,18 +523,19 @@ mod tests {
     #[test]
     fn errors_are_sticky() {
         let mut d = ChatDecoder::new();
-        assert!(d.push(b"data: {oops}\n\n").is_err());
-        assert!(d.push(b"data: [DONE]\n\n").is_err());
+        assert!(d.push(b"data: {oops}\n\n").error.is_some());
+        assert!(d.push(b"data: [DONE]\n\n").error.is_some());
         assert!(d.finish().is_err());
     }
 
     #[test]
     fn data_after_done_fails() {
         let mut d = ChatDecoder::new();
-        d.push(b"data: [DONE]\n\n").unwrap();
+        assert_eq!(d.push(b"data: [DONE]\n\n").error, None);
+        assert!(d.is_done());
         assert_eq!(
-            d.push(b"data: {\"choices\":[]}\n\n"),
-            Err(DecodeError::AfterDone)
+            d.push(b"data: {\"choices\":[]}\n\n").error,
+            Some(DecodeError::AfterDone)
         );
     }
 }
