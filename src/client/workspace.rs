@@ -614,3 +614,77 @@ fn row_text(s: &SessionSummary, here: bool, draft: bool, width: usize) -> String
         width,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn summary(order: i64, id: &str, title: &str, status: &str) -> SessionSummary {
+        SessionSummary {
+            session: id.into(),
+            order,
+            title: title.into(),
+            status: status.into(),
+            turns: 1,
+            ..Default::default()
+        }
+    }
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn an_older_read_never_replaces_a_newer_one() {
+        let mut w = Workspace::default();
+        w.update(10, vec![summary(1, "s-a", "a", "done")]);
+        w.update(5, vec![summary(1, "s-a", "a", "running")]);
+        assert_eq!(w.get("s-a").unwrap().status, "done");
+    }
+
+    #[test]
+    fn the_selection_follows_its_session_through_filters() {
+        let mut w = Workspace::default();
+        w.update(
+            1,
+            vec![
+                summary(1, "s-a", "alpha", "done"),
+                summary(2, "s-b", "beta", "done"),
+                summary(3, "s-c", "alphabet", "done"),
+            ],
+        );
+        w.open(Some("s-c"));
+        assert_eq!(w.selected.as_deref(), Some("s-c"));
+        w.key(key(KeyCode::Char('/')));
+        for c in "beta".chars() {
+            w.key(key(KeyCode::Char(c)));
+        }
+        // The selected session is filtered out: the first match takes over.
+        assert_eq!(w.selected.as_deref(), Some("s-b"));
+        w.key(key(KeyCode::Esc));
+        assert!(w.filter.is_empty() && !w.editing);
+        assert_eq!(w.selected.as_deref(), Some("s-b"));
+        // A filter of control characters and a too long paste stay bounded.
+        w.key(key(KeyCode::Char('/')));
+        assert!(w.paste(&format!("\u{1b}[2J{}", "x".repeat(500))));
+        assert_eq!(w.filter.chars().count(), FILTER_MAX);
+        assert!(!w.filter.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn rows_say_their_state_in_text() {
+        let mut s = summary(1, "s-a", "t\u{1b}[31mitle", "failed");
+        s.needs_you = Some("the reply failed".into());
+        let row = row_text(&s, true, true, 60);
+        assert!(row.starts_with("!·"), "{row}");
+        assert!(row.contains("needs you") && row.contains("draft"), "{row}");
+        assert!(!row.contains('\u{1b}'), "{row}");
+        s.needs_you = None;
+        s.answer_seq = 5;
+        assert!(row_text(&s, false, false, 60).starts_with("* "));
+        assert!(row_text(&s, false, false, 60).width() <= 60);
+        // Very narrow: still within the width.
+        assert!(row_text(&s, false, false, 4).width() <= 4);
+    }
+}
