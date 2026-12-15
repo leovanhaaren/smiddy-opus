@@ -93,3 +93,47 @@ A per-chunk page holds 510 chunks, since a 512-row page also carries `turn.admit
 - **Decision:** keep 16 ms groups. Wider windows trade disk for a visible delay that uses most or all of the 50 ms fragment-to-visible target; per-chunk rows cost more disk and writes for no read benefit.
   Revisit with real provider timing if disk growth becomes the binding budget.
 - **Not measured:** the full Inspector open through daemon and client, fragment-to-visible through the PTY, CPU per 1,000 frames, and sessions sharing transactions (S3 capacity sweep).
+
+## S3 - capacity sweep
+
+- **Machine:** the builder machine above (Apple M4, 10 cores, 16 GiB, macOS 27.0.1, APFS on internal SSD, Low Power Mode off, on AC power), not the reference machine.
+- **Build:** release, as above, revision of the S3 PR.
+- **Method:** `bench/capacity.sh --runs 3 --duration-secs 10 --dormant 0,100,1000 --max-active 64 --out <file>`.
+  The research contract asks for 5 minutes x 3 runs per point; this first sweep runs 10 s x 3 per point and is a first reading, not the contract measurement.
+  Each run uses a fresh `SMIDDY_HOME` under `/tmp` and the local fixture provider.
+  Setup over the protocol: D dormant sessions (`open` with `new`, one settled 3-word turn each), a quiet session Q with one short turn, then A stream sessions.
+  The real `smiddy` client runs in a 24x80 pseudo terminal on the first stream session; each stream session then gets a long fixture reply (one word every 20 ms) from its own protocol client, outlasting the run.
+  While the streams run, the bench repeats blocks of 20 single letters typed into the composer (30 ms pause after each echo), a lost-key check, Ctrl+U, two switches (Ctrl+P, Up or Down, Enter, Enter: to Q and back) and RSS samples (`ps -o rss=`).
+  - **Key echo:** from writing the key to the PTY until the parsed screen's composer row equals everything typed in the block.
+  - **Switch:** from writing the key sequence until the Workspace is gone and the other session's content shows (Q's prompt, or the stream's `[streaming...]` without Q).
+    Only the first switch to Q loads its history from the daemon; later switches reuse the client's parked session state.
+  - **Memory and disk:** daemon and client RSS per block; database and WAL while streams run, and after cancel and stop.
+  Times come from the vt100 parse of the client output, polled every 250 us; the parse is not physical paint.
+- **Gates (provisional), per point over all its runs:** key echo p95 <= 32 ms, switch p95 <= 100 ms, no lost keys, no timeouts, and all A streams still running at the end of measurement (otherwise the point is invalid and counts as a failure).
+  Per D the sweep raises A through 1, 2, 4, ... and stops at the first failing point or the cap.
+
+Raw samples (every echo, switch and RSS sample per run) and the summary are kept outside the repository.
+
+Values in milliseconds: median / p95 / worst over all runs of a point. RSS in KiB, median.
+
+| Dormant | Active | Key echo | Switch | Lost keys | Daemon RSS | Client RSS | DB+WAL live | Result |
+|---:|---:|---|---|---:|---:|---:|---:|---|
+| 0 | 1 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 0 | ... | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 100 | 1 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 100 | ... | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 1000 | 1 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 1000 | ... | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+
+| Dormant | Highest passing active | First failure |
+|---:|---:|---|
+| 0 | TBD | TBD |
+| 100 | TBD | TBD |
+| 1000 | TBD | TBD |
+
+### Reading
+
+- **Highest passing active:** the largest A whose point met every gate. A later point is not tried once one fails.
+- **First failure:** the A that failed and why (which gate, lost keys, a timeout, or a stream that ended early).
+  "Lower bound, still passing at cap" means no point failed up to `--max-active`; the real limit is higher than measured.
+- **Not measured:** the 5-minute contract runs, cold switches to many different sessions (only the first switch per run is cold), fragment-to-visible latency, CPU, and the reference machine.
