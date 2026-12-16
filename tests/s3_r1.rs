@@ -556,12 +556,14 @@ fn ctrl_c_targets_the_reply_on_screen() {
     app.apply(&ev(3, "s-a", "attempt.failed", 1, 1, json!({"error": "x"})));
     app.apply(&ev(4, "s-a", "attempt.retry_admitted", 1, 2, json!({})));
     app.apply(&ev(5, "s-a", "attempt.started", 1, 2, json!({})));
+    screen(&app, 100, 20);
     assert_eq!(app.key(ctrl('c')), Action::Cancel);
     assert_eq!(app.cancel_target(), Some(("s-a".into(), Some(1), Some(2))));
     // Another session shown: its own reply.
     app.switch_to("s-b");
     app.apply(&ev(6, "s-b", "turn.admitted", 3, 1, json!({"text": "q"})));
     app.apply(&ev(7, "s-b", "attempt.started", 3, 1, json!({})));
+    screen(&app, 100, 20);
     assert_eq!(app.cancel_target(), Some(("s-b".into(), Some(3), Some(1))));
 }
 
@@ -658,6 +660,7 @@ fn cancel_from_one_session_leaves_another_running() {
     app.switch_to(&a);
     app.apply(&ev(1, &a, "turn.admitted", 1, 1, json!({"text": "hold"})));
     app.apply(&ev(2, &a, "attempt.started", 1, 1, json!({})));
+    screen(&app, 100, 20);
     assert_eq!(app.key(ctrl('c')), Action::Cancel);
     let (s, turn, attempt) = app.cancel_target().unwrap();
     let r = c2.call(json!({"type": "cancel", "session": s, "turn": turn, "attempt": attempt}));

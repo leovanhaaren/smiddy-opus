@@ -55,15 +55,23 @@ pub struct Workspace {
     /// The selected row's distance from the top of the list area at the
     /// last draw: kept when rows above it come or go.
     offset: std::cell::Cell<usize>,
+    /// The filter the list was last drawn with, and whether the view was
+    /// just opened: a view the user changed (opened, filter edited) is
+    /// fitted to the screen; asynchronous updates keep the selected row's
+    /// place instead.
+    drawn_filter: std::cell::RefCell<Option<String>>,
     /// List rows that fit, and whether both panes fit, for the terminal
     /// size (set by `resize` before keys are handled, and by each draw).
     height: std::cell::Cell<usize>,
     wide: std::cell::Cell<bool>,
-    /// Drafts in this client, by session: their first line, so rows can
-    /// show and filter them.
+    /// Drafts in this client, by session (bounded text): the filter matches
+    /// any part, rows and detail show the first line.
     pub drafts: std::collections::HashMap<String, String>,
     /// The sessions list finished loading at least once.
     pub loaded: bool,
+    /// On screen (between `open` and `close`): every change reconciles the
+    /// selection, also from none to a new match.
+    shown: bool,
 }
 
 impl Workspace {
@@ -74,7 +82,16 @@ impl Workspace {
     fn top_for(&self, at: usize, len: usize, h: usize) -> usize {
         let h1 = h.max(1);
         let offset = self.offset.get().min(h1 - 1).min(at);
-        let top = at.saturating_sub(offset).min(len.saturating_sub(h1));
+        let mut top = at - offset;
+        // A view the user just changed fills the screen. Otherwise no clamp
+        // to the list's end: like the Inspector, the list may end above the
+        // bottom so the selected row stays where it was; it moves only when
+        // fewer rows exist above it than its place on screen.
+        let refit = self.drawn_filter.borrow().as_deref() != Some(self.filter.as_str());
+        if refit {
+            top = top.min(len.saturating_sub(h1));
+            *self.drawn_filter.borrow_mut() = Some(self.filter.clone());
+        }
         self.offset.set(at - top);
         top
     }
@@ -103,6 +120,12 @@ impl Workspace {
         self.select(to);
     }
 
+    /// Drafts in this client changed: rows, detail and the filter follow.
+    pub fn set_drafts(&mut self, drafts: std::collections::HashMap<String, String>) {
+        self.drafts = drafts;
+        self.reconcile();
+    }
+
     /// The terminal's size, so keys act the same before and after a draw.
     pub fn resize(&self, width: u16, height: u16) {
         self.wide.set(width >= TWO_PANES_MIN);
@@ -121,12 +144,24 @@ impl Workspace {
             self.orders.insert(s.session.clone(), s.order);
             self.sessions.insert(s.order, (high_water, s));
         }
-        // An update can hide the selected session behind the filter: the
-        // highlight, the detail pane and the keys then agree on one visible
-        // session. With nothing selected yet, `open` picks the current one.
-        if self.selected.is_some() {
+        self.reconcile();
+    }
+
+    /// The single place the selection is made to agree with what is
+    /// visible, after any change of sessions, filter or drafts: a hidden
+    /// selected session gives way to the first visible one, and with
+    /// nothing selected a new match is selected while the Workspace is
+    /// shown (closed, `open` picks the current session).
+    fn reconcile(&mut self) {
+        if self.selected.is_some() || self.shown {
             self.selection_index();
         }
+    }
+
+    /// The Workspace left the screen.
+    pub fn close(&mut self) {
+        self.shown = false;
+        self.editing = false;
     }
 
     pub fn get(&self, session: &str) -> Option<&SessionSummary> {
@@ -180,6 +215,8 @@ impl Workspace {
     /// Open on `current`: it is selected unless the selection is still a
     /// session the filter shows (returning keeps the place in the list).
     pub fn open(&mut self, current: Option<&str>) {
+        self.shown = true;
+        *self.drawn_filter.borrow_mut() = None;
         self.editing = false;
         self.pane = Pane::List;
         let keep = self
@@ -602,7 +639,7 @@ impl Workspace {
             lines.push(Line::raw(""));
             lines.push(Line::from(vec![
                 Span::styled("draft: ", bold),
-                Span::raw(escape_inline(d)),
+                Span::raw(escape_inline(first_line(d))),
             ]));
         }
         if !s.last_reply.is_empty() {
@@ -661,11 +698,19 @@ fn status_word(s: &SessionSummary) -> &'static str {
     }
 }
 
+/// The first non-blank line of a draft.
+fn first_line(d: &str) -> &str {
+    d.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}
+
 /// A session without a prompt yet is named by its draft, if any.
 fn title_or_draft(s: &SessionSummary, draft: Option<&str>) -> String {
     match draft {
         Some(d) if s.title.trim().is_empty() => {
-            let d = d.split_whitespace().collect::<Vec<_>>().join(" ");
+            let d = first_line(d)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             format!("(draft) {d}")
         }
         _ => title_of(s),

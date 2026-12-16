@@ -7,6 +7,8 @@ mod common;
 
 use common::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
 use serde_json::{json, Value};
 use smiddy::client::app::{Action, App, Link};
 use smiddy::store::Event;
@@ -60,7 +62,14 @@ fn running_app() -> App {
         json!({"chunks": [{"o": 3, "k": "text", "t": "partial"}]}),
     ));
     assert!(app.running());
+    drawn(&app);
     app
+}
+
+/// A frame of the app as it is: Ctrl+C cancels only what was on screen.
+fn drawn(app: &App) {
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
 }
 
 fn notice(app: &App) -> String {

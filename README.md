@@ -28,6 +28,7 @@ The first `smiddy` starts the daemon in the background; later ones attach to it.
 | Ctrl+N | Start a new session and switch to it |
 
 Enter while a reply is still running in the session is refused and keeps your draft as it is.
+Ctrl+C cancels only the reply you see; one that started since the screen last showed it needs a second Ctrl+C.
 
 The Workspace lists every session in the order it was created, with its state: `!` needs you (the session's latest finished reply failed or was interrupted), `*` an answer you have not seen, `>` running, and `draft` where this client holds unsent text (a session without a prompt yet is named by its draft).
 Up/Down move, `/` filters (Enter keeps the filter, Esc clears it; each session remembers the filter last used from it), Enter shows the selected session alongside the list (on narrow terminals instead of it) and Enter again opens its conversation; Ctrl+O there opens the Inspector on that session, as you left it; Esc goes back.

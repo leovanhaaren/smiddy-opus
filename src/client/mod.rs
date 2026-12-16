@@ -29,6 +29,16 @@ use conn::{Conn, ConnectError, RequestError};
 const QUIT_ACK_WAIT: Duration = Duration::from_secs(3);
 /// How soon an inconclusive submit is asked about again.
 const RECHECK: Duration = Duration::from_millis(500);
+/// Watch messages forwarded to the UI loop and not yet handled, across all
+/// watches. A watch task waits for room, its bounded connection queue then
+/// fills, the connection reader stops reading, and the daemon disconnects a
+/// client that falls this far behind; it reconnects after its cursor. Keys
+/// never wait for this room.
+const WATCH_IN_FLIGHT: usize = 1024;
+
+/// Room for one forwarded watch message, given back when the UI loop has
+/// handled it (dropped with the message).
+type Room = tokio::sync::OwnedSemaphorePermit;
 
 enum Msg {
     Key(KeyEvent),
@@ -44,7 +54,7 @@ enum Msg {
         stopping: bool,
     },
     /// A session watch event; `gen` names the watch it came from.
-    Event(u64, crate::store::Event),
+    Event(u64, crate::store::Event, Room),
     Stopping(usize),
     WatchEnded(u64, String),
     /// The session watch of generation `gen` has this daemon-side id.
@@ -56,7 +66,7 @@ enum Msg {
         result: Result<Response, String>,
     },
     /// Summaries of sessions that changed, from the sessions watch.
-    SessionsChanged(Arc<Conn>, i64, Vec<crate::protocol::SessionSummary>),
+    SessionsChanged(Arc<Conn>, i64, Vec<crate::protocol::SessionSummary>, Room),
     /// The sessions watch of this connection ended.
     SessionsEnded(Arc<Conn>),
     /// Load a page of the session list again on the current connection.
@@ -237,6 +247,7 @@ fn spawn_watch(
     after: i64,
     gen: u64,
     tx: mpsc::UnboundedSender<Msg>,
+    room: Arc<tokio::sync::Semaphore>,
 ) {
     tokio::spawn(async move {
         let (id, mut rx) = match conn.watch(session, after).await {
@@ -258,7 +269,10 @@ fn spawn_watch(
         let reason = loop {
             match rx.recv().await {
                 Some(Response::Event { event }) => {
-                    if tx.send(Msg::Event(gen, event)).is_err() {
+                    let Ok(permit) = room.clone().acquire_owned().await else {
+                        return;
+                    };
+                    if tx.send(Msg::Event(gen, event, permit)).is_err() {
                         return;
                     }
                 }
@@ -303,6 +317,7 @@ fn spawn_sessions_watch(
     conn: Arc<Conn>,
     after: i64,
     tx: mpsc::UnboundedSender<Msg>,
+    room: Arc<tokio::sync::Semaphore>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let (id, mut rx) = match conn.watch_sessions(after).await {
@@ -321,8 +336,16 @@ fn spawn_sessions_watch(
                     sessions,
                     ..
                 } => {
+                    let Ok(permit) = room.clone().acquire_owned().await else {
+                        return;
+                    };
                     if tx
-                        .send(Msg::SessionsChanged(conn.clone(), high_water, sessions))
+                        .send(Msg::SessionsChanged(
+                            conn.clone(),
+                            high_water,
+                            sessions,
+                            permit,
+                        ))
                         .is_err()
                     {
                         return;
@@ -492,6 +515,8 @@ enum Last {
 struct Client {
     paths: Paths,
     tx: mpsc::UnboundedSender<Msg>,
+    /// Bounds watch messages queued for the loop (see `WATCH_IN_FLIGHT`).
+    room: Arc<tokio::sync::Semaphore>,
     conn: Option<Arc<Conn>>,
     /// A connection attempt is under way.
     connecting: bool,
@@ -650,7 +675,14 @@ impl Client {
     /// of the session shown before.
     fn watch_shown(&mut self, c: &Arc<Conn>, session: String, after: i64) {
         self.end_watch();
-        spawn_watch(c.clone(), session, after, self.watch_gen, self.tx.clone());
+        spawn_watch(
+            c.clone(),
+            session,
+            after,
+            self.watch_gen,
+            self.tx.clone(),
+            self.room.clone(),
+        );
     }
 
     /// End the current session watch: its later messages are dropped and
@@ -759,6 +791,7 @@ async fn run_loop(
     let mut cl = Client {
         paths,
         tx: tx.clone(),
+        room: Arc::new(tokio::sync::Semaphore::new(WATCH_IN_FLIGHT)),
         conn: None,
         connecting: true,
         was_connected: false,
@@ -807,10 +840,6 @@ async fn run_loop(
         for msg in batch.drain(..) {
             handle(msg, app, &mut cl);
         }
-        // The shown answer is on screen: record it as seen.
-        if let (Some((session, through)), Some(c)) = (app.seen_due(), cl.conn.clone()) {
-            spawn_seen(c, session, through, cl.tx.clone());
-        }
         if cl.quit == Quit::Now {
             break;
         }
@@ -838,6 +867,10 @@ async fn run_loop(
             quit_deadline = Some(tokio::time::Instant::now() + wait);
         }
         term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+        // What this frame showed: an answer on screen is recorded as seen.
+        if let (Some((session, through)), Some(c)) = (app.seen_due(), cl.conn.clone()) {
+            spawn_seen(c, session, through, cl.tx.clone());
+        }
     }
 
     let mut exit = Exit::default();
@@ -1192,7 +1225,7 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 app.link = Link::Failed(error);
             }
         }
-        Msg::Event(gen, e) => {
+        Msg::Event(gen, e, _room) => {
             if gen != cl.watch_gen {
                 return;
             }
@@ -1236,8 +1269,12 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                         if let Some(w) = cl.sessions_watch.take() {
                             w.abort();
                         }
-                        cl.sessions_watch =
-                            Some(spawn_sessions_watch(c.clone(), high_water, cl.tx.clone()));
+                        cl.sessions_watch = Some(spawn_sessions_watch(
+                            c.clone(),
+                            high_water,
+                            cl.tx.clone(),
+                            cl.room.clone(),
+                        ));
                     }
                     match last.filter(|_| more) {
                         Some(last) => spawn_sessions(c, Some(last), cl.tx.clone()),
@@ -1257,7 +1294,7 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 _ => {}
             }
         }
-        Msg::SessionsChanged(c, high_water, sessions) => {
+        Msg::SessionsChanged(c, high_water, sessions, _room) => {
             if cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
                 app.workspace.update(high_water, sessions);
             }

@@ -55,6 +55,9 @@ pub struct Turn {
     /// Earlier attempts not shown, for the same reason.
     pub cut_attempts: usize,
     pub state: TurnState,
+    /// The seq of this turn's `attempt.settled`, when this client applied
+    /// it live: its answer, for the seen marker once drawn.
+    pub settled_at: Option<i64>,
     /// Earlier attempts' visible text, kept for honesty about retries.
     pub superseded: Vec<(i64, String, TurnState)>,
 }
@@ -101,7 +104,6 @@ struct Parked {
     anchor: Option<usize>,
     view: (usize, usize, usize),
     inspector: Option<Inspector>,
-    settled_seq: i64,
     /// The Workspace filter last used from this session.
     filter: String,
 }
@@ -214,18 +216,20 @@ pub struct App {
     pub workspace_open: bool,
     /// Drafts put aside with Ctrl+C in this session, newest last.
     pub shelved: Vec<String>,
-    /// Seq of the newest settled answer applied in this session.
-    settled_seq: i64,
     /// Other sessions' views, by session id.
     parked: std::collections::HashMap<String, Parked>,
-    /// Seen markers this client asked for, by session.
+    /// Seen markers asked for on the current connection, by session; reset
+    /// on every new connection, since an answer may have been lost with it.
     seen_sent: std::collections::HashMap<String, i64>,
-    /// Sessions whose last seen marker the daemon did not record.
+    /// Sessions whose last seen marker the daemon refused on this
+    /// connection; not asked again until the next one.
     seen_refused: std::collections::HashSet<String>,
-    /// First and last turn with a row on screen at the last conversation
-    /// draw, and the settled answer seq then shown; with the session drawn.
-    drawn_turns: std::cell::Cell<(i64, i64, i64)>,
-    drawn_session: std::cell::RefCell<Option<String>>,
+    /// The newest settled answer the last draw put on screen in a
+    /// conversation following its end: (session, answer seq).
+    drawn_answer: std::cell::RefCell<Option<(String, i64)>>,
+    /// The running reply the last frame showed (conversation or Inspector):
+    /// (session, turn, attempt). Ctrl+C cancels only that one.
+    drawn_running: std::cell::RefCell<Option<(String, i64, i64)>>,
     /// Open the Inspector once the switched-to session's history loaded,
     /// unless the user gave input since (the generation then differs).
     pending_inspect: Option<u64>,
@@ -338,14 +342,13 @@ impl App {
             workspace: Workspace::default(),
             workspace_open: false,
             shelved: Vec::new(),
-            settled_seq: 0,
             parked: std::collections::HashMap::new(),
             seen_sent: std::collections::HashMap::new(),
             seen_refused: std::collections::HashSet::new(),
             pending_inspect: None,
             inspector_parked: None,
-            drawn_turns: std::cell::Cell::new((0, 0, 0)),
-            drawn_session: std::cell::RefCell::new(None),
+            drawn_answer: std::cell::RefCell::new(None),
+            drawn_running: std::cell::RefCell::new(None),
             view_changes: 0,
         }
     }
@@ -356,10 +359,19 @@ impl App {
     /// the session's history must be loaded.
     pub fn switch_to(&mut self, session: &str) -> bool {
         let loading = self.switch_view(session);
-        if let Some(ins) = self.inspector.take() {
+        self.park_inspector();
+        loading
+    }
+
+    /// Hide the shown Inspector behind its conversation. Every way an
+    /// Inspector leaves the screen goes through here or `Parked`: requests
+    /// it has out are answered to nobody, so it forgets them and asks again
+    /// when shown.
+    fn park_inspector(&mut self) {
+        if let Some(mut ins) = self.inspector.take() {
+            ins.forget_pending();
             self.inspector_parked = Some(ins);
         }
-        loading
     }
 
     /// Show `session` with its Inspector as it was left (Ctrl+O from the
@@ -388,7 +400,6 @@ impl App {
             anchor: std::mem::replace(&mut self.anchor, back.anchor),
             view: self.view.replace(back.view),
             inspector: std::mem::replace(&mut self.inspector, back.inspector),
-            settled_seq: std::mem::replace(&mut self.settled_seq, back.settled_seq),
             filter: std::mem::replace(&mut self.workspace.filter, back.filter),
         };
         // Requests of the parked Inspector are answered to nobody; it asks
@@ -400,7 +411,7 @@ impl App {
             self.parked.insert(old, away);
         }
         self.pending_inspect = None;
-        self.workspace_open = false;
+        self.close_workspace();
         self.clear_transient();
         self.cursor_seq == 0
     }
@@ -408,18 +419,23 @@ impl App {
     /// Return a refused or lost prompt to the session it was sent from,
     /// which may no longer be the one shown.
     pub fn give_back_to(&mut self, session: &str, text: String) -> bool {
-        if self.session.as_deref().is_none_or(|s| s == session) {
+        let shown = if self.session.as_deref().is_none_or(|s| s == session) {
             self.give_back(text);
-            return true;
-        }
-        let p = self.parked.entry(session.to_string()).or_default();
-        if p.composer.text.is_empty() {
-            p.composer.set(text);
+            true
         } else {
-            let joined = format!("{text}\n{}", p.composer.text);
-            p.composer.set(joined);
-        }
-        false
+            let p = self.parked.entry(session.to_string()).or_default();
+            if p.composer.text.is_empty() {
+                p.composer.set(text);
+            } else {
+                let joined = format!("{text}\n{}", p.composer.text);
+                p.composer.set(joined);
+            }
+            false
+        };
+        // The Workspace may be open over it: its rows, detail and filter
+        // know the returned draft at once.
+        self.sync_drafts();
+        shown
     }
 
     /// A seen marker could not be recorded. It is not asked for again on
@@ -431,12 +447,13 @@ impl App {
         }
     }
 
-    /// A new connection: markers that could not be recorded are asked for
-    /// again.
+    /// A new connection: any marker asked for before may not have been
+    /// recorded (refused, or its answer lost with the connection), so all
+    /// are asked again as due. The daemon ignores a marker that does not
+    /// move forward.
     pub fn seen_retry(&mut self) {
-        for s in std::mem::take(&mut self.seen_refused) {
-            self.seen_sent.remove(&s);
-        }
+        self.seen_refused.clear();
+        self.seen_sent.clear();
     }
 
     /// Unread answers and sessions needing the user, other than the one
@@ -462,37 +479,21 @@ impl App {
         !self.workspace_open && self.inspector.is_none()
     }
 
-    /// A seen marker to record: the shown session's newest answer is on
-    /// screen (the conversation follows its end) and the daemon has not
-    /// been told yet.
+    /// A seen marker to record, asked right after a draw: the newest
+    /// settled answer that draw put on screen, in a conversation following
+    /// its end, that the daemon has not recorded or been asked for.
     pub fn seen_due(&mut self) -> Option<(String, i64)> {
-        if !self.conversation_visible() || self.anchor.is_some() {
-            return None;
-        }
         if !matches!(self.link, Link::Connected { .. }) {
             return None;
         }
-        let session = self.session.clone()?;
-        // Only an answer drawn on screen at the last draw counts, never one
-        // merely covered by the snapshot's high-water mark.
-        let drawn = self.drawn_turns.get();
-        let mut through = 0;
-        let mut known = 0;
-        if self.drawn_session.borrow().as_deref() == Some(session.as_str()) {
-            through = self.settled_seq.min(drawn.2);
-            if let Some(s) = self.workspace.get(&session) {
-                known = s.seen_through;
-                let shown = s.answer_turn >= drawn.0
-                    && s.answer_turn <= drawn.1
-                    && self
-                        .turns
-                        .iter()
-                        .any(|t| t.turn == s.answer_turn && t.state == TurnState::Done);
-                if shown {
-                    through = through.max(s.answer_seq);
-                }
-            }
+        let (session, through) = self.drawn_answer.borrow().clone()?;
+        if self.session.as_deref() != Some(session.as_str()) {
+            return None;
         }
+        if self.seen_refused.contains(&session) {
+            return None;
+        }
+        let known = self.workspace.get(&session).map_or(0, |s| s.seen_through);
         let sent = self.seen_sent.get(&session).copied().unwrap_or(0);
         if through > known.max(sent) {
             self.seen_sent.insert(session.clone(), through);
@@ -502,10 +503,47 @@ impl App {
         }
     }
 
+    /// The seq of the newest settled answer among turns with rows in
+    /// `on_screen`: from the live settlement this client applied, or, for
+    /// history loaded as a snapshot, the Workspace's newest answer when its
+    /// turn is on screen and done.
+    fn shown_answer(&self, on_screen: &[Option<i64>]) -> Option<i64> {
+        let visible = |turn: i64| on_screen.contains(&Some(turn));
+        let mut best = None;
+        for t in &self.turns {
+            if t.state == TurnState::Done && visible(t.turn) {
+                if let Some(seq) = t.settled_at {
+                    best = best.max(Some(seq));
+                }
+            }
+        }
+        if let Some(s) = self.session.as_deref().and_then(|s| self.workspace.get(s)) {
+            let done = self
+                .turns
+                .iter()
+                .any(|t| t.turn == s.answer_turn && t.state == TurnState::Done);
+            if s.answer_seq > 0 && done && visible(s.answer_turn) {
+                best = best.max(Some(s.answer_seq));
+            }
+        }
+        best
+    }
+
     /// The switched-to session's history loaded: open the Inspector if the
     /// Workspace asked for it.
     pub fn history_loaded(&mut self) -> Action {
         self.inspect_if_pending()
+    }
+
+    /// Whether the shown session's history is here up to what the
+    /// Workspace advertised: loaded at all, and no turn behind.
+    fn inspect_ready(&self) -> bool {
+        let behind = self
+            .session
+            .as_deref()
+            .and_then(|s| self.workspace.get(s))
+            .is_some_and(|s| s.turns > self.turns.last().map_or(0, |t| t.turn));
+        self.cursor_seq > 0 && !self.turns.is_empty() && !behind
     }
 
     /// Open the Inspector asked for with Ctrl+O once there is something to
@@ -518,7 +556,7 @@ impl App {
             self.pending_inspect = None;
             return Action::None;
         }
-        if self.turns.is_empty() {
+        if !self.inspect_ready() {
             return Action::None;
         }
         self.pending_inspect = None;
@@ -532,36 +570,24 @@ impl App {
         self.view_changes
     }
 
-    /// Open the Inspector after switching (Ctrl+O in the Workspace): now if
-    /// the history is here, else once it loaded.
+    /// Open the Inspector after switching (Ctrl+O in the Workspace).
     pub fn inspect_after_switch(&mut self) -> Action {
+        self.inspect_when_ready()
+    }
+
+    /// Every Ctrl+O that may come before the history: open now when the
+    /// shown session's history is here up to what the Workspace advertised,
+    /// else once it is, unless a key or paste comes first.
+    fn inspect_when_ready(&mut self) -> Action {
         if self.inspector.is_some() {
             return Action::None;
         }
-        // History not here yet, or the cached view is behind the activity
-        // the Workspace advertised: inspect once it arrives.
-        let behind = self
-            .session
-            .as_deref()
-            .and_then(|s| self.workspace.get(s))
-            .is_some_and(|s| s.turns > self.turns.last().map_or(0, |t| t.turn));
-        if self.cursor_seq == 0 || self.turns.is_empty() || behind {
-            self.pending_inspect = Some(self.view_changes);
-            return self.inspect_if_pending_now();
-        }
-        self.show_inspector()
+        self.pending_inspect = Some(self.view_changes);
+        self.inspect_if_pending()
     }
 
     /// The pending inspection, if what it waits for is already here.
     fn inspect_if_pending_now(&mut self) -> Action {
-        let behind = self
-            .session
-            .as_deref()
-            .and_then(|s| self.workspace.get(s))
-            .is_some_and(|s| s.turns > self.turns.last().map_or(0, |t| t.turn));
-        if self.cursor_seq == 0 || behind {
-            return Action::None;
-        }
         self.inspect_if_pending()
     }
 
@@ -570,19 +596,14 @@ impl App {
     /// to its session until it went out.
     fn open_action(&mut self, session: String, inspect: bool) -> Action {
         if self.session.as_deref() == Some(session.as_str()) {
-            self.workspace_open = false;
+            self.close_workspace();
             // Enter opens the conversation; Ctrl+O the Inspector, as it was
             // left if it was open.
             if !inspect {
-                if let Some(ins) = self.inspector.take() {
-                    self.inspector_parked = Some(ins);
-                }
+                self.park_inspector();
                 return Action::None;
             }
-            if self.inspector.is_some() {
-                return Action::None;
-            }
-            return self.show_inspector();
+            return self.inspect_when_ready();
         }
         if self.queued.is_some() {
             self.notify(
@@ -612,17 +633,27 @@ impl App {
         Action::NewSession
     }
 
+    fn close_workspace(&mut self) {
+        self.workspace_open = false;
+        self.workspace.close();
+    }
+
     fn toggle_workspace(&mut self) {
-        self.workspace_open = !self.workspace_open;
         if self.workspace_open {
+            self.close_workspace();
+            return;
+        }
+        self.workspace_open = true;
+        {
             self.sync_drafts();
             let current = self.session.clone();
             self.workspace.open(current.as_deref());
         }
     }
 
-    /// Tell the Workspace which sessions hold unsent text in this client,
-    /// with its first line.
+    /// Tell the Workspace which sessions hold unsent text in this client:
+    /// the draft (or the newest shelved one), bounded, so the filter finds
+    /// any part of it; rows show its first line.
     fn sync_drafts(&mut self) {
         fn first_line(c: &Composer, shelved: &[String]) -> Option<String> {
             let text = if c.text.trim().is_empty() {
@@ -630,8 +661,7 @@ impl App {
             } else {
                 &c.text
             };
-            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            Some(line.chars().take(200).collect())
+            Some(text.chars().take(4096).collect())
         }
         let mut drafts = std::collections::HashMap::new();
         for (s, p) in &self.parked {
@@ -644,15 +674,46 @@ impl App {
                 drafts.insert(s.clone(), d);
             }
         }
-        self.workspace.drafts = drafts;
+        self.workspace.set_drafts(drafts);
     }
 
     /// What Ctrl+C cancels: the shown session's reply on screen, by turn
     /// and attempt, so the daemon refuses it once a newer one runs.
     pub fn cancel_target(&self) -> Option<(String, Option<i64>, Option<i64>)> {
-        let session = self.session.clone()?;
-        let shown = self.turns.last().map(|t| (t.turn, t.attempt));
-        Some((session, shown.map(|t| t.0), shown.map(|t| t.1)))
+        let (session, turn, attempt) = self.drawn_running.borrow().clone()?;
+        Some((session, Some(turn), Some(attempt)))
+    }
+
+    /// The reply running now in the shown session: (session, turn, attempt).
+    fn running_now(&self) -> Option<(String, i64, i64)> {
+        let t = self.turns.last()?;
+        if !matches!(t.state, TurnState::Waiting | TurnState::Streaming) {
+            return None;
+        }
+        Some((self.session.clone()?, t.turn, t.attempt))
+    }
+
+    /// Ctrl+O in a conversation: the parked Inspector at once; else, when
+    /// the Workspace advertises turns this view has not loaded yet, once
+    /// they are here (the same readiness as every other Ctrl+O); else a new
+    /// Inspector, which says so when there is nothing to inspect.
+    fn conversation_inspect_key(&mut self) -> Action {
+        if self.inspector_parked.is_some() || self.inspect_ready() {
+            return self.show_inspector();
+        }
+        let advertised = self
+            .session
+            .as_deref()
+            .and_then(|s| self.workspace.get(s))
+            .is_some_and(|s| s.turns > 0);
+        if advertised {
+            self.notify(
+                "Loading this session's history; the Inspector opens when it is here.",
+                NoticeKind::Transient,
+            );
+            return self.inspect_when_ready();
+        }
+        self.show_inspector()
     }
 
     /// Ctrl+O from a conversation: the Inspector left behind when this
@@ -903,6 +964,13 @@ impl App {
                 parts.push(self.status_text());
             }
         }
+        // A passing notice answers the key just pressed: it is read before
+        // the standing count of other sessions' attention.
+        if !leaving {
+            if let Some((n, NoticeKind::Transient)) = notice {
+                parts.push(n.clone());
+            }
+        }
         if attention {
             let (unread, needs) = self.attention();
             if unread + needs > 0 {
@@ -917,11 +985,6 @@ impl App {
                     a.push(format!("{unread} unread"));
                 }
                 parts.push(format!("{} · Ctrl+P", a.join(" · ")));
-            }
-        }
-        if !leaving {
-            if let Some((n, NoticeKind::Transient)) = notice {
-                parts.push(n.clone());
             }
         }
         parts.extend(extra);
@@ -1003,7 +1066,17 @@ impl App {
     /// cancel the running reply, else take back a queued prompt.
     fn cancel_key(&mut self) -> Action {
         if self.running() {
-            Action::Cancel
+            // Only the reply the user saw: one that started since the last
+            // frame was never on screen.
+            let now = self.running_now();
+            if now.is_some() && *self.drawn_running.borrow() == now {
+                return Action::Cancel;
+            }
+            self.notify(
+                "A new reply just started; Ctrl+C again cancels it.",
+                NoticeKind::Transient,
+            );
+            Action::None
         } else if let Some(q) = self.queued.take() {
             // Return the unsent prompt without losing a newer draft.
             let mut text = q;
@@ -1105,7 +1178,7 @@ impl App {
                 },
                 _ => match self.workspace.key(key) {
                     WorkspaceOutcome::Close => {
-                        self.workspace_open = false;
+                        self.close_workspace();
                         Action::None
                     }
                     WorkspaceOutcome::Open(session) => self.open_action(session, false),
@@ -1167,7 +1240,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
-            KeyCode::Char('o') if ctrl => self.show_inspector(),
+            KeyCode::Char('o') if ctrl => self.conversation_inspect_key(),
             KeyCode::Char('c') if ctrl => self.conversation_cancel_key(),
             KeyCode::Char('n') if ctrl => self.new_session_action(),
             KeyCode::Up if self.composer.text.is_empty() => {
@@ -1331,6 +1404,7 @@ impl App {
                 cut_bytes: 0,
                 cut_attempts: 0,
                 state: TurnState::Waiting,
+                settled_at: None,
                 superseded: Vec::new(),
             });
             return;
@@ -1346,6 +1420,7 @@ impl App {
                 t.attempt = attempt;
                 t.reasoning_bytes = 0;
                 t.state = TurnState::Waiting;
+                t.settled_at = None;
             }
             "attempt.started" if attempt == t.attempt => t.state = TurnState::Streaming,
             "stream.frame" if attempt == t.attempt => {
@@ -1363,7 +1438,7 @@ impl App {
             }
             "attempt.settled" if attempt == t.attempt => {
                 t.state = TurnState::Done;
-                self.settled_seq = self.settled_seq.max(e.seq);
+                t.settled_at = Some(e.seq);
             }
             "attempt.failed" if attempt == t.attempt => {
                 t.state = TurnState::Failed(
@@ -1384,6 +1459,20 @@ impl App {
         }
     }
 
+    /// How to cancel what a draining daemon still runs, from what Ctrl+C
+    /// does in the view shown now.
+    fn drain_cancel_hint(&self) -> &'static str {
+        if self.workspace_open {
+            "open a session (Enter) and Ctrl+C to cancel"
+        } else if !self.running() {
+            "open its session (Ctrl+P) to cancel"
+        } else if self.inspector.is_none() && !self.composer.text.trim().is_empty() {
+            "Ctrl+C shelves your draft, then cancels"
+        } else {
+            "Ctrl+C to cancel"
+        }
+    }
+
     fn status_text(&self) -> String {
         match &self.link {
             Link::Starting => "starting smiddy daemon...".into(),
@@ -1391,7 +1480,10 @@ impl App {
             Link::Reconnecting(m) => format!("reconnecting: {m}"),
             Link::Stopping { running: 0 } => "daemon stopping".into(),
             Link::Stopping { running } => {
-                format!("daemon stopping, {running} running · Ctrl+C to cancel")
+                format!(
+                    "daemon stopping, {running} running · {}",
+                    self.drain_cancel_hint()
+                )
             }
             Link::Stopped => "daemon stopped · quit and run smiddy to start it again".into(),
             Link::Failed(m) => format!("cannot reach the daemon: {m}"),
@@ -1499,24 +1591,17 @@ impl App {
 
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
-        if !self.conversation_visible() {
-            *self.drawn_session.borrow_mut() = None;
-        }
+        // Set again below only when this frame shows a conversation.
+        *self.drawn_answer.borrow_mut() = None;
+        // The Workspace shows no reply to cancel; the conversation and the
+        // Inspector show the running one.
+        *self.drawn_running.borrow_mut() = if self.workspace_open {
+            None
+        } else {
+            self.running_now()
+        };
         if self.workspace_open {
-            // Cancelling happens in a conversation: say so while the daemon
-            // drains, instead of a Ctrl+C the Workspace would refuse.
-            let mut parts = self.status_parts(false, vec![]);
-            if let Link::Stopping { running } = self.link {
-                if running > 0 {
-                    for p in &mut parts {
-                        if p.ends_with("Ctrl+C to cancel") {
-                            *p = format!(
-                                "daemon stopping, {running} running · open a session (Enter) and Ctrl+C to cancel"
-                            );
-                        }
-                    }
-                }
-            }
+            let parts = self.status_parts(false, vec![]);
             let urgent = self.urgent();
             self.workspace
                 .draw(f, area, self.session.as_deref(), &parts.join(" · "), urgent);
@@ -1551,13 +1636,15 @@ impl App {
             None => bottom,
         };
         self.view.set((top, height, bottom));
-        // Which turns are on screen now, for the seen marker.
-        let end = (top + height).min(owners.len());
-        let on_screen = owners.get(top..end).unwrap_or(&[]);
-        let first = on_screen.iter().find_map(|t| *t).unwrap_or(0);
-        let last = on_screen.iter().rev().find_map(|t| *t).unwrap_or(0);
-        self.drawn_turns.set((first, last, self.settled_seq));
-        *self.drawn_session.borrow_mut() = self.session.clone();
+        // The newest settled answer this frame shows, for the seen marker:
+        // only while following the end, only a turn with rows on screen.
+        if self.anchor.is_none() {
+            let end = (top + height).min(owners.len());
+            let on_screen = owners.get(top..end).unwrap_or(&[]);
+            *self.drawn_answer.borrow_mut() = self
+                .shown_answer(on_screen)
+                .and_then(|seq| Some((self.session.clone()?, seq)));
+        }
         let visible: Vec<Line> = rows.into_iter().skip(top).take(height).collect();
         f.render_widget(Paragraph::new(visible), main);
 
@@ -1602,7 +1689,7 @@ impl App {
         let with_p = format!("Ctrl+P sessions · {hints}");
         let attention = self.attention() != (0, 0);
         let hints: &str = if self.notice.is_none()
-            && !self.confirming_quit
+            && !self.urgent()
             && !attention
             && width >= with_p.width() + 20
         {
@@ -1613,7 +1700,14 @@ impl App {
         // The first status part is read whole before hints get room: they
         // shrink to their essential keys, and give way entirely to urgent
         // text (a quit question, a sticky notice, a daemon going away).
-        let first = parts.first().map_or(0, |p| p.width());
+        // The connection line alone is the least important part: it is cut
+        // before any hint (the Workspace key included) gives way.
+        let connected = matches!(self.link, Link::Connected { .. });
+        let connection = super::inspector::escape_inline(&self.status_text());
+        let first = parts
+            .first()
+            .filter(|p| !connected || **p != connection)
+            .map_or(0, |p| p.width());
         let short;
         let hints: &str = if first + hints.width() < width {
             hints
@@ -1809,6 +1903,7 @@ fn turn_from_summary(t: TurnSummary) -> Turn {
         cut_bytes: t.cut_bytes,
         cut_attempts: t.cut_attempts,
         state: state_of(&t.status, t.error),
+        settled_at: None,
         superseded: t
             .superseded
             .into_iter()
@@ -2098,7 +2193,9 @@ mod tests {
         let mut app = App::new();
         app.link = Link::Stopping { running: 1 };
         type_str(&mut app, "later");
-        assert!(render(&app, 100, 6).contains("daemon stopping, 1 running · Ctrl+C to cancel"));
+        // Nothing runs in the shown session: Ctrl+C here cancels nothing.
+        assert!(render(&app, 100, 6)
+            .contains("daemon stopping, 1 running · open its session (Ctrl+P) to cancel"));
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.composer.text, "later");
         assert!(app.queued.is_none());

@@ -372,10 +372,12 @@ fn the_shown_answer_is_marked_seen_only_while_followed() {
         json!({"chunks": [{"k": "text", "t": lines}]}),
     ));
     app.apply(&ev(4, "s-a", "attempt.settled", 1, json!({})));
-    // Scrolled back: not on screen, not seen.
+    // Scrolled back: not on screen, not seen. The marker is asked for after
+    // each frame, from what that frame showed.
     status_line(&app, 100, 12);
     app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
     assert!(app.anchor.is_some());
+    status_line(&app, 100, 12);
     assert_eq!(app.seen_due(), None);
     // In the Workspace: not seen either.
     for _ in 0..20 {
@@ -384,8 +386,10 @@ fn the_shown_answer_is_marked_seen_only_while_followed() {
     }
     assert!(app.anchor.is_none());
     app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    status_line(&app, 100, 12);
     assert_eq!(app.seen_due(), None);
     app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    status_line(&app, 100, 12);
     // Following the end: due once.
     assert_eq!(app.seen_due(), Some(("s-a".into(), 4)));
     assert_eq!(app.seen_due(), None, "asked once");
