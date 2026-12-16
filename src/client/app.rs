@@ -102,6 +102,8 @@ struct Parked {
     view: (usize, usize, usize),
     inspector: Option<Inspector>,
     settled_seq: i64,
+    /// The Workspace filter last used from this session.
+    filter: String,
 }
 
 /// The client action for an Inspector outcome that needs one.
@@ -197,6 +199,10 @@ pub struct App {
     /// The first Ctrl+Q warned that leaving discards something; the next
     /// key either confirms (Ctrl+Q) or only dismisses the warning.
     pub confirming_quit: bool,
+    /// The text of that warning. It is part of the confirmation state, not
+    /// a notice: no notice that arrives meanwhile can replace it, so the
+    /// next Ctrl+Q never acts on a warning the user could not read.
+    quit_warning: String,
     pub inspector: Option<Inspector>,
     /// Width of the transcript area at the last draw, to map the anchor to
     /// the turn it shows without waiting for the next draw.
@@ -216,8 +222,16 @@ pub struct App {
     seen_sent: std::collections::HashMap<String, i64>,
     /// Sessions whose last seen marker the daemon did not record.
     seen_refused: std::collections::HashSet<String>,
-    /// Open the Inspector once the switched-to session's history loaded.
-    pending_inspect: bool,
+    /// First and last turn with a row on screen at the last conversation
+    /// draw, and the settled answer seq then shown; with the session drawn.
+    drawn_turns: std::cell::Cell<(i64, i64, i64)>,
+    drawn_session: std::cell::RefCell<Option<String>>,
+    /// Open the Inspector once the switched-to session's history loaded,
+    /// unless the user gave input since (the generation then differs).
+    pending_inspect: Option<u64>,
+    /// The shown session's Inspector, kept while its conversation has the
+    /// keyboard; Ctrl+O shows it again.
+    inspector_parked: Option<Inspector>,
     /// Counts changes of the view that owns the keyboard.
     view_changes: u64,
 }
@@ -318,6 +332,7 @@ impl App {
             view: std::cell::Cell::new((0, 0, 0)),
             backfill_before: None,
             confirming_quit: false,
+            quit_warning: String::new(),
             inspector: None,
             view_width: std::cell::Cell::new(80),
             workspace: Workspace::default(),
@@ -327,15 +342,39 @@ impl App {
             parked: std::collections::HashMap::new(),
             seen_sent: std::collections::HashMap::new(),
             seen_refused: std::collections::HashSet::new(),
-            pending_inspect: false,
+            pending_inspect: None,
+            inspector_parked: None,
+            drawn_turns: std::cell::Cell::new((0, 0, 0)),
+            drawn_session: std::cell::RefCell::new(None),
             view_changes: 0,
         }
     }
 
-    /// Show `session` in the conversation, keeping the current session's
-    /// view to come back to. Returns whether the session's history must be
-    /// loaded (it was not shown before in this client).
+    /// Show `session`'s conversation, keeping the current session's view to
+    /// come back to. Its Inspector state is kept too, but the conversation
+    /// gets the keyboard: Ctrl+O shows the Inspector again. Returns whether
+    /// the session's history must be loaded.
     pub fn switch_to(&mut self, session: &str) -> bool {
+        let loading = self.switch_view(session);
+        if let Some(ins) = self.inspector.take() {
+            self.inspector_parked = Some(ins);
+        }
+        loading
+    }
+
+    /// Show `session` with its Inspector as it was left (Ctrl+O from the
+    /// Workspace).
+    pub fn switch_to_inspect(&mut self, session: &str) -> bool {
+        self.switch_view(session)
+    }
+
+    fn switch_view(&mut self, session: &str) -> bool {
+        // An Inspector parked behind this session's conversation goes with it.
+        if let Some(ins) = self.inspector_parked.take() {
+            if self.inspector.is_none() {
+                self.inspector = Some(ins);
+            }
+        }
         if self.session.as_deref() == Some(session) {
             return self.cursor_seq == 0;
         }
@@ -350,6 +389,7 @@ impl App {
             view: self.view.replace(back.view),
             inspector: std::mem::replace(&mut self.inspector, back.inspector),
             settled_seq: std::mem::replace(&mut self.settled_seq, back.settled_seq),
+            filter: std::mem::replace(&mut self.workspace.filter, back.filter),
         };
         // Requests of the parked Inspector are answered to nobody; it asks
         // again when shown.
@@ -359,7 +399,7 @@ impl App {
         if let Some(old) = self.session.replace(session.to_string()) {
             self.parked.insert(old, away);
         }
-        self.pending_inspect = false;
+        self.pending_inspect = None;
         self.workspace_open = false;
         self.clear_transient();
         self.cursor_seq == 0
@@ -433,14 +473,24 @@ impl App {
             return None;
         }
         let session = self.session.clone()?;
-        let mut through = self.settled_seq;
+        // Only an answer drawn on screen at the last draw counts, never one
+        // merely covered by the snapshot's high-water mark.
+        let drawn = self.drawn_turns.get();
+        let mut through = 0;
         let mut known = 0;
-        if let Some(s) = self.workspace.get(&session) {
-            known = s.seen_through;
-            // An answer this view already applied, though its event came
-            // in a snapshot rather than live.
-            if s.answer_seq <= self.cursor_seq {
-                through = through.max(s.answer_seq);
+        if self.drawn_session.borrow().as_deref() == Some(session.as_str()) {
+            through = self.settled_seq.min(drawn.2);
+            if let Some(s) = self.workspace.get(&session) {
+                known = s.seen_through;
+                let shown = s.answer_turn >= drawn.0
+                    && s.answer_turn <= drawn.1
+                    && self
+                        .turns
+                        .iter()
+                        .any(|t| t.turn == s.answer_turn && t.state == TurnState::Done);
+                if shown {
+                    through = through.max(s.answer_seq);
+                }
             }
         }
         let sent = self.seen_sent.get(&session).copied().unwrap_or(0);
@@ -455,10 +505,24 @@ impl App {
     /// The switched-to session's history loaded: open the Inspector if the
     /// Workspace asked for it.
     pub fn history_loaded(&mut self) -> Action {
-        if std::mem::take(&mut self.pending_inspect) && self.inspector.is_none() {
-            return self.open_inspector();
+        self.inspect_if_pending()
+    }
+
+    /// Open the Inspector asked for with Ctrl+O once there is something to
+    /// inspect, if no key or paste came since.
+    fn inspect_if_pending(&mut self) -> Action {
+        let Some(asked) = self.pending_inspect else {
+            return Action::None;
+        };
+        if asked != self.view_changes || !self.conversation_visible() {
+            self.pending_inspect = None;
+            return Action::None;
         }
-        Action::None
+        if self.turns.is_empty() {
+            return Action::None;
+        }
+        self.pending_inspect = None;
+        self.show_inspector()
     }
 
     /// Changes with every key or paste the user gives: an answer that
@@ -471,14 +535,34 @@ impl App {
     /// Open the Inspector after switching (Ctrl+O in the Workspace): now if
     /// the history is here, else once it loaded.
     pub fn inspect_after_switch(&mut self) -> Action {
-        if self.cursor_seq == 0 {
-            self.pending_inspect = true;
-            Action::None
-        } else if self.inspector.is_some() {
-            Action::None
-        } else {
-            self.open_inspector()
+        if self.inspector.is_some() {
+            return Action::None;
         }
+        // History not here yet, or the cached view is behind the activity
+        // the Workspace advertised: inspect once it arrives.
+        let behind = self
+            .session
+            .as_deref()
+            .and_then(|s| self.workspace.get(s))
+            .is_some_and(|s| s.turns > self.turns.last().map_or(0, |t| t.turn));
+        if self.cursor_seq == 0 || self.turns.is_empty() || behind {
+            self.pending_inspect = Some(self.view_changes);
+            return self.inspect_if_pending_now();
+        }
+        self.show_inspector()
+    }
+
+    /// The pending inspection, if what it waits for is already here.
+    fn inspect_if_pending_now(&mut self) -> Action {
+        let behind = self
+            .session
+            .as_deref()
+            .and_then(|s| self.workspace.get(s))
+            .is_some_and(|s| s.turns > self.turns.last().map_or(0, |t| t.turn));
+        if self.cursor_seq == 0 || behind {
+            return Action::None;
+        }
+        self.inspect_if_pending()
     }
 
     /// Switch to `session` from the Workspace (the same session only
@@ -487,11 +571,18 @@ impl App {
     fn open_action(&mut self, session: String, inspect: bool) -> Action {
         if self.session.as_deref() == Some(session.as_str()) {
             self.workspace_open = false;
-            return if inspect && self.inspector.is_none() {
-                self.open_inspector()
-            } else {
-                Action::None
-            };
+            // Enter opens the conversation; Ctrl+O the Inspector, as it was
+            // left if it was open.
+            if !inspect {
+                if let Some(ins) = self.inspector.take() {
+                    self.inspector_parked = Some(ins);
+                }
+                return Action::None;
+            }
+            if self.inspector.is_some() {
+                return Action::None;
+            }
+            return self.show_inspector();
         }
         if self.queued.is_some() {
             self.notify(
@@ -524,9 +615,68 @@ impl App {
     fn toggle_workspace(&mut self) {
         self.workspace_open = !self.workspace_open;
         if self.workspace_open {
+            self.sync_drafts();
             let current = self.session.clone();
             self.workspace.open(current.as_deref());
         }
+    }
+
+    /// Tell the Workspace which sessions hold unsent text in this client,
+    /// with its first line.
+    fn sync_drafts(&mut self) {
+        fn first_line(c: &Composer, shelved: &[String]) -> Option<String> {
+            let text = if c.text.trim().is_empty() {
+                shelved.last()?
+            } else {
+                &c.text
+            };
+            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            Some(line.chars().take(200).collect())
+        }
+        let mut drafts = std::collections::HashMap::new();
+        for (s, p) in &self.parked {
+            if let Some(d) = first_line(&p.composer, &p.shelved) {
+                drafts.insert(s.clone(), d);
+            }
+        }
+        if let Some(s) = &self.session {
+            if let Some(d) = first_line(&self.composer, &self.shelved) {
+                drafts.insert(s.clone(), d);
+            }
+        }
+        self.workspace.drafts = drafts;
+    }
+
+    /// What Ctrl+C cancels: the shown session's reply on screen, by turn
+    /// and attempt, so the daemon refuses it once a newer one runs.
+    pub fn cancel_target(&self) -> Option<(String, Option<i64>, Option<i64>)> {
+        let session = self.session.clone()?;
+        let shown = self.turns.last().map(|t| (t.turn, t.attempt));
+        Some((session, shown.map(|t| t.0), shown.map(|t| t.1)))
+    }
+
+    /// Ctrl+O from a conversation: the Inspector left behind when this
+    /// conversation was opened from the Workspace, as it was, else a new one
+    /// at the latest activity or the turn scrolled to.
+    fn show_inspector(&mut self) -> Action {
+        match self.inspector_parked.take() {
+            Some(mut ins) => {
+                let fetch = ins.wanted();
+                self.inspector = Some(ins);
+                self.sync_heads();
+                match fetch {
+                    Some((turn, after, token)) => Action::Fetch { turn, after, token },
+                    None => Action::None,
+                }
+            }
+            None => self.open_inspector(),
+        }
+    }
+
+    /// The terminal's size, before keys are handled: keys then act on the
+    /// layout they will be drawn in, also before the first draw.
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.workspace.resize(width, height);
     }
 
     /// Replace the transcript with the daemon's turn summaries, consistent
@@ -581,6 +731,9 @@ impl App {
 
     fn sync_heads(&mut self) {
         let heads = self.heads();
+        if let Some(ins) = &mut self.inspector_parked {
+            ins.set_heads(heads.clone());
+        }
         if let Some(ins) = &mut self.inspector {
             ins.set_heads(heads);
         }
@@ -692,6 +845,116 @@ impl App {
             let joined = format!("{text}\n{}", self.composer.text);
             self.composer.set(joined);
         }
+    }
+
+    /// Ask before quitting: `warning` stays on screen, whatever notices
+    /// arrive, until the next key answers it.
+    pub fn confirm_quit(&mut self, warning: impl Into<String>) {
+        self.confirming_quit = true;
+        self.quit_warning = warning.into();
+    }
+
+    /// What the status line must show above anything else: the pending
+    /// quit question.
+    fn quit_question(&self) -> Option<String> {
+        if !self.confirming_quit {
+            return None;
+        }
+        Some(if self.quit_warning.is_empty() {
+            // Set directly (tests): the sticky notice says it.
+            match &self.notice {
+                Some((n, _)) => n.clone(),
+                None => "Ctrl+Q again quits.".into(),
+            }
+        } else {
+            self.quit_warning.clone()
+        })
+    }
+
+    /// Status parts in priority order: the quit question, then the daemon
+    /// going away (with how to cancel what still runs), then a sticky
+    /// notice, then other sessions' attention, then a passing notice, then
+    /// the rest. `parts` are lower-priority additions of the view.
+    fn status_parts(&self, attention: bool, extra: Vec<String>) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(q) = self.quit_question() {
+            parts.push(q);
+        }
+        // A daemon draining running replies, with how to cancel them. A
+        // stopped or unreachable daemon follows the notices: a notice
+        // answers the key just pressed and names the consequence.
+        let draining = matches!(self.link, Link::Stopping { running } if running > 0);
+        if draining {
+            parts.push(self.status_text());
+        }
+        let notice = self
+            .notice
+            .as_ref()
+            .filter(|(n, _)| Some(n) != parts.first());
+        if let Some((n, NoticeKind::Sticky)) = notice {
+            parts.push(n.clone());
+        }
+        let leaving = self.daemon_leaving();
+        if leaving {
+            if let Some((n, NoticeKind::Transient)) = notice {
+                parts.push(n.clone());
+            }
+            if !draining {
+                parts.push(self.status_text());
+            }
+        }
+        if attention {
+            let (unread, needs) = self.attention();
+            if unread + needs > 0 {
+                let mut a = Vec::new();
+                if needs > 0 {
+                    a.push(format!(
+                        "{needs} need{} you",
+                        if needs == 1 { "s" } else { "" }
+                    ));
+                }
+                if unread > 0 {
+                    a.push(format!("{unread} unread"));
+                }
+                parts.push(format!("{} · Ctrl+P", a.join(" · ")));
+            }
+        }
+        if !leaving {
+            if let Some((n, NoticeKind::Transient)) = notice {
+                parts.push(n.clone());
+            }
+        }
+        parts.extend(extra);
+        if !leaving {
+            parts.push(self.status_text());
+        }
+        // Daemon text and notices can quote recorded or remote text.
+        parts
+            .into_iter()
+            .map(|p| super::inspector::escape_inline(&p))
+            .collect()
+    }
+
+    /// Whether the status line carries something that must be read whole
+    /// before key hints get room.
+    fn urgent(&self) -> bool {
+        self.confirming_quit
+            || matches!(&self.notice, Some((_, NoticeKind::Sticky)))
+            || self.daemon_leaving()
+    }
+
+    fn daemon_leaving(&self) -> bool {
+        matches!(
+            self.link,
+            Link::Stopping { .. } | Link::Stopped | Link::Failed(_)
+        )
+    }
+
+    /// The quit question was answered (confirmed or dismissed).
+    pub fn answer_quit(&mut self) {
+        self.confirming_quit = false;
+        self.quit_warning.clear();
+        self.clear_sticky();
     }
 
     /// Drop a sticky notice once the thing it asked for happened.
@@ -808,8 +1071,7 @@ impl App {
             // The Workspace owns the keyboard while shown; no draft is
             // edited behind it.
             if self.confirming_quit {
-                self.confirming_quit = false;
-                self.clear_sticky();
+                self.answer_quit();
                 return if quit_key {
                     Action::ConfirmQuit
                 } else {
@@ -860,8 +1122,7 @@ impl App {
             // The Inspector owns the keyboard; the hidden composer is never
             // edited. A pending quit warning is confirmed or dismissed here.
             if self.confirming_quit {
-                self.confirming_quit = false;
-                self.clear_sticky();
+                self.answer_quit();
                 return if quit_key {
                     Action::ConfirmQuit
                 } else {
@@ -885,8 +1146,7 @@ impl App {
             };
         }
         if self.confirming_quit {
-            self.confirming_quit = false;
-            self.clear_sticky();
+            self.answer_quit();
             if quit_key {
                 return Action::ConfirmQuit;
             }
@@ -907,7 +1167,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('d') if ctrl => Action::Quit,
-            KeyCode::Char('o') if ctrl => self.open_inspector(),
+            KeyCode::Char('o') if ctrl => self.show_inspector(),
             KeyCode::Char('c') if ctrl => self.conversation_cancel_key(),
             KeyCode::Char('n') if ctrl => self.new_session_action(),
             KeyCode::Up if self.composer.text.is_empty() => {
@@ -1047,9 +1307,14 @@ impl App {
         if e.kind != "stream.frame" {
             self.sync_heads();
         }
+        if let Some(ins) = &mut self.inspector_parked {
+            // Kept current while hidden; it fetches what it missed when shown.
+            let _ = ins.live(e);
+            ins.forget_pending();
+        }
         match &mut self.inspector {
             Some(ins) => outcome(ins.live(e)),
-            None => Action::None,
+            None => self.inspect_if_pending_now(),
         }
     }
 
@@ -1234,53 +1499,32 @@ impl App {
 
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
+        if !self.conversation_visible() {
+            *self.drawn_session.borrow_mut() = None;
+        }
         if self.workspace_open {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some((n, _)) = &self.notice {
-                parts.push(n.clone());
-            }
-            parts.push(self.status_text());
-            let mut drafts: std::collections::HashSet<&str> = self
-                .parked
-                .iter()
-                .filter(|(_, p)| !p.composer.text.trim().is_empty() || !p.shelved.is_empty())
-                .map(|(s, _)| s.as_str())
-                .collect();
-            if let Some(s) = &self.session {
-                if !self.composer.text.trim().is_empty() || !self.shelved.is_empty() {
-                    drafts.insert(s);
+            // Cancelling happens in a conversation: say so while the daemon
+            // drains, instead of a Ctrl+C the Workspace would refuse.
+            let mut parts = self.status_parts(false, vec![]);
+            if let Link::Stopping { running } = self.link {
+                if running > 0 {
+                    for p in &mut parts {
+                        if p.ends_with("Ctrl+C to cancel") {
+                            *p = format!(
+                                "daemon stopping, {running} running · open a session (Enter) and Ctrl+C to cancel"
+                            );
+                        }
+                    }
                 }
             }
-            let urgent = self.confirming_quit
-                || matches!(&self.notice, Some((_, NoticeKind::Sticky)))
-                || !matches!(self.link, Link::Connected { .. });
-            self.workspace.draw(
-                f,
-                area,
-                self.session.as_deref(),
-                &drafts,
-                &parts.join(" · "),
-                urgent,
-            );
+            let urgent = self.urgent();
+            self.workspace
+                .draw(f, area, self.session.as_deref(), &parts.join(" · "), urgent);
             return;
         }
         if let Some(ins) = &self.inspector {
-            // A daemon going away comes before a passing notice, so its
-            // instruction (how to cancel) is never the part cut off.
-            let connected = matches!(self.link, Link::Connected { .. });
-            let mut parts: Vec<String> = Vec::new();
-            if !connected {
-                parts.push(self.status_text());
-            }
-            if let Some((n, _)) = &self.notice {
-                parts.push(n.clone());
-            }
-            if connected {
-                parts.push(self.status_text());
-            }
-            let urgent = self.confirming_quit
-                || matches!(&self.notice, Some((_, NoticeKind::Sticky)))
-                || !matches!(self.link, Link::Connected { .. });
+            let parts = self.status_parts(false, vec![]);
+            let urgent = self.urgent();
             ins.draw(f, area, &parts.join(" · "), urgent);
             return;
         }
@@ -1297,7 +1541,7 @@ impl App {
         // Wrap ourselves and render only the visible rows, so arbitrarily
         // long histories never overflow a 16-bit scroll offset.
         self.view_width.set(main.width.max(1) as usize);
-        let (rows, _) = self.rows_with_owners();
+        let (rows, owners) = self.rows_with_owners();
         let height = main.height as usize;
         let bottom = rows.len().saturating_sub(height);
         // While anchored the view stays put, also when the transcript has
@@ -1307,43 +1551,34 @@ impl App {
             None => bottom,
         };
         self.view.set((top, height, bottom));
+        // Which turns are on screen now, for the seen marker.
+        let end = (top + height).min(owners.len());
+        let on_screen = owners.get(top..end).unwrap_or(&[]);
+        let first = on_screen.iter().find_map(|t| *t).unwrap_or(0);
+        let last = on_screen.iter().rev().find_map(|t| *t).unwrap_or(0);
+        self.drawn_turns.set((first, last, self.settled_seq));
+        *self.drawn_session.borrow_mut() = self.session.clone();
         let visible: Vec<Line> = rows.into_iter().skip(top).take(height).collect();
         f.render_widget(Paragraph::new(visible), main);
 
-        // Status parts, most important first: the notice, the scroll state,
-        // then the connection. Lower parts are dropped whole when the line
-        // is too narrow; only the first part is ever cut, at a word.
-        let mut parts: Vec<String> = Vec::new();
-        if let Some((n, _)) = &self.notice {
-            parts.push(n.clone());
-        }
-        // Other sessions' attention, counted, not listed: Ctrl+P shows them.
-        let (unread, needs) = self.attention();
-        if unread + needs > 0 {
-            let mut a = Vec::new();
-            if needs > 0 {
-                a.push(format!(
-                    "{needs} need{} you",
-                    if needs == 1 { "s" } else { "" }
-                ));
-            }
-            if unread > 0 {
-                a.push(format!("{unread} unread"));
-            }
-            parts.push(format!("{} · Ctrl+P", a.join(" · ")));
-        }
+        // Status parts by priority (see `status_parts`); lower parts are
+        // dropped whole when the line is too narrow, only the first is ever
+        // cut, at a word.
+        let mut extra = Vec::new();
         if self.anchor.is_some() {
-            parts.push("scrolled up · PageDown returns".into());
+            extra.push("scrolled up · PageDown returns".to_string());
         }
-        parts.push(self.status_text());
+        let parts = self.status_parts(true, extra);
         let stopped = !self.can_send();
         // A notice says something the user must read; the Inspector hint
         // gives way to it.
         let inspect = !self.turns.is_empty() && self.notice.is_none();
-        let draft = !self.composer.text.trim().is_empty();
+        // What the keys do now, never what they did a moment ago: with a
+        // draft, Ctrl+C shelves it.
+        let draft = !self.composer.text.trim().is_empty() && self.queued.is_none();
         let hints = if self.confirming_quit {
             "Ctrl+Q quit · other keys edit"
-        } else if self.running() && draft && self.notice.is_none() {
+        } else if self.running() && draft {
             "Ctrl+C shelve draft · Ctrl+Q detach"
         } else if self.running() && inspect {
             "Ctrl+C cancel · Ctrl+O inspect · Ctrl+Q detach"
@@ -1361,13 +1596,29 @@ impl App {
             "Enter send · Ctrl+Q detach"
         };
         let width = status.width as usize;
-        // The Workspace key, where the line has room to spare for it.
+        // The Workspace key, where the line has room to spare for it; at
+        // 80 columns it fits beside a short status. It never takes room
+        // from a notice, the quit question or other sessions' attention.
         let with_p = format!("Ctrl+P sessions · {hints}");
-        // It never takes room from a notice: notices are what must be read.
-        let hints: &str = if self.notice.is_none() && width >= with_p.width() + 40 {
+        let attention = self.attention() != (0, 0);
+        let hints: &str = if self.notice.is_none()
+            && !self.confirming_quit
+            && !attention
+            && width >= with_p.width() + 20
+        {
             &with_p
         } else {
             hints
+        };
+        // The first status part is read whole before hints get room: they
+        // shrink to their essential keys (Ctrl+Q always stays).
+        let first = parts.first().map_or(0, |p| p.width());
+        let short;
+        let hints: &str = if first + hints.width() < width {
+            hints
+        } else {
+            short = essential_hints(hints);
+            &short
         };
         let room = width.saturating_sub(hints.width() + 1);
         let shown = fit_parts(&parts, room);
@@ -1439,6 +1690,19 @@ fn composer_layout(text: &str, width: usize) -> Vec<(String, usize, usize)> {
         rows.push((String::new(), text.len(), text.len()));
     }
     rows
+}
+
+/// The keys of a hint line that must stay when room is short: the ones
+/// that act on what the status says (shelve, cancel, retry, quit, detach),
+/// without their words.
+fn essential_hints(hints: &str) -> String {
+    let keep: Vec<&str> = hints
+        .split(" · ")
+        .filter(|h| {
+            !h.contains("inspect") && !h.contains("sessions") && !h.starts_with("Enter send")
+        })
+        .collect();
+    keep.join(" · ")
 }
 
 /// Join status parts with " · " within `max` columns: whole parts are

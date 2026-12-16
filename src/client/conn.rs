@@ -25,7 +25,15 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
-type Watches = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Response>>>>;
+/// Watch routing, bounded per watch: when a watch's reader falls behind,
+/// this connection's reader waits, stops reading the socket, and the daemon
+/// eventually disconnects it as a slow client; it reconnects after its
+/// cursor, losing no committed event. Entries are removed when a watch
+/// ends.
+type Watches = Arc<Mutex<HashMap<u64, mpsc::Sender<Response>>>>;
+
+/// Messages queued per watch before the connection's reader waits.
+pub const WATCH_QUEUE: usize = 1024;
 
 pub struct Conn {
     writer: tokio::sync::Mutex<OwnedWriteHalf>,
@@ -118,7 +126,12 @@ impl Conn {
                 }
                 let watch = ws.lock().unwrap().get(&env.re).cloned();
                 if let Some(tx) = watch {
-                    let _ = tx.send(env.body);
+                    let ended = matches!(env.body, Response::WatchEnded { .. });
+                    // A watch that ended, or whose reader is gone, is no
+                    // longer routed.
+                    if tx.send(env.body).await.is_err() || ended {
+                        ws.lock().unwrap().remove(&env.re);
+                    }
                 }
             }
             p.lock().unwrap().clear();
@@ -186,7 +199,7 @@ impl Conn {
         &self,
         session: String,
         after: i64,
-    ) -> Result<(u64, mpsc::UnboundedReceiver<Response>), String> {
+    ) -> Result<(u64, mpsc::Receiver<Response>), String> {
         self.start_watch(Request::Watch {
             session,
             after,
@@ -199,22 +212,30 @@ impl Conn {
     pub async fn watch_sessions(
         &self,
         after: i64,
-    ) -> Result<(u64, mpsc::UnboundedReceiver<Response>), String> {
+    ) -> Result<(u64, mpsc::Receiver<Response>), String> {
         self.start_watch(Request::WatchSessions { after }).await
     }
 
-    async fn start_watch(
-        &self,
-        req: Request,
-    ) -> Result<(u64, mpsc::UnboundedReceiver<Response>), String> {
+    async fn start_watch(&self, req: Request) -> Result<(u64, mpsc::Receiver<Response>), String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(WATCH_QUEUE);
         self.watches.lock().unwrap().insert(id, tx);
         if let Err(e) = self.send(id, req).await {
             self.watches.lock().unwrap().remove(&id);
             return Err(e.to_string());
         }
         Ok((id, rx))
+    }
+
+    /// Watches still routed on this connection.
+    pub fn watch_routes(&self) -> usize {
+        self.watches.lock().unwrap().len()
+    }
+
+    /// Stop routing a watch's messages here (it ended, or its reader is
+    /// gone); its receiver closes.
+    pub fn forget_watch(&self, id: u64) {
+        self.watches.lock().unwrap().remove(&id);
     }
 
     /// End a watch: the daemon stops it, and its receiver closes here at

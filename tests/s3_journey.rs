@@ -67,16 +67,38 @@ fn switch_away_from_a_long_reply_keep_a_draft_and_come_back() {
     let mut pty = Pty::spawn(home.command(), 40, 120);
     pty.wait_for("connected", T);
 
-    // Session A: a long reply, held after its first frames.
-    pty.type_text("long reply #words=200 #delay=1\r");
-    pty.wait_for("streaming...", T);
+    // Session A: a long reply. The barrier is armed before it is sent, so
+    // no frame passes unless the test steps it: frames are let through one
+    // at a time until reply text is committed and shown, and the next one
+    // is held.
+    let reached = gate_dir.join("frame.reached");
     std::fs::write(gate_dir.join("frame.hold"), b"").unwrap();
-    wait_file(&gate_dir.join("frame.reached"));
+    pty.type_text("long reply #words=200 #delay=1\r");
+    wait_file(&reached);
+    let mut steps = 0;
+    while !home
+        .events()
+        .iter()
+        .any(|e| e["kind"] == "stream.frame" && e["data"].to_string().contains("word1"))
+    {
+        steps += 1;
+        assert!(steps <= 50, "no reply text within 50 frames");
+        std::fs::remove_file(&reached).unwrap();
+        std::fs::write(gate_dir.join("frame.release"), b"").unwrap();
+        wait_file(&reached);
+    }
+    // The committed text is on screen, the reply still running.
+    pty.wait_for_fn(T, |s| s.contains("word1") && s.contains("streaming..."));
+    assert!(home.kinds().iter().all(|k| k != "attempt.settled"));
 
-    // Ctrl+P, Ctrl+N: session B, empty.
+    // Ctrl+P, Ctrl+N: session B, empty. The Workspace row for A says it
+    // runs and is shown once its summary arrived.
     pty.type_text("\x10");
-    let ws = pty.wait_for_fn(T, |s| s.contains("Workspace · 1 session"));
-    let a_row = row(&ws, "long reply").unwrap_or_else(|| panic!("{ws}"));
+    let ws = pty.wait_for_fn(T, |s| {
+        s.contains("Workspace · 1 session")
+            && row(s, "long reply").is_some_and(|r| r.starts_with(">·") && r.contains("running"))
+    });
+    let a_row = row(&ws, "long reply").unwrap();
     assert!(a_row.starts_with(">·"), "A runs and is shown: {a_row:?}");
     pty.type_text("\x0e");
     let s = pty.wait_for_fn(T, |s| {
@@ -101,13 +123,17 @@ fn switch_away_from_a_long_reply_keep_a_draft_and_come_back() {
 
     // Ctrl+P: A is marked unread, B (shown) has a draft.
     pty.type_text("\x10");
+    // B has no prompt yet: its row is named by the draft.
+    let b_title = "(draft) please summarise the";
     let ws = pty.wait_for_fn(T, |s| {
         s.contains("Workspace · 2 sessions")
             && row(s, "long reply").is_some_and(|r| r.contains("unread"))
+            && row(s, b_title).is_some()
     });
     let a_row = row(&ws, "long reply").unwrap();
     assert!(a_row.starts_with('*'), "{a_row:?}");
-    let b_row = row(&ws, "(no prompt yet)").unwrap_or_else(|| panic!("{ws}"));
+    assert!(!a_row.contains("running"), "{a_row:?}");
+    let b_row = row(&ws, b_title).unwrap();
     assert!(b_row.contains("draft"), "{b_row:?}");
     assert!(b_row.starts_with(" ·"), "B is the shown session: {b_row:?}");
     assert!(ws.contains("1 unread"), "{ws}");
@@ -118,8 +144,14 @@ fn switch_away_from_a_long_reply_keep_a_draft_and_come_back() {
     pty.type_text("\r");
     pty.wait_for("▸ selected session", T);
     pty.type_text("\r");
-    let s = pty.wait_for_fn(T, |s| s.contains("word200.") && !s.contains("Workspace"));
-    assert!(!s.contains("streaming..."), "{s}");
+    // The settled conversation: the last word and no running marker (the
+    // last frame and the settlement arrive as separate events).
+    let s = pty.wait_for_fn(T, |s| {
+        s.contains("word200.")
+            && !s.contains("Workspace")
+            && !s.contains("streaming...")
+            && s.contains(" prompt ─")
+    });
     assert_eq!(composer_line(&s), "", "A has no draft:\n{s}");
     // Reading it records it as seen.
     home.wait_for_kind("session.seen", 1, T);
@@ -127,16 +159,19 @@ fn switch_away_from_a_long_reply_keep_a_draft_and_come_back() {
     // Back in the Workspace: A is read; B still has its draft.
     pty.type_text("\x10");
     let ws = pty.wait_for_fn(T, |s| {
-        s.contains("Workspace · 2 sessions") && !s.contains("unread")
+        s.contains("Workspace · 2 sessions")
+            && !s.contains("unread")
+            && row(s, "long reply").is_some_and(|r| r.contains("done"))
+            && row(s, b_title).is_some()
     });
-    let b_row = row(&ws, "(no prompt yet)").unwrap_or_else(|| panic!("{ws}"));
+    let b_row = row(&ws, b_title).unwrap();
     assert!(b_row.contains("draft"), "{b_row:?}");
-    let a_row = row(&ws, "long reply").unwrap();
-    assert!(a_row.contains("done"), "{a_row:?}");
 
     // Open B: the draft is intact; finish and send it.
     pty.type_text("\x1b[B");
-    pty.wait_for_fn(T, |s| s.contains("title: (no prompt yet)"));
+    pty.wait_for_fn(T, |s| {
+        s.contains("title: (no prompt yet)") && s.contains("draft: please summarise the")
+    });
     pty.type_text("\r\r");
     let s = pty.wait_for_fn(T, |s| !s.contains("Workspace") && s.contains(" prompt ─"));
     assert_eq!(composer_line(&s), half, "{s}");
@@ -144,21 +179,55 @@ fn switch_away_from_a_long_reply_keep_a_draft_and_come_back() {
     pty.wait_for("you: please summarise the plan #words=3", T);
     pty.wait_for("word3.", T);
     home.wait_for_kind("attempt.settled", 2, T);
-    // B's own answer is seen as it is read; nothing else waits.
     let s = pty.wait_for_fn(T, |s| !s.contains("unread"));
     assert!(!s.contains("long reply"), "B shows only its own turn:\n{s}");
-    let admitted: Vec<String> = home
-        .events()
-        .into_iter()
+    let events = home.events();
+    let admitted: Vec<(String, String)> = events
+        .iter()
         .filter(|e| e["kind"] == "turn.admitted")
-        .map(|e| e["data"]["text"].as_str().unwrap().to_string())
+        .map(|e| {
+            (
+                e["session"].as_str().unwrap().to_string(),
+                e["data"]["text"].as_str().unwrap().to_string(),
+            )
+        })
         .collect();
+    let texts: Vec<&str> = admitted.iter().map(|a| a.1.as_str()).collect();
     assert_eq!(
-        admitted,
+        texts,
         vec![
-            "long reply #words=200 #delay=1".to_string(),
-            "please summarise the plan #words=3".to_string()
+            "long reply #words=200 #delay=1",
+            "please summarise the plan #words=3"
         ]
     );
+    let (a_id, b_id) = (&admitted[0].0, &admitted[1].0);
+    assert_ne!(a_id, b_id, "two sessions");
+    let settled_b = events
+        .iter()
+        .filter(|e| e["kind"] == "attempt.settled" && e["session"] == b_id.as_str())
+        .map(|e| e["seq"].as_i64().unwrap())
+        .max()
+        .unwrap();
+    // B's own answer is recorded as seen as it is read (the conversation
+    // never counts its own session, so the screen cannot show this): its
+    // persisted marker reaches B's settlement.
+    let deadline = Instant::now() + T;
+    loop {
+        let through = home
+            .events()
+            .iter()
+            .filter(|e| e["kind"] == "session.seen" && e["session"] == b_id.as_str())
+            .filter_map(|e| e["data"]["through"].as_i64())
+            .max()
+            .unwrap_or(0);
+        if through >= settled_b {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "B seen through {through}, settled at {settled_b}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(pty.quit().success());
 }

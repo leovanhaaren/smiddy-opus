@@ -281,10 +281,12 @@ fn draft_scroll_filter_and_inspector_survive_switch_round_trips() {
     app.key(key(KeyCode::Enter));
     assert_eq!(app.workspace.filter, "be");
 
-    // B: new here, its history loads; its own draft and Inspector state.
+    // B: new here, its history loads; its own draft, filter and Inspector
+    // state.
     open(&mut app, &log, B);
     assert_eq!(app.session.as_deref(), Some(B));
     assert!(app.inspector.is_none(), "B has its own (no) Inspector");
+    assert_eq!(app.workspace.filter, "", "B has its own (no) filter");
     assert_eq!(app.composer.text, "", "B has its own draft");
     assert!(app.shelved.is_empty());
     assert!(app.anchor.is_none(), "B follows its end");
@@ -298,24 +300,32 @@ fn draft_scroll_filter_and_inspector_survive_switch_round_trips() {
     serve(&mut app, &log, a);
     assert!(app.inspector.as_ref().unwrap().follow);
 
-    // Back to A: everything as left.
+    // Back to A: everything as left. Opening shows the conversation (its
+    // Inspector is kept behind it); Ctrl+O shows the Inspector as left.
     for round in 0..3 {
         open(&mut app, &log, A);
+        assert!(app.inspector.is_none(), "round {round}: conversation first");
         assert_eq!(app.composer.text, "alpha draft", "round {round}");
         assert_eq!(app.composer.cursor, "alpha".len());
         assert_eq!(app.shelved, vec!["shelve me".to_string()]);
         assert_eq!(app.anchor, Some(anchor));
+        assert_eq!(app.workspace.filter, "be", "A's filter is back");
+        let a = app.key(ctrl('o'));
+        serve(&mut app, &log, a);
         let ins = app.inspector.as_ref().expect("A's Inspector is back");
         assert_eq!(ins.cursor, a_cursor);
         assert_eq!(ins.rows(), a_rows, "expansions kept");
         assert_eq!(ins.follow, a_follow);
         assert_eq!(screen(&app), a_screen);
-        assert_eq!(app.workspace.filter, "be");
 
         open(&mut app, &log, B);
+        assert!(app.inspector.is_none());
         assert_eq!(app.composer.text, "beta draft");
         assert_eq!(app.composer.cursor, 0);
         assert!(app.anchor.is_none());
+        assert_eq!(app.workspace.filter, "", "B's own filter");
+        let a = app.key(ctrl('o'));
+        serve(&mut app, &log, a);
         assert!(app.inspector.as_ref().unwrap().follow);
     }
     // Leaving B's Inspector, the conversation still has its draft.
@@ -456,6 +466,9 @@ fn streaming_never_moves_a_historical_inspector_selection() {
         app.apply(&e);
     }
     open(&mut app, &log, A);
+    assert!(app.inspector.is_none(), "the conversation is shown first");
+    let a = app.key(ctrl('o'));
+    serve(&mut app, &log, a);
     let ins = app.inspector.as_ref().unwrap();
     assert_eq!(ins.cursor, picked, "the selection stayed");
     assert!(!ins.follow);

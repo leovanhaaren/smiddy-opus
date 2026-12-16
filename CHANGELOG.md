@@ -9,12 +9,12 @@ You can now try:
 - Press Ctrl+N to start a second session, and Ctrl+P to see every session in the Workspace: a stable list with each session's state, `/` to filter, arrows to move, Enter to show a session alongside and Enter again to open it.
   On terminals narrower than 100 columns the list and the selected session take turns.
 - Start a long reply in one session, switch to another and type half a prompt, switch back and forth: each session keeps its draft, scroll position and Inspector state while the replies keep streaming.
-- Leave a reply to finish unseen: it shows as unread (`*`) in the Workspace and counted in the conversation's status line, and stops being unread once you open it. A failed or interrupted reply shows as needing you (`!`) and stays so after you read it, until a new reply settles. Seen marks survive a daemon restart.
+- Leave a reply to finish unseen: it shows as unread (`*`) in the Workspace, the session is counted in the conversation's status line, and it stops being unread once the answer is on screen in its conversation. A failed or interrupted reply shows as needing you (`!`) and stays so after you read it, and while a new reply runs or is cancelled, until a new reply settles. Seen marks survive a daemon restart.
 - Press Enter while a reply still runs: it is refused and your draft stays. Ctrl+C with a draft shelves it (Up on an empty prompt brings it back); without a draft it cancels the running reply. Esc never cancels.
 - Run `bench/capacity.sh` to measure key echo and switch latency against dormant sessions and active streams.
 
 The protocol is now version 4; a daemon from S2 refuses an S3 client with a message to stop it first, and the reverse.
-The event log gains a `seen` table and `session.seen` events; an older log opens unchanged, with its existing answers counted as seen.
+The event log gains a `seen` table and `session.seen` events. A log written by S1 or S2 (schema version 3) gains the table on first open, with its existing answers counted as seen; other schema versions are still refused.
 Quitting warns about unsent text in any session, not only the one shown.
 
 ### S2 - Inspect a live reply

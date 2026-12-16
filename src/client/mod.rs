@@ -33,7 +33,7 @@ const RECHECK: Duration = Duration::from_millis(500);
 enum Msg {
     Key(KeyEvent),
     Paste(String),
-    Resize,
+    Resize(u16, u16),
     InputClosed,
     Connected(Arc<Conn>, String),
     /// Connecting or opening the session failed. `unreachable`: nothing
@@ -59,12 +59,12 @@ enum Msg {
     SessionsChanged(Arc<Conn>, i64, Vec<crate::protocol::SessionSummary>),
     /// The sessions watch of this connection ended.
     SessionsEnded(Arc<Conn>),
-    /// Load the session list again on the current connection.
-    ReloadSessions,
+    /// Load a page of the session list again on the current connection.
+    ReloadSessions(Option<i64>),
     /// A new session was opened for this client.
     NewSession(Result<Response, String>),
     /// A seen marker could not be recorded.
-    SeenFailed(String, i64),
+    SeenFailed(Arc<Conn>, String, i64),
     Submitted {
         command_id: String,
         result: Result<Response, RequestError>,
@@ -152,7 +152,7 @@ fn spawn_input(tx: mpsc::UnboundedSender<Msg>) {
         let msg = match crossterm::event::read() {
             Ok(TermEvent::Key(k)) => Msg::Key(k),
             Ok(TermEvent::Paste(s)) => Msg::Paste(s),
-            Ok(TermEvent::Resize(..)) => Msg::Resize,
+            Ok(TermEvent::Resize(w, h)) => Msg::Resize(w, h),
             Ok(_) => continue,
             Err(_) => {
                 let _ = tx.send(Msg::InputClosed);
@@ -239,16 +239,19 @@ fn spawn_watch(
     tx: mpsc::UnboundedSender<Msg>,
 ) {
     tokio::spawn(async move {
-        let mut rx = match conn.watch(session, after).await {
+        let (id, mut rx) = match conn.watch(session, after).await {
             Ok((id, rx)) => {
                 let _ = tx.send(Msg::WatchId(gen, conn.clone(), id));
-                rx
+                (id, rx)
             }
             Err(e) => {
                 let _ = tx.send(Msg::WatchEnded(gen, e));
                 return;
             }
         };
+        // Retire the routing entry when this watch ends (not only when the
+        // connection closes).
+        let _retire = Retire(conn.clone(), id);
         // Read the watch until it ends. The connection reader forwards every
         // message, a stop notice included, before it closes the channel, so
         // nothing queued is lost to a closing connection.
@@ -272,6 +275,15 @@ fn spawn_watch(
     });
 }
 
+/// Stops routing a watch's messages when dropped, however its task ends.
+struct Retire(Arc<Conn>, u64);
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        self.0.forget_watch(self.1);
+    }
+}
+
 /// Ask for a page of session summaries after creation order `after`.
 fn spawn_sessions(conn: Arc<Conn>, after: Option<i64>, tx: mpsc::UnboundedSender<Msg>) {
     tokio::spawn(async move {
@@ -284,22 +296,24 @@ fn spawn_sessions(conn: Arc<Conn>, after: Option<i64>, tx: mpsc::UnboundedSender
     });
 }
 
-/// Follow session summaries after `after` for the Workspace. Its end needs
-/// nothing: the session watch on the same connection notices a lost
-/// connection and reconnecting starts a new one.
+/// Follow session summaries after `after` for the Workspace. When it ends,
+/// its routing entry is retired and the list reloads (see
+/// `Msg::SessionsEnded`); aborting it with its connection does the same.
 fn spawn_sessions_watch(
     conn: Arc<Conn>,
     after: i64,
     tx: mpsc::UnboundedSender<Msg>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
-        let mut rx = match conn.watch_sessions(after).await {
-            Ok((_, rx)) => rx,
+        let (id, mut rx) = match conn.watch_sessions(after).await {
+            Ok(w) => w,
             Err(_) => {
                 let _ = tx.send(Msg::SessionsEnded(conn));
                 return;
             }
         };
+        // Retires the routing entry however this task ends (also aborted).
+        let _retire = Retire(conn.clone(), id);
         while let Some(r) = rx.recv().await {
             match r {
                 Response::Sessions {
@@ -323,12 +337,20 @@ fn spawn_sessions_watch(
     .abort_handle()
 }
 
-/// Ask for the session list again after a pause (a refused list or an
-/// ended sessions watch).
-fn reload_sessions_later(tx: mpsc::UnboundedSender<Msg>) {
+/// Whether a delayed reload of the page after `after` is still wanted: a
+/// later page always (the watch only reports changes, never the sessions
+/// the failed page missed), the first page only while no watch runs (it
+/// restarts the watch).
+fn reload_wanted(after: Option<i64>, watching: bool) -> bool {
+    after.is_some() || !watching
+}
+
+/// Ask for a page of the session list again after a pause (a refused page
+/// or an ended sessions watch, which reloads from the first page).
+fn reload_sessions_later(tx: mpsc::UnboundedSender<Msg>, after: Option<i64>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let _ = tx.send(Msg::ReloadSessions);
+        let _ = tx.send(Msg::ReloadSessions(after));
     });
 }
 
@@ -341,7 +363,7 @@ fn spawn_seen(conn: Arc<Conn>, session: String, through: i64, tx: mpsc::Unbounde
             })
             .await;
         if !matches!(r, Ok(Response::Ok)) {
-            let _ = tx.send(Msg::SeenFailed(session, through));
+            let _ = tx.send(Msg::SeenFailed(conn, session, through));
         }
     });
 }
@@ -668,7 +690,11 @@ impl Client {
             );
             return;
         }
-        app.switch_to(session);
+        if inspect {
+            app.switch_to_inspect(session);
+        } else {
+            app.switch_to(session);
+        }
         self.attach_shown(app);
         let mut action = if inspect {
             app.inspect_after_switch()
@@ -707,8 +733,7 @@ impl Client {
             return;
         }
         if let Some(loss) = self.would_lose(app) {
-            app.confirming_quit = true;
-            app.notify(format!("{loss} Ctrl+Q again quits."), NoticeKind::Sticky);
+            app.confirm_quit(format!("{loss} Ctrl+Q again quits."));
         } else if self.busy_with_commands(app) {
             self.quit = Quit::Finishing;
             app.notify("Sending before detaching...", NoticeKind::Sticky);
@@ -724,6 +749,10 @@ async fn run_loop(
     app: &mut App,
 ) -> Result<Exit, String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+    // The size first: keys before the first draw act on the real layout.
+    if let Ok(size) = term.size() {
+        app.resize(size.width, size.height);
+    }
     spawn_input(tx.clone());
     spawn_connect(paths.clone(), None, tx.clone(), Duration::ZERO, true);
 
@@ -759,8 +788,7 @@ async fn run_loop(
                 Err(_) => {
                     quit_deadline = None;
                     cl.quit = Quit::No;
-                    app.confirming_quit = true;
-                    app.notify("No answer yet. Ctrl+Q again quits now.", NoticeKind::Sticky);
+                    app.confirm_quit("No answer yet. Ctrl+Q again quits now.");
                     term.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
                     continue;
                 }
@@ -931,8 +959,7 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     if app.confirming_quit {
                         cl.quit = Quit::Now;
                     } else {
-                        app.confirming_quit = true;
-                        app.notify("Still sending. Ctrl+Q again quits now.", NoticeKind::Sticky);
+                        app.confirm_quit("Still sending. Ctrl+Q again quits now.");
                     }
                 }
                 return;
@@ -959,8 +986,18 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                     cl.pump(app);
                 }
                 Action::Cancel => {
-                    if let Some(s) = app.session.clone() {
-                        cl.track(app, "cancel", Request::Cancel { session: Some(s) });
+                    // Name the reply on screen: if it already ended and a
+                    // newer one started, the daemon cancels nothing.
+                    if let Some((s, turn, attempt)) = app.cancel_target() {
+                        cl.track(
+                            app,
+                            "cancel",
+                            Request::Cancel {
+                                session: Some(s),
+                                turn,
+                                attempt,
+                            },
+                        );
                     }
                 }
                 Action::Retry(turn) => {
@@ -995,12 +1032,11 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
         Msg::Paste(_) if cl.quit == Quit::Finishing => {}
         Msg::Paste(s) => {
             if app.confirming_quit {
-                app.confirming_quit = false;
-                app.clear_sticky();
+                app.answer_quit();
             }
             app.paste(&s)
         }
-        Msg::Resize => {}
+        Msg::Resize(w, h) => app.resize(w, h),
         // The terminal is gone: nobody can confirm, so finish what is on its
         // way and leave.
         Msg::InputClosed => {
@@ -1213,8 +1249,11 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                         format!("The session list could not be loaded: {message}"),
                         NoticeKind::Transient,
                     );
-                    reload_sessions_later(cl.tx.clone());
+                    // The page that failed is asked for again, whether or
+                    // not the sessions watch is running.
+                    reload_sessions_later(cl.tx.clone(), after);
                 }
+                // Lost with the connection: reconnecting loads again.
                 _ => {}
             }
         }
@@ -1226,12 +1265,16 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
         Msg::SessionsEnded(c) => {
             if cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
                 cl.sessions_watch = None;
-                reload_sessions_later(cl.tx.clone());
+                reload_sessions_later(cl.tx.clone(), None);
             }
         }
-        Msg::ReloadSessions => {
-            if let (Some(c), None) = (cl.conn.clone(), &cl.sessions_watch) {
-                spawn_sessions(c, None, cl.tx.clone());
+        // A first page also restarts the sessions watch; a later page only
+        // fills in what the failed one missed.
+        Msg::ReloadSessions(after) => {
+            if let Some(c) = cl.conn.clone() {
+                if reload_wanted(after, cl.sessions_watch.is_some()) {
+                    spawn_sessions(c, after, cl.tx.clone());
+                }
             }
         }
         Msg::NewSession(result) => {
@@ -1253,7 +1296,13 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 Ok(_) => {}
             }
         }
-        Msg::SeenFailed(session, through) => app.seen_failed(&session, through),
+        // A failure on a connection since replaced says nothing about the
+        // current one, which asked again after reconnecting.
+        Msg::SeenFailed(c, session, through) => {
+            if cl.conn.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &c)) {
+                app.seen_failed(&session, through);
+            }
+        }
         Msg::WatchEnded(_, reason) => {
             cl.conn = None;
             if cl.stop_seen {
@@ -1367,5 +1416,18 @@ fn handle(msg: Msg, app: &mut App, cl: &mut Client) {
                 Ok(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reload_wanted;
+
+    #[test]
+    fn a_failed_later_page_is_asked_again_while_the_watch_runs() {
+        assert!(reload_wanted(Some(40), true));
+        assert!(reload_wanted(Some(40), false));
+        assert!(reload_wanted(None, false));
+        assert!(!reload_wanted(None, true), "the running watch covers it");
     }
 }

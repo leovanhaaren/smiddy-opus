@@ -249,6 +249,7 @@ pub enum Outcome {
     Cancel,
 }
 
+#[derive(Clone)]
 pub struct TurnHead {
     pub turn: i64,
     pub prompt: String,

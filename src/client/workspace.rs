@@ -52,16 +52,64 @@ pub struct Workspace {
     /// The selected session, by id.
     pub selected: Option<String>,
     pub pane: Pane,
-    /// First list row drawn at the last draw.
-    top: std::cell::Cell<usize>,
+    /// The selected row's distance from the top of the list area at the
+    /// last draw: kept when rows above it come or go.
+    offset: std::cell::Cell<usize>,
+    /// List rows that fit, and whether both panes fit, for the terminal
+    /// size (set by `resize` before keys are handled, and by each draw).
     height: std::cell::Cell<usize>,
-    /// Whether the last draw had room for both panes.
     wide: std::cell::Cell<bool>,
+    /// Drafts in this client, by session: their first line, so rows can
+    /// show and filter them.
+    pub drafts: std::collections::HashMap<String, String>,
     /// The sessions list finished loading at least once.
     pub loaded: bool,
 }
 
 impl Workspace {
+    /// First list row to draw with the selection at row `at` of `len`
+    /// visible rows in a list `h` rows high. The selected row keeps its
+    /// place on screen when rows above it come or go (`offset` holds it);
+    /// keys that move the selection update `offset` as they scroll.
+    fn top_for(&self, at: usize, len: usize, h: usize) -> usize {
+        let h1 = h.max(1);
+        let offset = self.offset.get().min(h1 - 1).min(at);
+        let top = at.saturating_sub(offset).min(len.saturating_sub(h1));
+        self.offset.set(at - top);
+        top
+    }
+
+    /// Move the selection to `index` of the visible rows, scrolling only as
+    /// far as needed to keep it on screen.
+    fn move_to(&mut self, index: usize) {
+        let Some(from) = self.selection_index() else {
+            return;
+        };
+        let len = self.visible().len();
+        if len == 0 {
+            return;
+        }
+        let to = index.min(len - 1);
+        let h1 = self.height.get().max(1);
+        let top = from.saturating_sub(self.offset.get().min(from));
+        let top = if to < top {
+            to
+        } else if to >= top + h1 {
+            to + 1 - h1
+        } else {
+            top
+        };
+        self.offset.set(to - top);
+        self.select(to);
+    }
+
+    /// The terminal's size, so keys act the same before and after a draw.
+    pub fn resize(&self, width: u16, height: u16) {
+        self.wide.set(width >= TWO_PANES_MIN);
+        // Header, filter line and footer take three rows.
+        self.height.set((height as usize).saturating_sub(3).max(1));
+    }
+
     /// Add or update summaries read at `high_water`.
     pub fn update(&mut self, high_water: i64, list: Vec<SessionSummary>) {
         for s in list {
@@ -74,8 +122,8 @@ impl Workspace {
             self.sessions.insert(s.order, (high_water, s));
         }
         // An update can hide the selected session behind the filter: the
-        // highlight, the detail pane and the keys then agree on the first
-        // visible one.
+        // highlight, the detail pane and the keys then agree on one visible
+        // session. With nothing selected yet, `open` picks the current one.
         if self.selected.is_some() {
             self.selection_index();
         }
@@ -118,11 +166,13 @@ impl Workspace {
             .values()
             .map(|(_, s)| s)
             .filter(|s| {
+                let draft = self.drafts.get(&s.session);
                 needle.is_empty()
                     || [&s.title, &s.last_prompt, &s.session]
                         .iter()
                         .any(|t| t.to_lowercase().contains(&needle))
-                    || row_words(s).contains(&needle)
+                    || draft.is_some_and(|d| d.to_lowercase().contains(&needle))
+                    || row_words(s, draft.is_some()).contains(&needle)
             })
             .collect()
     }
@@ -185,6 +235,7 @@ impl Workspace {
                 self.filter.push(c);
             }
         }
+        self.selection_index();
         true
     }
 
@@ -196,6 +247,7 @@ impl Workspace {
                 KeyCode::Char('n') => Outcome::New,
                 KeyCode::Char('u') if self.editing => {
                     self.filter.clear();
+                    self.selection_index();
                     Outcome::None
                 }
                 _ => Outcome::None,
@@ -260,38 +312,36 @@ impl Workspace {
             }
             (_, KeyCode::Up) if self.pane == Pane::List || !narrow => {
                 if let Some(i) = self.selection_index() {
-                    self.select(i.saturating_sub(1));
+                    self.move_to(i.saturating_sub(1));
                 }
                 Outcome::None
             }
             (_, KeyCode::Down) if self.pane == Pane::List || !narrow => {
                 if let Some(i) = self.selection_index() {
-                    self.select(i + 1);
+                    self.move_to(i + 1);
                 }
                 Outcome::None
             }
             (Pane::List, KeyCode::PageUp) => {
                 if let Some(i) = self.selection_index() {
                     let step = self.height.get().saturating_sub(1).max(1);
-                    self.select(i.saturating_sub(step));
+                    self.move_to(i.saturating_sub(step));
                 }
                 Outcome::None
             }
             (Pane::List, KeyCode::PageDown) => {
                 if let Some(i) = self.selection_index() {
                     let step = self.height.get().saturating_sub(1).max(1);
-                    let last = self.visible().len().saturating_sub(1);
-                    self.select((i + step).min(last));
+                    self.move_to(i + step);
                 }
                 Outcome::None
             }
             (Pane::List, KeyCode::Home) => {
-                self.select(0);
+                self.move_to(0);
                 Outcome::None
             }
             (Pane::List, KeyCode::End) => {
-                let last = self.visible().len().saturating_sub(1);
-                self.select(last);
+                self.move_to(usize::MAX);
                 Outcome::None
             }
             _ => Outcome::None,
@@ -300,16 +350,13 @@ impl Workspace {
 
     /// Draw over `area`. `current` is the session the conversation shows;
     /// `status` goes in the footer.
-    /// Draw over `area`. `current` is the session the conversation shows,
-    /// `drafts` the sessions with unsent text in this client; `status` goes
-    /// in the footer, before the key hints when `urgent`.
-    #[allow(clippy::too_many_arguments)]
+    /// Draw over `area`. `current` is the session the conversation shows;
+    /// `status` goes in the footer, before the key hints when `urgent`.
     pub fn draw(
         &self,
         f: &mut Frame,
         area: Rect,
         current: Option<&str>,
-        drafts: &std::collections::HashSet<&str>,
         status: &str,
         urgent: bool,
     ) {
@@ -370,26 +417,36 @@ impl Workspace {
             (None, Some(body))
         };
         if let Some(a) = list_area {
-            self.draw_list(f, a, current, drafts);
+            self.draw_list(f, a, current);
         }
         if let Some(a) = detail_area {
-            self.draw_detail(f, a, current, drafts);
+            self.draw_detail(f, a, current);
         }
 
-        let hints = match (self.editing, self.pane) {
-            (true, _) => "type to filter · Enter keep · Esc clear",
-            (false, Pane::List) => "↑↓ move · Enter select · / filter · Ctrl+N new · Esc back",
-            (false, Pane::Detail) => "Enter open · ← list · Ctrl+N new · Esc list",
+        // Long and short forms; the short one when the status needs room.
+        let (long, short) = match (self.editing, self.pane) {
+            (true, _) => (
+                "type to filter · Enter keep · Esc clear",
+                "Enter keep · Esc clear",
+            ),
+            (false, Pane::List) => (
+                "↑↓ move · Enter select · / filter · Ctrl+O inspect · Ctrl+N new · Esc back",
+                "Enter select · / filter · Ctrl+O · Ctrl+N · Esc",
+            ),
+            (false, Pane::Detail) => (
+                "Enter open · Ctrl+O inspect · ← list · Ctrl+N new · Esc list",
+                "Enter open · Ctrl+O · Esc list",
+            ),
         };
         let width = footer.width as usize;
         // An urgent status (a quit warning, a lost daemon) is never the part
-        // cut off: the hints give way to it.
-        let fits = if urgent {
-            status.width() + hints.width() + 2 <= width
-        } else {
-            hints.width() + 2 <= width
-        };
-        let hints = if fits { hints } else { "" };
+        // cut off: the hints give way to it. Otherwise the status keeps at
+        // least 24 columns.
+        let need = if urgent { status.width() } else { 24 };
+        let hints = [long, short, ""]
+            .into_iter()
+            .find(|h| h.width() + 2 + need.min(width) <= width || h.is_empty())
+            .unwrap_or("");
         let room = width.saturating_sub(hints.width() + 2);
         let status = truncate(status, room);
         let pad = width.saturating_sub(status.width() + hints.width());
@@ -403,13 +460,7 @@ impl Workspace {
         );
     }
 
-    fn draw_list(
-        &self,
-        f: &mut Frame,
-        area: Rect,
-        current: Option<&str>,
-        drafts: &std::collections::HashSet<&str>,
-    ) {
+    fn draw_list(&self, f: &mut Frame, area: Rect, current: Option<&str>) {
         let focused = self.pane == Pane::List;
         let block = Block::default().borders(Borders::RIGHT);
         let inner = if self.wide.get() {
@@ -446,14 +497,7 @@ impl Workspace {
             .as_deref()
             .and_then(|s| visible.iter().position(|v| v.session == s))
             .unwrap_or(0);
-        // Scroll only as far as needed to keep the selection on screen.
-        let mut top = self.top.get().min(visible.len().saturating_sub(1));
-        if at < top {
-            top = at;
-        } else if h > 0 && at >= top + h {
-            top = at + 1 - h;
-        }
-        self.top.set(top);
+        let top = self.top_for(at, visible.len(), h);
         let width = inner.width as usize;
         let lines: Vec<Line> = visible
             .iter()
@@ -462,7 +506,8 @@ impl Workspace {
             .take(h)
             .map(|(i, s)| {
                 let here = Some(s.session.as_str()) == current;
-                let row = row_text(s, here, drafts.contains(s.session.as_str()), width);
+                let draft = self.drafts.get(&s.session).map(String::as_str);
+                let row = row_text(s, here, draft, width);
                 let mut style = Style::default();
                 if i == at {
                     style = if focused {
@@ -480,19 +525,27 @@ impl Workspace {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn draw_detail(
-        &self,
-        f: &mut Frame,
-        area: Rect,
-        current: Option<&str>,
-        drafts: &std::collections::HashSet<&str>,
-    ) {
+    fn draw_detail(&self, f: &mut Frame, area: Rect, current: Option<&str>) {
         let Some(s) = self.selected.as_deref().and_then(|id| {
             self.visible()
                 .into_iter()
                 .find(|v| v.session == id)
                 .cloned()
         }) else {
+            // Nothing selected (an empty or filtered-out list): say so rather
+            // than leave a blank pane Enter could act behind.
+            let inner = Rect {
+                x: area.x + 1,
+                width: area.width.saturating_sub(1),
+                ..area
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "No session selected.",
+                    Style::default().add_modifier(Modifier::DIM),
+                )),
+                inner,
+            );
             return;
         };
         let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -504,6 +557,7 @@ impl Workspace {
             "selected session"
         };
         lines.push(Line::styled(head, dim));
+        let draft = self.drafts.get(&s.session);
         lines.push(Line::from(vec![
             Span::styled("title: ", bold),
             Span::raw(escape_inline(&title_of(&s))),
@@ -515,7 +569,7 @@ impl Workspace {
         if Some(s.session.as_str()) == current {
             state.push("open in the conversation".into());
         }
-        if drafts.contains(s.session.as_str()) {
+        if draft.is_some() {
             state.push("unsent draft".into());
         }
         lines.push(Line::from(vec![
@@ -544,6 +598,13 @@ impl Workspace {
                 Span::raw(escape_inline(&s.last_prompt)),
             ]));
         }
+        if let Some(d) = draft {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("draft: ", bold),
+                Span::raw(escape_inline(d)),
+            ]));
+        }
         if !s.last_reply.is_empty() {
             lines.push(Line::raw(""));
             lines.push(Line::from(vec![
@@ -569,8 +630,10 @@ impl Workspace {
     }
 }
 
-/// The attention and state words of a row, as shown.
-fn row_words(s: &SessionSummary) -> String {
+/// The attention and state words of a row, as shown: attention first, and
+/// the latest turn's state beside it when it is running (a session can
+/// hold an unread answer while a newer turn runs).
+fn row_words(s: &SessionSummary, draft: bool) -> String {
     let mut w = Vec::new();
     if s.needs_you.is_some() {
         w.push("needs you");
@@ -578,8 +641,11 @@ fn row_words(s: &SessionSummary) -> String {
     if s.unread() {
         w.push("unread");
     }
-    if w.is_empty() {
+    if w.is_empty() || s.running() {
         w.push(status_word(s));
+    }
+    if draft {
+        w.push("draft");
     }
     w.join(" · ")
 }
@@ -595,6 +661,17 @@ fn status_word(s: &SessionSummary) -> &'static str {
     }
 }
 
+/// A session without a prompt yet is named by its draft, if any.
+fn title_or_draft(s: &SessionSummary, draft: Option<&str>) -> String {
+    match draft {
+        Some(d) if s.title.trim().is_empty() => {
+            let d = d.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("(draft) {d}")
+        }
+        _ => title_of(s),
+    }
+}
+
 fn title_of(s: &SessionSummary) -> String {
     let t = s.title.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.is_empty() {
@@ -606,7 +683,7 @@ fn title_of(s: &SessionSummary) -> String {
 
 /// One list row: a text marker (`!` needs you, `*` unread, `>` running),
 /// the title and the state words, cut to `width`.
-fn row_text(s: &SessionSummary, here: bool, draft: bool, width: usize) -> String {
+fn row_text(s: &SessionSummary, here: bool, draft: Option<&str>, width: usize) -> String {
     let mark = if s.needs_you.is_some() {
         '!'
     } else if s.unread() {
@@ -617,10 +694,9 @@ fn row_text(s: &SessionSummary, here: bool, draft: bool, width: usize) -> String
         ' '
     };
     let here = if here { '·' } else { ' ' };
-    let draft = if draft { " · draft" } else { "" };
-    let words = format!(" {}{draft} · {}t", row_words(s), s.turns);
+    let words = format!(" {} · {}t", row_words(s, draft.is_some()), s.turns);
     let title_room = width.saturating_sub(3 + words.width()).max(8);
-    let title = truncate(&escape_inline(&title_of(s)), title_room);
+    let title = truncate(&escape_inline(&title_or_draft(s, draft)), title_room);
     let pad = title_room.saturating_sub(title.width());
     truncate(
         &format!("{mark}{here} {title}{}{words}", " ".repeat(pad)),
@@ -689,15 +765,15 @@ mod tests {
     fn rows_say_their_state_in_text() {
         let mut s = summary(1, "s-a", "t\u{1b}[31mitle", "failed");
         s.needs_you = Some("the reply failed".into());
-        let row = row_text(&s, true, true, 60);
+        let row = row_text(&s, true, Some("d"), 60);
         assert!(row.starts_with("!·"), "{row}");
         assert!(row.contains("needs you") && row.contains("draft"), "{row}");
         assert!(!row.contains('\u{1b}'), "{row}");
         s.needs_you = None;
         s.answer_seq = 5;
-        assert!(row_text(&s, false, false, 60).starts_with("* "));
-        assert!(row_text(&s, false, false, 60).width() <= 60);
+        assert!(row_text(&s, false, None, 60).starts_with("* "));
+        assert!(row_text(&s, false, None, 60).width() <= 60);
         // Very narrow: still within the width.
-        assert!(row_text(&s, false, false, 4).width() <= 4);
+        assert!(row_text(&s, false, None, 4).width() <= 4);
     }
 }
