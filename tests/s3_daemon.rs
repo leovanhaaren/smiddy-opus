@@ -499,3 +499,30 @@ fn an_interruption_needs_you_after_a_restart_until_a_reply_settles() {
     run_turn(&mut c, "i3", &s, "fine #words=1");
     assert!(summary_of(&mut c, &s).needs_you.is_none());
 }
+
+#[test]
+fn an_unread_answer_and_an_interruption_are_both_reported_after_a_restart() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let (s, _) = new_session(&mut c);
+    // An answer nobody has seen, then a reply cut off by the daemon going.
+    let end = run_turn(&mut c, "u1", &s, "first #words=2");
+    let answer = end["seq"].as_i64().unwrap();
+    start_hanging(&mut c, "u2", &s);
+    drop(c);
+    drop(d);
+    let _d = home.start_daemon();
+    let mut c = Client::connect(&home);
+    let sum = summary_of(&mut c, &s);
+    assert!(sum.unread(), "{sum:?}");
+    assert!(sum.needs_you.is_some(), "{sum:?}");
+    assert_eq!(sum.answer_seq, answer);
+    // Reading the answer leaves only needs-you.
+    let r = c.call(json!({"type": "seen", "session": s, "through": answer}));
+    assert_eq!(r["type"], "ok", "{r}");
+    let sum = summary_of(&mut c, &s);
+    assert!(!sum.unread(), "{sum:?}");
+    assert!(sum.needs_you.is_some(), "{sum:?}");
+}
