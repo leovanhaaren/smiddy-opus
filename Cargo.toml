@@ -33,6 +33,8 @@ path = "bench/batching.rs"
 [[example]]
 name = "capacity_bench"
 path = "bench/capacity.rs"
+# Its unit tests are hermetic and fast; run them with `cargo test`.
+test = true
 
 [profile.release]
 lto = "thin"

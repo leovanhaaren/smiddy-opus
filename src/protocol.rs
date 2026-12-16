@@ -13,7 +13,9 @@ use crate::store::Event;
 /// 3: `snapshot` and `trace` requests and watch filters (Inspector).
 /// 4: `sessions`, `watch_sessions`, `seen` and `unwatch` requests, `open`
 /// of a new session (Workspace and attention).
-pub const PROTOCOL: u32 = 4;
+/// 5: `cancel` of a named `turn` and `attempt`. A daemon speaking 4 would
+/// ignore the names and cancel session-wide, so the two refuse each other.
+pub const PROTOCOL: u32 = 5;
 /// Upper bound for one message; larger values are paged by later stories.
 pub const MAX_LINE: u64 = 4 << 20;
 

@@ -226,6 +226,70 @@ fn a_sessions_watch_from_zero_pages_its_scan() {
     assert!(messages >= 3, "{messages} messages for {n} sessions");
 }
 
+#[test]
+fn a_sessions_watch_round_ends_with_a_final_page_when_only_frames_follow() {
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let gate = gate_dir(&home);
+    let hooks = format!("gate={}", gate.display());
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", &hooks)]);
+    let mut c = Client::connect(&home);
+    let (s, _) = new_session(&mut c);
+    for _ in 0..260 {
+        new_session(&mut c);
+    }
+    // One frame commits, the next is held: the log ends in a frame and
+    // stays as it is until the guard releases the stream.
+    std::fs::write(gate.join("frame.hold"), b"").unwrap();
+    let _open = FrameGate(gate.clone());
+    let r = c.submit("p1", &s, "hold #hang");
+    assert_eq!(r["type"], "admitted", "{r}");
+    let reached = gate.join("frame.reached");
+    wait_file(&reached);
+    std::fs::remove_file(&reached).unwrap();
+    std::fs::write(gate.join("frame.release"), b"").unwrap();
+    wait_file(&reached);
+    let events = home.events();
+    let through = events.last().unwrap()["seq"].as_i64().unwrap();
+    let lifecycle: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] != "stream.frame")
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert!(events.last().unwrap()["kind"] == "stream.frame");
+    // Exactly one scan page of lifecycle events after the cursor.
+    let after = lifecycle[lifecycle.len() - 1 - smiddy::store::CHANGES_PAGE as usize];
+
+    let idle = gate.join("sessions_idle.reached");
+    let _ = std::fs::remove_file(&idle);
+    let mut w = Raw::connect(&home);
+    w.send(7, json!({"type": "watch_sessions", "after": after}));
+    wait_file(&idle);
+    // Everything the round sent is queued before this answer.
+    let mut pages = Vec::new();
+    w.send(8, json!({"type": "status"}));
+    w.until_with(8, &mut pages);
+    let pages: Vec<&Value> = pages.iter().filter(|p| p["re"] == 7).collect();
+    assert!(!pages.is_empty());
+    for p in &pages {
+        assert_eq!(p["type"], "sessions", "{p}");
+        assert!(p["high_water"].as_i64().unwrap() <= through, "{p}");
+    }
+    let last = pages.last().unwrap();
+    assert_eq!(last["more"], false, "a page promised another: {last}");
+    assert_eq!(last["high_water"], through, "{last}");
+}
+
+/// Opens the stepped `frame` barrier for good however the test ends.
+struct FrameGate(PathBuf);
+
+impl Drop for FrameGate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("frame.hold"));
+        let _ = std::fs::write(self.0.join("frame.release"), b"");
+    }
+}
+
 fn replay_default(home: &Home) -> String {
     let scratch = home.path.join("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -274,18 +338,63 @@ fn default_replay_follows_the_latest_turn_not_new_or_read_sessions() {
     assert_eq!(c.open(), d);
 }
 
+/// Releases a held barrier however the test ends.
+struct Release(PathBuf);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, b"");
+    }
+}
+
 #[test]
 fn a_new_session_answers_with_the_high_water_of_its_creation() {
     let home = Home::new();
-    let _d = home.start_daemon();
+    let gate = gate_dir(&home);
+    let hooks = format!("gate={}", gate.display());
+    let _d = home.start_daemon_env(&[("SMIDDY_TEST_HOOKS", &hooks)]);
     let mut c = Client::connect(&home);
-    let (s, h) = new_session(&mut c);
-    let created = home
-        .events()
-        .into_iter()
-        .find(|e| e["kind"] == "session.created" && e["session"] == s)
+    let (other, _) = new_session(&mut c);
+
+    // The creation commits, then waits before its answer while another
+    // write commits after it.
+    std::fs::write(gate.join("open_committed.hold"), b"").unwrap();
+    let release = Release(gate.join("open_committed.release"));
+    let mut w = Raw::connect(&home);
+    w.send(9, json!({"type": "open", "new": true}));
+    wait_file(&gate.join("open_committed.reached"));
+    let r = c.call(json!({"type": "seen", "session": other, "through": i64::MAX}));
+    assert_eq!(r["type"], "ok", "{r}");
+    drop(release);
+    let r = w.until(9);
+    assert_eq!(r["type"], "session", "{r}");
+
+    let events = home.events();
+    let created = events
+        .iter()
+        .find(|e| e["kind"] == "session.created" && e["session"] == r["session"])
         .expect("a session.created event");
-    assert!(h >= created["seq"].as_i64().unwrap(), "{h} {created}");
+    let later = events
+        .iter()
+        .find(|e| e["kind"] == "session.seen" && e["session"] == json!(other))
+        .expect("the later write");
+    assert!(later["seq"].as_i64() > created["seq"].as_i64());
+    assert_eq!(r["high_water"], created["seq"], "{r} {created}");
+}
+
+#[test]
+fn a_protocol_4_hello_is_refused() {
+    let home = Home::new();
+    let _d = home.start_daemon();
+    let mut c = Client::try_connect(&home).unwrap();
+    let r = c.call(json!({"type": "hello", "protocol": 4, "build": "round-1"}));
+    assert_eq!(r["code"], "incompatible", "{r}");
+    assert!(
+        r["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("protocol 5") && m.contains("sent 4")),
+        "{r}"
+    );
 }
 
 #[test]
@@ -335,8 +444,14 @@ fn cancel_of_a_named_attempt_never_cancels_a_newer_one() {
     let r = c2.call(json!({"type": "cancel", "session": s, "turn": 2, "attempt": 2}));
     assert_eq!(r["type"], "cancelled", "{r}");
     // Half a name is refused.
-    let r = c2.call(json!({"type": "cancel", "session": s, "turn": 2}));
-    assert_eq!(r["code"], "invalid", "{r}");
+    for half in [json!({"turn": 2}), json!({"attempt": 2})] {
+        let mut body = json!({"type": "cancel", "session": s});
+        body.as_object_mut()
+            .unwrap()
+            .extend(half.as_object().unwrap().clone());
+        let r = c2.call(body);
+        assert_eq!(r["code"], "invalid", "{half}: {r}");
+    }
 }
 
 #[test]

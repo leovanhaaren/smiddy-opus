@@ -333,6 +333,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
          -- without them ignore them, so the layout version stays.
          CREATE INDEX IF NOT EXISTS answers_session_seq ON answers(session, seq);
          CREATE INDEX IF NOT EXISTS admissions_session_seq ON admissions(session, seq);
+         CREATE INDEX IF NOT EXISTS admissions_seq ON admissions(seq);
          CREATE INDEX IF NOT EXISTS events_session_kind_seq ON events(session, kind, seq);",
     )?;
     // Added to the first release layout without changing its version, since
@@ -1051,9 +1052,10 @@ pub const CHANGES_PAGE: i64 = 256;
 
 /// One page of a sessions watch scan: summaries of the sessions with
 /// lifecycle or attention events among the first `limit` such events in
-/// (`after`, `through`], read at `high_water`, and the seq the scan
-/// covered (`through` once nothing is left). A session can appear in more
-/// than one page of a scan.
+/// (`after`, `through`], and the seq the scan covered (`through` once
+/// nothing is left). A session can appear in more than one page of a scan.
+/// `high_water` is `through` or less, so it is a safe resume cursor; the
+/// summaries may be fresher than it, never older.
 pub struct ChangedPage {
     pub high_water: i64,
     pub sessions: Vec<SessionSummary>,
@@ -1066,8 +1068,9 @@ fn changed_sessions_in(
     through: i64,
     limit: i64,
 ) -> rusqlite::Result<ChangedPage> {
-    let high_water: i64 =
-        c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let high_water: i64 = c
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+        .map(|h: i64| h.min(through))?;
     let mut stmt = c.prepare_cached(
         "SELECT seq, session FROM events
          WHERE seq > ?1 AND seq <= ?2 AND kind <> 'stream.frame' ORDER BY seq LIMIT ?3",
@@ -1106,16 +1109,14 @@ fn changed_sessions_in(
     })
 }
 
+const LATEST_ADMISSION: &str = "SELECT seq, session FROM admissions ORDER BY seq DESC LIMIT 1";
+
 /// The session with the latest activity: the newest turn admission
 /// (retries included) or, with `or_created`, the newest session creation,
 /// whichever came last. Reading (`session.seen`) is not activity.
 pub fn most_recent_session(c: &Connection, or_created: bool) -> rusqlite::Result<Option<String>> {
     let admitted: Option<(i64, String)> = c
-        .query_row(
-            "SELECT seq, session FROM admissions ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row(LATEST_ADMISSION, [], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let created: Option<(i64, String)> = c
         .query_row(
@@ -2183,6 +2184,33 @@ mod attention_tests {
         assert_eq!(page.covered, through);
         let ids: Vec<&str> = page.sessions.iter().map(|s| s.session.as_str()).collect();
         assert_eq!(ids, ["s-a"]);
+    }
+
+    #[test]
+    fn the_latest_admission_is_read_through_a_seq_index() {
+        let c = conn();
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATEST_ADMISSION}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("; ");
+        assert!(plan.contains("admissions_seq"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn a_changed_page_never_reads_past_its_scan_boundary() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        let through = turn(&mut c, "s-a", 1, "q", "running");
+        // Committed after the round's boundary was frozen.
+        session(&mut c, "s-b");
+        turn(&mut c, "s-b", 1, "q", "running");
+        let page = changed_sessions_in(&c, 0, through, CHANGES_PAGE).unwrap();
+        assert_eq!((page.high_water, page.covered), (through, through));
     }
 
     #[test]

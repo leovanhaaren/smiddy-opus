@@ -110,6 +110,8 @@ A per-chunk page holds 510 chunks, since a 512-row page also carries `turn.admit
   - **Switch:** from writing the key sequence until the Workspace is gone and the target shows: Q's prompt with nothing streaming, or S1's padded streaming reply without Q.
     Only the first switch to Q loads its history from the daemon; later switches reuse the client's parked session state.
   - **Streams:** each block reads every stream session's newly committed events over the protocol (`events` after a cursor) and counts `stream.frame` events that advance the reply text; keep-alive frames do not count.
+    In this sweep the gap between frames was measured between the bench's checks.
+    The bench now measures it on the frames' own commit timestamps (`ts`), within a window bounded by the log's high water at its start and end, including the stretch from the last frame to the end; the table below predates that change.
   - **Memory and disk:** daemon and client RSS per block; database and WAL sizes while the streams still run (before cancel), and after cancel and stop. An absent WAL counts as 0 B; an absent database is an error.
   Times come from the vt100 parse of the client output, polled every 250 us; the parse is not physical paint. A result first seen after its deadline counts as a timeout.
 - **Gates (provisional), per point over all its runs:** key echo p95 <= 32 ms, switch p95 <= 100 ms, no lost keys, no timeouts, every switch back lands on S1, every stream commits reply text during the measured window with no gap over 5 s, all A streams still run at its end, and teardown succeeds.

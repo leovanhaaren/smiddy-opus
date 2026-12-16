@@ -1263,6 +1263,9 @@ pub async fn open(d: &Arc<Daemon>, session: Option<String>, new: bool, create: b
             Ok((Ok((id, seq)), vec![ev]))
         })
         .await;
+    // Test barrier `open_committed`: other writes can commit here, after
+    // this one and before its answer.
+    crate::hooks::hooks().barrier("open_committed").await;
     open_response(result)
 }
 

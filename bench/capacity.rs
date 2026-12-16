@@ -402,48 +402,111 @@ fn populate(home: &Home, d: usize, a: usize) -> Setup {
 }
 
 /// Committed reply-text progress of one stream session in the measured
-/// window.
+/// window, timed by the events' own `ts` (wall-clock ms at commit, on the
+/// same machine as the bench), never by when a check read them.
 struct Progress {
     session: String,
     cursor: i64,
     frames: u64,
-    last_frame: Instant,
-    longest_gap: Duration,
+    /// `ts` of the last reply-text frame, or the window's start.
+    last_ms: i64,
+    longest_gap_ms: i64,
 }
 
-/// Reply-text frames in a page of events, and the page's last seq.
-/// Keep-alive comments are committed as `stream.frame` too; only frames that
-/// advance the reply text are progress.
-fn text_frames(events: &[Value]) -> (u64, Option<i64>) {
-    let mut n = 0;
-    let mut last = None;
-    for e in events {
-        last = e["seq"].as_i64().max(last);
-        let d = &e["data"];
-        if e["kind"] == "stream.frame" && d["text_end"].as_i64() > d["text_start"].as_i64() {
-            n += 1;
+impl Progress {
+    fn new(session: String, start_hw: i64, start_ms: i64) -> Progress {
+        Progress {
+            session,
+            cursor: start_hw,
+            frames: 0,
+            last_ms: start_ms,
+            longest_gap_ms: 0,
         }
     }
-    (n, last)
+
+    /// Count the reply-text frames of a page of this session's events, up
+    /// to seq `bound`. Returns whether the page reached past `bound` (or
+    /// ended the session's committed events).
+    fn observe(&mut self, events: &[Value], bound: i64) -> bool {
+        for e in events {
+            let Some(seq) = e["seq"].as_i64() else {
+                continue;
+            };
+            if seq > bound {
+                return true;
+            }
+            self.cursor = self.cursor.max(seq);
+            if is_text_frame(e) {
+                let ts = e["ts"].as_i64().unwrap_or(self.last_ms);
+                self.longest_gap_ms = self.longest_gap_ms.max(ts - self.last_ms);
+                self.last_ms = self.last_ms.max(ts);
+                self.frames += 1;
+            }
+        }
+        self.cursor >= bound
+    }
+
+    /// Close the window at `end_ms`: the stretch after the last frame counts.
+    fn finish(&mut self, end_ms: i64) {
+        self.longest_gap_ms = self.longest_gap_ms.max(end_ms - self.last_ms);
+    }
+
+    fn problem(&self, name: &str) -> Option<String> {
+        if self.frames == 0 {
+            Some(format!("stream {name} committed no frame while measured"))
+        } else if self.longest_gap_ms > STALL_LIMIT.as_millis() as i64 {
+            Some(format!(
+                "stream {name} committed no frame for {} ms",
+                self.longest_gap_ms
+            ))
+        } else {
+            None
+        }
+    }
 }
 
-/// Read each stream's events committed since its cursor (one bounded page
-/// per session; a full page continues at the next check) and count its
-/// reply-text frames.
-fn check_progress(ctl: &mut Client, streams: &mut [Progress]) -> Result<(), String> {
+/// Keep-alive comments are committed as `stream.frame` too; only frames that
+/// advance the reply text are progress.
+fn is_text_frame(e: &Value) -> bool {
+    let d = &e["data"];
+    e["kind"] == "stream.frame" && d["text_end"].as_i64() > d["text_start"].as_i64()
+}
+
+/// Pages read per stream in one check.
+const PROGRESS_PAGES: usize = 64;
+
+/// Read each stream's events committed since its cursor, up to seq
+/// `bound`, and count its reply-text frames. During the window a check
+/// reads one page per stream (a full page continues at the next check);
+/// with `drain` it reads up to `bound`, at most `PROGRESS_PAGES` pages.
+/// The client's capture of the exchange is dropped after each page.
+fn check_progress(
+    ctl: &mut Client,
+    streams: &mut [Progress],
+    bound: i64,
+    drain: bool,
+) -> Result<(), String> {
     for p in streams.iter_mut() {
-        let r = ctl
-            .call(json!({"type": "events", "session": p.session, "after": p.cursor, "limit": 512}));
-        let events = r["events"]
-            .as_array()
-            .ok_or_else(|| format!("events: {r}"))?;
-        let (new, last) = text_frames(events);
-        p.cursor = last.unwrap_or(p.cursor).max(p.cursor);
-        let now = Instant::now();
-        p.longest_gap = p.longest_gap.max(now - p.last_frame);
-        if new > 0 {
-            p.frames += new;
-            p.last_frame = now;
+        for page in 0.. {
+            if p.cursor >= bound {
+                break;
+            }
+            if page == PROGRESS_PAGES {
+                return Err(format!("{}: events not read through {bound}", p.session));
+            }
+            let r = ctl.call(
+                json!({"type": "events", "session": p.session, "after": p.cursor, "limit": 512}),
+            );
+            ctl.received.clear();
+            ctl.sent.clear();
+            let events = r["events"]
+                .as_array()
+                .ok_or_else(|| format!("events: {r}"))?;
+            // An empty page: nothing of this session is committed past its
+            // cursor, up to the bound.
+            if p.observe(events, bound) || events.is_empty() || !drain {
+                break;
+            }
         }
     }
     Ok(())
@@ -463,7 +526,7 @@ struct Run {
     /// Teardown failures; the samples stay valid and are kept.
     cleanup_errors: Vec<String>,
     /// Per stream session S1..SA: frames committed while measured, and the
-    /// longest stretch between checks without a new one.
+    /// longest stretch of commit time without a new one.
     stream_frames: Vec<u64>,
     stream_longest_gap_ms: Vec<f64>,
     stream_problems: Vec<String>,
@@ -671,18 +734,15 @@ fn measure(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize, run: &mut Ru
     let daemon_pid = home.answering_pid().expect("daemon running");
     let client_pid = pty.child.id() as i32;
     let letters: Vec<char> = ('a'..='z').collect();
+    // The window is bounded by the log's high water at its start and end;
+    // frame gaps are measured on the events' commit timestamps.
     let (_, start_hw) = status(&mut ctl).unwrap_or_else(|e| panic!("{e}"));
+    let start_ms = smiddy::ids::now_ms();
     let started = Instant::now();
     let mut progress: Vec<Progress> = setup
         .stream_sessions
         .iter()
-        .map(|s| Progress {
-            session: s.clone(),
-            cursor: start_hw,
-            frames: 0,
-            last_frame: started,
-            longest_gap: Duration::ZERO,
-        })
+        .map(|s| Progress::new(s.clone(), start_hw, start_ms))
         .collect();
     let duration = Duration::from_secs(o.duration_secs);
     let max_blocks = o.samples.div_ceil(BLOCK_KEYS);
@@ -742,7 +802,7 @@ fn measure(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize, run: &mut Ru
                 break;
             }
         }
-        if let Err(e) = check_progress(&mut ctl, &mut progress) {
+        if let Err(e) = check_progress(&mut ctl, &mut progress, i64::MAX, false) {
             run.errors.push(e);
             break;
         }
@@ -770,35 +830,27 @@ fn measure(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize, run: &mut Ru
     }
     run.measured_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    // While the streams still run: their progress, their count, the disk.
-    match check_progress(&mut ctl, &mut progress) {
-        Ok(()) => {
-            for (i, p) in progress.iter().enumerate() {
-                if p.frames == 0 {
-                    run.stream_problems.push(format!(
-                        "stream S{} committed no frame while measured",
-                        i + 1
-                    ));
-                } else if p.longest_gap > STALL_LIMIT {
-                    run.stream_problems.push(format!(
-                        "stream S{} committed no frame for {} ms",
-                        i + 1,
-                        p.longest_gap.as_millis()
-                    ));
+    // While the streams still run: their count, their progress through the
+    // window's end, the disk.
+    match status(&mut ctl) {
+        Ok((n, end_hw)) => {
+            let end_ms = smiddy::ids::now_ms();
+            run.streams_running_at_end = Some(n);
+            match check_progress(&mut ctl, &mut progress, end_hw, true) {
+                Ok(()) => {
+                    for (i, p) in progress.iter_mut().enumerate() {
+                        p.finish(end_ms);
+                        run.stream_problems
+                            .extend(p.problem(&format!("S{}", i + 1)));
+                    }
                 }
+                Err(e) => run.errors.push(e),
             }
         }
         Err(e) => run.errors.push(e),
     }
     run.stream_frames = progress.iter().map(|p| p.frames).collect();
-    run.stream_longest_gap_ms = progress
-        .iter()
-        .map(|p| p.longest_gap.as_secs_f64() * 1000.0)
-        .collect();
-    match status(&mut ctl) {
-        Ok((n, _)) => run.streams_running_at_end = Some(n),
-        Err(e) => run.errors.push(e),
-    }
+    run.stream_longest_gap_ms = progress.iter().map(|p| p.longest_gap_ms as f64).collect();
     match db_bytes(&home) {
         Ok(v) => run.db_live = v,
         Err(e) => run.errors.push(format!("disk while streaming: {e}")),
@@ -902,7 +954,7 @@ fn main() {
             "echo": format!("{BLOCK_KEYS} letters per block, {} ms pause after each echo, composer cleared with Ctrl+U between blocks", KEY_GAP.as_millis()),
             "switch": "Ctrl+P, Up or Down, Enter, Enter as one write; until Q's prompt (nothing streaming) or S1's padded streaming reply shows outside the Workspace; then, untimed, the Workspace must highlight S1 as the open session",
             "warm_up": "Workspace header counts every session, selection moved to S1 and checked before timing",
-            "streams": format!("each stream must commit stream.frame events during the measured window (checked per block over the protocol), with no gap over {} s, and still run at its end", STALL_LIMIT.as_secs()),
+            "streams": format!("each stream must commit reply-text stream.frame events in the measured window (seq after the start high water through the end high water, read over the protocol), with no gap over {} s between their commit timestamps or from the window's edges, and still run at its end", STALL_LIMIT.as_secs()),
             "db_live": "database and WAL sizes sampled while the streams still run, before cancel",
             "gates": {"echo_p95_ms": ECHO_GATE_MS, "switch_p95_ms": SWITCH_GATE_MS, "lost_keys": 0},
             "note": "the research contract asks 5 min x 3 runs per point; shorter runs are a first sweep",
@@ -1095,13 +1147,144 @@ mod tests {
     #[test]
     fn only_frames_with_reply_text_count_as_progress() {
         let frame = |seq: i64, start: i64, end: i64| json!({"seq": seq, "kind": "stream.frame", "data": {"text_start": start, "text_end": end}});
+        let mut p = Progress::new("s".into(), 0, 0);
         let keep_alive = [frame(7, 40, 40), frame(9, 40, 40)];
-        assert_eq!(text_frames(&keep_alive), (0, Some(9)));
+        p.observe(&keep_alive, i64::MAX);
+        assert_eq!((p.frames, p.cursor), (0, 9));
         let text = [
             frame(10, 40, 46),
             json!({"seq": 11, "kind": "attempt.settled"}),
         ];
-        assert_eq!(text_frames(&text), (1, Some(11)));
+        p.observe(&text, i64::MAX);
+        assert_eq!((p.frames, p.cursor), (1, 11));
+    }
+
+    fn text_frame(seq: i64, ts: i64) -> Value {
+        json!({"seq": seq, "ts": ts, "kind": "stream.frame", "data": {"text_start": seq, "text_end": seq + 1}})
+    }
+
+    #[test]
+    fn a_stall_between_commits_fails_however_the_checks_fall() {
+        // Frames committed 0.1 s and 5.4 s into the window; checks that
+        // read them 0.8 s and 5.6 s in would see only 4.8 s between reads.
+        let mut p = Progress::new("s".into(), 10, 1_000);
+        assert!(!p.observe(&[text_frame(11, 1_100)], i64::MAX));
+        assert!(!p.observe(&[text_frame(12, 6_400)], i64::MAX));
+        p.finish(6_600);
+        assert_eq!(p.longest_gap_ms, 5_300);
+        let why = p.problem("S1").expect("a stall fails");
+        assert!(why.contains("5300 ms"), "{why}");
+
+        let mut steady = Progress::new("s".into(), 10, 1_000);
+        let frames: Vec<Value> = (0..60)
+            .map(|i| text_frame(11 + i, 1_000 + i * 100))
+            .collect();
+        steady.observe(&frames, i64::MAX);
+        steady.finish(7_000);
+        assert_eq!(steady.problem("S1"), None);
+    }
+
+    #[test]
+    fn the_window_ends_at_its_high_water_and_its_end_time_counts() {
+        let mut p = Progress::new("s".into(), 10, 0);
+        // Frames past the end high water are outside the window.
+        assert!(p.observe(&[text_frame(11, 100), text_frame(13, 200)], 12));
+        assert_eq!((p.frames, p.cursor), (1, 11));
+        // A stream that stops committing stalls until the window's end.
+        p.finish(5_200);
+        assert!(p.problem("S1").is_some());
+        let none = Progress::new("s".into(), 10, 0);
+        assert!(none.problem("S2").unwrap().contains("no frame"));
+    }
+
+    /// A private socket directory under /tmp, removed on drop.
+    struct PeerDir(std::path::PathBuf);
+
+    impl Drop for PeerDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A fake daemon on one connection: answers `hello`, and `events` with
+    /// at most 3 of `events` after the cursor. Ends when the client hangs up
+    /// or after `MAX` requests.
+    fn fake_peer(events: Vec<Value>) -> (PeerDir, std::thread::JoinHandle<usize>) {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        const MAX: usize = 1_000;
+        let dir = PeerDir(
+            std::path::Path::new("/tmp").join(
+                format!("smiddy-s3-{}", smiddy::ids::new_id("p"))
+                    .chars()
+                    .take(40)
+                    .collect::<String>(),
+            ),
+        );
+        std::fs::create_dir(&dir.0).unwrap();
+        std::fs::create_dir(dir.0.join("run")).unwrap();
+        std::fs::set_permissions(dir.0.join("run"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(dir.0.join("run/smiddy.sock")).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut served = 0;
+            for _ in 0..MAX {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let r: Value = serde_json::from_str(&line).unwrap();
+                let body = match r["type"].as_str() {
+                    Some("hello") => {
+                        json!({"type": "hello", "protocol": smiddy::protocol::PROTOCOL, "build": "t", "pid": 0})
+                    }
+                    _ => {
+                        served += 1;
+                        let after = r["after"].as_i64().unwrap();
+                        let page: Vec<&Value> = events
+                            .iter()
+                            .filter(|e| e["seq"].as_i64().unwrap() > after)
+                            .take(3)
+                            .collect();
+                        json!({"type": "events", "events": page, "high_water": 0})
+                    }
+                };
+                let mut msg = body;
+                msg["re"] = r["id"].clone();
+                let mut bytes = msg.to_string().into_bytes();
+                bytes.push(b'\n');
+                if out.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+            served
+        });
+        (dir, peer)
+    }
+
+    #[test]
+    fn progress_checks_drain_to_the_bound_and_keep_no_capture() {
+        let events: Vec<Value> = (11..=30).map(|s| text_frame(s, s * 100)).collect();
+        let (dir, peer) = fake_peer(events);
+        let mut ctl = Client::connect_path(&dir.0);
+        let mut p = [Progress::new("s".into(), 10, 1_000)];
+        // During the window: one page per check.
+        check_progress(&mut ctl, &mut p, i64::MAX, false).unwrap();
+        assert_eq!((p[0].frames, p[0].cursor), (3, 13));
+        assert!(ctl.received.is_empty() && ctl.sent.is_empty());
+        // At its end: every page up to the end high water, none past it.
+        check_progress(&mut ctl, &mut p, 25, true).unwrap();
+        assert_eq!((p[0].frames, p[0].cursor), (15, 25));
+        assert!(ctl.received.is_empty() && ctl.sent.is_empty());
+        drop(ctl);
+        assert_eq!(peer.join().unwrap(), 5, "requests served");
     }
 
     #[test]

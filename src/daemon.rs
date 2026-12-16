@@ -854,6 +854,9 @@ impl SessionsWatcher {
                 Ok(h) => h,
                 Err(e) => return self.read_failed(e).await,
             };
+            // A `more: true` page promises a later one in this round, even
+            // when the rest of the round changes no session.
+            let mut promised = false;
             while cursor < through {
                 let page = match d.store.changed_sessions(cursor, through).await {
                     Ok(p) => p,
@@ -875,12 +878,13 @@ impl SessionsWatcher {
                         if !self.send(body).await {
                             return;
                         }
+                        promised = true;
                         size = 0;
                     }
                     size += n;
                     out.push(s);
                 }
-                if !out.is_empty() {
+                if !out.is_empty() || (promised && !more) {
                     let body = Response::Sessions {
                         high_water: page.high_water,
                         sessions: out,
@@ -889,6 +893,7 @@ impl SessionsWatcher {
                     if !self.send(body).await {
                         return;
                     }
+                    promised = more;
                 }
                 cursor = page.covered;
             }

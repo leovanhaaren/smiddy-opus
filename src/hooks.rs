@@ -29,7 +29,8 @@
 //!   stream frame; the `.release` file is removed again, so the next frame
 //!   holds too), `snapshot_before` (a request for earlier turns) and
 //!   `snapshot_before_<n>` (the nth such request since the daemon started,
-//!   so a test can release them in a chosen order).
+//!   so a test can release them in a chosen order), `open_committed` (an
+//!   `open` committed its transaction and has not answered yet).
 //!   Marks, which only create `DIR/<name>.reached`:
 //!   `queue_full` (a watch found its connection's queue full) and
 //!   `watch_idle` (a watch scanned everything committed and waits) and
