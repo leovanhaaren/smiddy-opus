@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### S3 - Switch while typing
+
+You can now try:
+
+- Press Ctrl+N to start a second session, and Ctrl+P to see every session in the Workspace: a stable list with each session's state, `/` to filter, arrows to move, Enter to show a session alongside and Enter again to open it.
+  On terminals narrower than 100 columns the list and the selected session take turns.
+- Start a long reply in one session, switch to another and type half a prompt, switch back and forth: each session keeps its draft, scroll position and Inspector state while the replies keep streaming.
+- Leave a reply to finish unseen: it shows as unread (`*`) in the Workspace, the session is counted in the conversation's status line, and it stops being unread once the answer is on screen in its conversation. A failed or interrupted reply shows as needing you (`!`) and stays so after you read it, and while a new reply runs or is cancelled, until a new reply settles. Seen marks survive a daemon restart.
+- Press Enter while a reply still runs: it is refused and your draft stays. Ctrl+C with a draft shelves it (Up on an empty prompt brings it back); without a draft it cancels the running reply. Esc never cancels.
+- Run `bench/capacity.sh` to measure key echo and switch latency against dormant sessions and active streams.
+
+The protocol is now version 5; a daemon from S2 or from an earlier S3 build (protocol 4, whose `cancel` ignores a named turn and attempt) refuses an S3 client with a message to stop it first, and the reverse.
+The default session changed: `smiddy` without an id opens the session with the newest admitted turn or the newest created session, whichever came last; `smiddy replay` replays the newest admitted turn, retries included. Reading a session (its seen mark) redirects neither.
+The event log gains a `seen` table and `session.seen` events. A log written by S1 or S2 (schema version 3) gains the table on first open, with its existing answers counted as seen; other schema versions are still refused.
+Quitting warns about unsent text in any session, not only the one shown.
+
 ### S2 - Inspect a live reply
 
 You can now try:

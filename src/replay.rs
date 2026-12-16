@@ -113,13 +113,11 @@ fn record_in(
     let q = |e: rusqlite::Error| Refusal::Error(format!("cannot read the event log: {e}"));
     let session: String = match session {
         Some(s) => s.to_string(),
-        None => c
-            .query_row(
-                "SELECT id FROM sessions ORDER BY last_seq DESC, created_ms DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|_| Refusal::Error("no session recorded".into()))?,
+        // The session of the latest admitted turn or retry: creating or
+        // reading a session does not redirect the default.
+        None => crate::store::most_recent_session(c, false)
+            .map_err(q)?
+            .ok_or_else(|| Refusal::Error("no session recorded".into()))?,
     };
     let turn: i64 = match turn {
         Some(t) => t,

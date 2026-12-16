@@ -576,6 +576,8 @@ fn ctrl_c_in_the_inspector_cancels_and_paste_never_edits_the_hidden_draft() {
     let mut app = app_with(&events);
     app.composer.set("draft".into());
     press(&mut app, ctrl('o'), &events);
+    // The Inspector frame shows the running reply Ctrl+C cancels.
+    screen(&app, 100, 20);
     assert_eq!(app.key(ctrl('c')), Action::Cancel);
     app.paste("pasted");
     assert_eq!(app.composer.text, "draft");

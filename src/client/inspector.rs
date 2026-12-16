@@ -249,6 +249,7 @@ pub enum Outcome {
     Cancel,
 }
 
+#[derive(Clone)]
 pub struct TurnHead {
     pub turn: i64,
     pub prompt: String,
@@ -314,6 +315,16 @@ impl Inspector {
         };
         ins.expanded.insert(Key::Turn(turn));
         ins
+    }
+
+    /// Requests in flight belong to a connection or watch this Inspector
+    /// was parked away from; ask them again when it is shown next.
+    pub fn forget_pending(&mut self) {
+        for node in self.turns.values_mut() {
+            if matches!(node.load, Load::Fetching(_)) {
+                node.load = Load::Failed;
+            }
+        }
     }
 
     pub fn set_heads(&mut self, heads: Vec<TurnHead>) {

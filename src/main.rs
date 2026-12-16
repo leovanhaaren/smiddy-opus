@@ -95,7 +95,11 @@ fn control(what: Control) -> Result<i32, String> {
             }
         };
         if what == Control::Cancel {
-            return match ask(Request::Cancel { session: None }).await? {
+            return match ask(Request::Cancel {
+                session: None,
+                turn: None,
+                attempt: None,
+            }).await? {
                 Response::Cancelled { cancelled } => {
                     for r in &cancelled {
                         println!(

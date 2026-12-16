@@ -60,7 +60,7 @@ fn client_starts_detached_daemon_and_keeps_early_keys() {
     // Versioned hello names protocol and build.
     let mut c = Client::try_connect(&home).unwrap();
     let hello = c.hello().unwrap();
-    assert_eq!(hello["protocol"], 3);
+    assert_eq!(hello["protocol"], 5);
     assert_eq!(hello["build"], smiddy::ids::BUILD);
     assert_eq!(hello["pid"], daemon);
 
@@ -78,8 +78,9 @@ fn hello_must_come_first_and_match_protocol() {
     let r = c.call(serde_json::json!({"type": "status"}));
     assert_eq!(r["code"], "hello_required");
 
-    // Both a newer and an older (protocol 1, pre-release) client are refused.
-    for v in [99, 1, 2] {
+    // Both a newer and an older (protocols 1-4, pre-release) client are
+    // refused; a protocol 4 peer ignores a named cancel's turn and attempt.
+    for v in [99, 1, 2, 3, 4] {
         let mut c = Client::try_connect(&home).unwrap();
         let r = c.call(serde_json::json!({"type": "hello", "protocol": v, "build": "other"}));
         assert_eq!(r["code"], "incompatible", "{v}: {r}");

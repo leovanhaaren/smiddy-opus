@@ -364,25 +364,76 @@ fn a_refused_client_sends_nothing_and_quits_without_losing_unseen_work() {
 
 #[test]
 fn a_busy_refusal_while_detaching_stops_the_detach_and_returns_the_prompt() {
+    // The daemon refuses a prompt as busy while the client detaches. Since
+    // S3 the client refuses Enter itself when it shows a reply running, so
+    // the daemon's refusal is reached the way it still can be: a prompt
+    // queued before the client connected, sent before the client has seen
+    // the reply another client started.
+    let fixture = FixtureProvider::start().unwrap();
+    let home = Home::with_fixture(&fixture);
+    let _d = home.start_daemon();
+    let mut other = Client::connect(&home);
+    let s = other.open();
+    let r = other.submit("other", &s, "long #words=5 #hang");
+    assert_eq!(r["type"], "admitted", "{r}");
+    let mut cmd = home.command();
+    cmd.env("SMIDDY_TEST_CONNECT_DELAY_MS", "1500");
+    let mut pty = Pty::spawn(cmd, 24, 160);
+    pty.wait_for("starting smiddy daemon", T);
+    // Enter queues the prompt, Ctrl+Q starts detaching, in one write.
+    pty.type_text("second prompt\r\x11");
+    pty.wait_for("detaching stopped", T);
+    assert!(
+        pty.child.try_wait().unwrap().is_none(),
+        "exited and dropped the prompt"
+    );
+    let screen = pty.wait_for_fn(T, |s| {
+        s.rsplit(" prompt \u{2500}")
+            .next()
+            .is_some_and(|c| c.contains("second prompt"))
+    });
+    assert!(screen.contains("still running"), "{screen}");
+    // Back at an editable prompt: typing edits the returned draft.
+    pty.type_text("!");
+    pty.wait_for("second prompt!", T);
+    assert_eq!(
+        fixture.requests().len(),
+        1,
+        "the refused prompt was not sent"
+    );
+    let admitted = home
+        .kinds()
+        .iter()
+        .filter(|k| k.as_str() == "turn.admitted")
+        .count();
+    assert_eq!(admitted, 1);
+    pty.type_text("\x11");
+    pty.wait_for("Ctrl+Q again quits", T);
+    pty.type_text("\x11");
+    assert!(pty.wait_exit(T).success());
+    other.call(serde_json::json!({"type": "cancel", "session": s}));
+}
+
+#[test]
+fn enter_while_the_shown_reply_runs_keeps_the_draft_and_sends_nothing() {
+    // S3.4: the client refuses a second prompt itself while it shows the
+    // reply running; Ctrl+Q then warns about the kept draft.
     let fixture = FixtureProvider::start().unwrap();
     let home = Home::with_fixture(&fixture);
     let mut pty = Pty::spawn(home.command(), 24, 160);
     pty.wait_for("connected", T);
     pty.type_text("long #words=200 #delay=20\r");
     pty.wait_for("word2", T);
-    // Enter (refused: busy) then Ctrl+Q in one write.
     pty.type_text("second prompt\r\x11");
-    pty.wait_for("detaching stopped", T);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        pty.child.try_wait().unwrap().is_none(),
-        "exited and dropped the prompt"
-    );
+    pty.wait_for("Unsent text is not kept. Ctrl+Q again quits.", T);
     let screen = pty.contents();
     let composer = screen.rsplit(" prompt \u{2500}").next().unwrap_or("");
     assert!(composer.contains("second prompt"), "{screen}");
-    pty.type_text("\x11");
-    pty.wait_for("Ctrl+Q again quits", T);
+    assert_eq!(
+        fixture.requests().len(),
+        1,
+        "the refused prompt was not sent"
+    );
     pty.type_text("\x11");
     assert!(pty.wait_exit(T).success());
 }

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::ids::now_ms;
-use crate::protocol::{TurnSummary, WatchFilter};
+use crate::protocol::{SessionSummary, TurnSummary, WatchFilter};
 
 /// The first release layout. Versions 1 and 2 were written by pre-release
 /// builds and are refused, never migrated.
@@ -328,8 +328,30 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              usage TEXT,
              seq INTEGER NOT NULL,
              PRIMARY KEY (session, turn, attempt)
-         );",
+         );
+         -- Lookups for session summaries and the most recent session. Builds
+         -- without them ignore them, so the layout version stays.
+         CREATE INDEX IF NOT EXISTS answers_session_seq ON answers(session, seq);
+         CREATE INDEX IF NOT EXISTS admissions_session_seq ON admissions(session, seq);
+         CREATE INDEX IF NOT EXISTS admissions_seq ON admissions(seq);
+         CREATE INDEX IF NOT EXISTS events_session_kind_seq ON events(session, kind, seq);",
     )?;
+    // Added to the first release layout without changing its version, since
+    // builds without it ignore it. It projects each session's latest
+    // `session.seen` event for cheap summaries. In a log written before it
+    // existed, every answer counts as seen.
+    let had_seen: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seen')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !had_seen {
+        tx.execute_batch(
+            "CREATE TABLE seen (session TEXT PRIMARY KEY, through INTEGER NOT NULL);
+             INSERT INTO seen(session, through)
+                 SELECT session, MAX(seq) FROM answers GROUP BY session;",
+        )?;
+    }
     tx.execute(
         "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
         [SCHEMA_VERSION.to_string()],
@@ -602,6 +624,25 @@ impl Store {
         .await
     }
 
+    /// A page of session summaries after creation order `after`: the
+    /// high-water seq they are consistent with, the summaries, and whether
+    /// more follow.
+    pub async fn sessions(
+        &self,
+        after: i64,
+        budget: usize,
+    ) -> Result<(i64, Vec<SessionSummary>, bool), String> {
+        self.read(move |c| in_read_tx(c, |c| sessions_in(c, after, budget)))
+            .await
+    }
+
+    /// One page of a sessions watch scan of (`after`, `through`]; see
+    /// `changed_sessions_in`.
+    pub async fn changed_sessions(&self, after: i64, through: i64) -> Result<ChangedPage, String> {
+        self.read(move |c| in_read_tx(c, |c| changed_sessions_in(c, after, through, CHANGES_PAGE)))
+            .await
+    }
+
     pub async fn high_water(&self) -> Result<i64, String> {
         self.read(|c| c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0)))
             .await
@@ -745,6 +786,352 @@ fn snapshot_in(
         high_water,
         turns,
         more,
+    })
+}
+
+/// Run `f` in one read transaction, so all it reads is from one snapshot,
+/// ending it on every path (the connection goes back to the pool).
+fn in_read_tx<T>(
+    c: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    c.execute_batch("BEGIN")?;
+    let out = f(c);
+    let end = c.execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" });
+    let out = out?;
+    end?;
+    Ok(out)
+}
+
+/// Record that the user saw a session's answers through seq `through`:
+/// a `session.seen` event, only when it moves the marker forward. Returns
+/// the marker now in force, or `None` for an unknown session.
+pub fn mark_seen(
+    tx: &Transaction,
+    session: &str,
+    through: i64,
+) -> Result<(Option<i64>, Vec<Event>), String> {
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            [session],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Ok((None, vec![]));
+    }
+    let current: i64 = tx
+        .query_row(
+            "SELECT COALESCE((SELECT through FROM seen WHERE session = ?1), 0)",
+            [session],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    // Never past what is committed: a marker ahead of the log would hide
+    // answers that settle later.
+    let high_water: i64 = tx
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let through = through.min(high_water);
+    if through <= current {
+        return Ok((Some(current), vec![]));
+    }
+    let ev = append(
+        tx,
+        NewEvent {
+            kind: "session.seen",
+            session: session.to_string(),
+            data: serde_json::json!({ "through": through }),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO seen(session, through) VALUES (?1, ?2)
+         ON CONFLICT(session) DO UPDATE SET through = excluded.through",
+        params![session, through],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((Some(through), vec![ev]))
+}
+
+/// Bounds of the texts a session summary carries, in bytes.
+const TITLE_MAX: usize = 160;
+const PROMPT_MAX: usize = 240;
+const REPLY_MAX: usize = 480;
+const NEEDS_MAX: usize = 320;
+/// Sessions per `sessions` page.
+pub const SESSIONS_PAGE: usize = 256;
+
+/// The first `max` bytes of `s`, on a char boundary.
+fn keep_head(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut cut = max;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    s
+}
+
+/// At most `max` bytes of `text` from its start (or, with `tail`, its end),
+/// read as bytes: SQLite's text `substr` stops at an embedded NUL. The cut
+/// falls on a char boundary.
+fn excerpt_sql(column: &str, tail: bool) -> String {
+    if tail {
+        format!("substr(CAST({column} AS BLOB), -?2)")
+    } else {
+        format!("substr(CAST({column} AS BLOB), 1, ?2)")
+    }
+}
+
+/// Decode an excerpt cut by bytes: a char split at the cut is dropped.
+fn excerpt_text(mut bytes: Vec<u8>, tail: bool) -> String {
+    if tail {
+        let skip = bytes
+            .iter()
+            .take(3)
+            .take_while(|b| (0x80..0xc0).contains(*b))
+            .count();
+        bytes.drain(..skip);
+    } else if let Err(e) = std::str::from_utf8(&bytes) {
+        if e.error_len().is_none() {
+            bytes.truncate(e.valid_up_to());
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Ends of an attempt that settle whether a session needs the user. A
+/// cancel is the user's own act and leaves the state as it was.
+const ATTENTION_ENDS: [&str; 3] = ["attempt.settled", "attempt.failed", "attempt.interrupted"];
+
+/// Why a session waits for the user: its latest attempt to end other than
+/// by cancel failed or was interrupted. Only a reply that settles clears
+/// it; new turns, retries, cancels and reading do not.
+fn needs_you(c: &Connection, session: &str) -> rusqlite::Result<Option<String>> {
+    let mut latest: Option<(i64, &str)> = None;
+    for kind in ATTENTION_ENDS {
+        let seq: Option<i64> = c
+            .prepare_cached("SELECT MAX(seq) FROM events WHERE session = ?1 AND kind = ?2")?
+            .query_row(params![session, kind], |r| r.get(0))?;
+        if let Some(seq) = seq {
+            if latest.is_none_or(|(l, _)| seq > l) {
+                latest = Some((seq, kind));
+            }
+        }
+    }
+    Ok(match latest {
+        Some((seq, "attempt.failed")) => {
+            let data: String =
+                c.query_row("SELECT data FROM events WHERE seq = ?1", [seq], |r| {
+                    r.get(0)
+                })?;
+            let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+            let error = v["error"].as_str().unwrap_or("unknown error");
+            Some(format!("the reply failed: {error}"))
+        }
+        Some((_, "attempt.interrupted")) => {
+            Some("the daemon stopped before the reply finished".to_string())
+        }
+        _ => None,
+    })
+}
+
+/// The summary of one session, read inside the caller's transaction.
+fn session_summary(
+    c: &Connection,
+    order: i64,
+    session: String,
+    created_ms: i64,
+    seen_through: i64,
+) -> rusqlite::Result<SessionSummary> {
+    let latest: Option<(i64, Vec<u8>, String)> = c
+        .query_row(
+            &format!(
+                "SELECT turn, {}, status FROM turns
+                 WHERE session = ?1 ORDER BY turn DESC LIMIT 1",
+                excerpt_sql("text", false)
+            ),
+            params![session, PROMPT_MAX as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let title: Vec<u8> = c
+        .query_row(
+            &format!(
+                "SELECT {} FROM turns WHERE session = ?1 ORDER BY turn LIMIT 1",
+                excerpt_sql("text", false)
+            ),
+            params![session, TITLE_MAX as i64],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let answer: Option<(i64, i64, Vec<u8>)> = c
+        .query_row(
+            &format!(
+                "SELECT seq, turn, {} FROM answers WHERE session = ?1
+                 ORDER BY seq DESC LIMIT 1",
+                excerpt_sql("text", true)
+            ),
+            params![session, REPLY_MAX as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (answer_seq, answer_turn, last_reply) = match answer {
+        Some((seq, turn, tail)) => (seq, turn, excerpt_text(tail, true)),
+        None => (0, 0, String::new()),
+    };
+    let (turns, status, last_prompt) = match latest {
+        None => (0, "new".to_string(), String::new()),
+        Some((turn, prompt, status)) => (turn, status, excerpt_text(prompt, false)),
+    };
+    let needs_you = needs_you(c, &session)?;
+    Ok(SessionSummary {
+        session,
+        order,
+        created_ms,
+        title: keep_head(excerpt_text(title, false), TITLE_MAX),
+        turns,
+        status,
+        last_prompt: keep_head(last_prompt, PROMPT_MAX),
+        last_reply,
+        answer_seq,
+        answer_turn,
+        seen_through,
+        needs_you: needs_you.map(|n| keep_head(n, NEEDS_MAX)),
+    })
+}
+
+const SESSION_COLUMNS: &str = "s.rowid, s.id, s.created_ms, COALESCE(se.through, 0)";
+
+type SessionRow = (i64, String, i64, i64);
+
+fn session_row(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+/// A page of session summaries in creation order after `after`, within
+/// `budget` serialized bytes, with the high-water seq of the same read.
+fn sessions_in(
+    c: &Connection,
+    after: i64,
+    budget: usize,
+) -> rusqlite::Result<(i64, Vec<SessionSummary>, bool)> {
+    let high_water: i64 =
+        c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {SESSION_COLUMNS} FROM sessions s LEFT JOIN seen se ON se.session = s.id
+         WHERE s.rowid > ?1 ORDER BY s.rowid LIMIT ?2"
+    ))?;
+    let rows: Vec<SessionRow> = stmt
+        .query_map(params![after, SESSIONS_PAGE as i64 + 1], session_row)?
+        .collect::<Result<_, _>>()?;
+    let mut more = rows.len() > SESSIONS_PAGE;
+    let mut out = Vec::new();
+    let mut size = 0;
+    for (order, id, created, seen) in rows.into_iter().take(SESSIONS_PAGE) {
+        let s = session_summary(c, order, id, created, seen)?;
+        size += serde_json::to_string(&s)
+            .map(|j| j.len())
+            .unwrap_or(usize::MAX);
+        if !out.is_empty() && size > budget {
+            more = true;
+            break;
+        }
+        out.push(s);
+    }
+    Ok((high_water, out, more))
+}
+
+/// Non-frame events per page of a sessions watch scan.
+pub const CHANGES_PAGE: i64 = 256;
+
+/// One page of a sessions watch scan: summaries of the sessions with
+/// lifecycle or attention events among the first `limit` such events in
+/// (`after`, `through`], and the seq the scan covered (`through` once
+/// nothing is left). A session can appear in more than one page of a scan.
+/// `high_water` is `through` or less, so it is a safe resume cursor; the
+/// summaries may be fresher than it, never older.
+pub struct ChangedPage {
+    pub high_water: i64,
+    pub sessions: Vec<SessionSummary>,
+    pub covered: i64,
+}
+
+fn changed_sessions_in(
+    c: &Connection,
+    after: i64,
+    through: i64,
+    limit: i64,
+) -> rusqlite::Result<ChangedPage> {
+    let high_water: i64 = c
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+        .map(|h: i64| h.min(through))?;
+    let mut stmt = c.prepare_cached(
+        "SELECT seq, session FROM events
+         WHERE seq > ?1 AND seq <= ?2 AND kind <> 'stream.frame' ORDER BY seq LIMIT ?3",
+    )?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map(params![after, through, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let covered = match rows.last() {
+        Some((seq, _)) if rows.len() as i64 >= limit => *seq,
+        _ => through,
+    };
+    let mut ids: Vec<String> = rows.into_iter().map(|(_, s)| s).collect();
+    ids.sort();
+    ids.dedup();
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {SESSION_COLUMNS} FROM sessions s LEFT JOIN seen se ON se.session = s.id
+         WHERE s.id = ?1"
+    ))?;
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(row) = stmt.query_row([id], session_row).optional()? {
+            found.push(row);
+        }
+    }
+    found.sort_by_key(|r| r.0);
+    let mut sessions = Vec::with_capacity(found.len());
+    for (order, id, created, seen) in found {
+        sessions.push(session_summary(c, order, id, created, seen)?);
+    }
+    Ok(ChangedPage {
+        high_water,
+        sessions,
+        covered,
+    })
+}
+
+const LATEST_ADMISSION: &str = "SELECT seq, session FROM admissions ORDER BY seq DESC LIMIT 1";
+
+/// The session with the latest activity: the newest turn admission
+/// (retries included) or, with `or_created`, the newest session creation,
+/// whichever came last. Reading (`session.seen`) is not activity.
+pub fn most_recent_session(c: &Connection, or_created: bool) -> rusqlite::Result<Option<String>> {
+    let admitted: Option<(i64, String)> = c
+        .query_row(LATEST_ADMISSION, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let created: Option<(i64, String)> = c
+        .query_row(
+            "SELECT COALESCE((SELECT MIN(seq) FROM events e
+                               WHERE e.session = s.id AND e.kind = 'session.created'), 0), s.id
+             FROM sessions s ORDER BY s.rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match (admitted, created) {
+        (Some((a, s)), Some((c, n))) => Some(if or_created && c > a { n } else { s }),
+        (Some((_, s)), None) => Some(s),
+        (None, Some((_, n))) => Some(n),
+        (None, None) => None,
     })
 }
 
@@ -1437,5 +1824,402 @@ mod tests {
         assert_eq!(mode(), mode_before, "journal mode untouched");
         assert_ne!(mode_before, "wal");
         remove_temp_db(&path);
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c).unwrap();
+        c
+    }
+
+    fn session(c: &mut Connection, id: &str) {
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sessions(id, created_ms, last_seq) VALUES (?1, 0, 0)",
+            [id],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn turn(c: &mut Connection, id: &str, n: i64, prompt: &str, status: &str) -> i64 {
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO turns(session, turn, command_id, text, system_rev, config_rev, status, attempts)
+             VALUES (?1, ?2, ?3, ?4, 's', 'c', ?5, 1)",
+            params![id, n, format!("{id}-{n}"), prompt, status],
+        )
+        .unwrap();
+        let kind = match status {
+            "done" => "attempt.settled",
+            "failed" => "attempt.failed",
+            "cancelled" => "attempt.cancelled",
+            "interrupted" => "attempt.interrupted",
+            _ => "attempt.started",
+        };
+        let ev = append(
+            &tx,
+            NewEvent {
+                kind,
+                session: id.into(),
+                turn: Some(n),
+                attempt: Some(1),
+                data: serde_json::json!({"error": "HTTP 500"}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if status == "done" {
+            tx.execute(
+                "INSERT INTO answers(session, turn, attempt, text, reasoning, finish, seq)
+                 VALUES (?1, ?2, 1, ?3, '', 'stop', ?4)",
+                params![id, n, "é".repeat(400), ev.seq],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        ev.seq
+    }
+
+    fn summaries(c: &Connection) -> Vec<SessionSummary> {
+        sessions_in(c, 0, 1 << 20).unwrap().1
+    }
+
+    #[test]
+    fn unread_needs_you_and_seen_are_separate() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        session(&mut c, "s-b");
+        let answer = turn(&mut c, "s-a", 1, "first", "done");
+        turn(&mut c, "s-b", 1, "broken", "failed");
+        let s = summaries(&c);
+        assert_eq!(s[0].session, "s-a");
+        assert!(s[0].unread() && s[0].needs_you.is_none());
+        assert!(!s[1].unread());
+        assert!(s[1].needs_you.as_deref().unwrap().contains("HTTP 500"));
+
+        let tx = c.transaction().unwrap();
+        assert_eq!(mark_seen(&tx, "s-a", answer).unwrap().0, Some(answer));
+        // Reading a failed session does not clear its need.
+        mark_seen(&tx, "s-b", i64::MAX).unwrap();
+        // Never backwards.
+        let (now, events) = mark_seen(&tx, "s-a", 1).unwrap();
+        assert_eq!((now, events.len()), (Some(answer), 0));
+        assert_eq!(mark_seen(&tx, "s-x", 1).unwrap().0, None);
+        tx.commit().unwrap();
+        let s = summaries(&c);
+        assert!(!s[0].unread());
+        assert!(s[1].needs_you.is_some());
+        // Clamped to what is committed.
+        let high: i64 = c
+            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert!(s[1].seen_through <= high);
+        // A later answer is unread again; a cancelled turn is no answer
+        // and leaves the failure needing the user.
+        turn(&mut c, "s-a", 2, "second", "done");
+        turn(&mut c, "s-b", 2, "again", "cancelled");
+        let s = summaries(&c);
+        assert!(s[0].unread());
+        assert!(!s[1].unread() && s[1].needs_you.is_some());
+    }
+
+    /// Record an attempt end (or start, for `running`) of an existing turn.
+    fn attempt(c: &mut Connection, id: &str, n: i64, a: i64, status: &str) {
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "UPDATE turns SET status = ?3, attempts = ?4 WHERE session = ?1 AND turn = ?2",
+            params![id, n, status, a],
+        )
+        .unwrap();
+        let kind = match status {
+            "done" => "attempt.settled",
+            "cancelled" => "attempt.cancelled",
+            "failed" => "attempt.failed",
+            _ => "attempt.started",
+        };
+        let ev = append(
+            &tx,
+            NewEvent {
+                kind,
+                session: id.into(),
+                turn: Some(n),
+                attempt: Some(a),
+                data: serde_json::json!({}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if status == "done" {
+            tx.execute(
+                "INSERT INTO answers(session, turn, attempt, text, reasoning, finish, seq)
+                 VALUES (?1, ?2, ?3, 'ok', '', 'stop', ?4)",
+                params![id, n, a, ev.seq],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    fn needs(c: &Connection) -> bool {
+        summaries(c)[0].needs_you.is_some()
+    }
+
+    #[test]
+    fn needs_you_persists_through_new_turns_and_cancels_until_a_reply_settles() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        turn(&mut c, "s-a", 1, "broken", "failed");
+        assert!(needs(&c));
+        turn(&mut c, "s-a", 2, "next", "running");
+        assert!(needs(&c), "a running new turn cleared it");
+        attempt(&mut c, "s-a", 2, 1, "cancelled");
+        assert!(needs(&c), "a cancelled new turn cleared it");
+        turn(&mut c, "s-a", 3, "again", "done");
+        assert!(!needs(&c), "a settled reply clears it");
+    }
+
+    #[test]
+    fn needs_you_persists_through_a_retry_until_it_settles() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        turn(&mut c, "s-a", 1, "broken", "failed");
+        attempt(&mut c, "s-a", 1, 2, "running");
+        assert!(needs(&c), "a running retry cleared it");
+        attempt(&mut c, "s-a", 1, 2, "cancelled");
+        assert!(needs(&c), "a cancelled retry cleared it");
+        attempt(&mut c, "s-a", 1, 3, "running");
+        attempt(&mut c, "s-a", 1, 3, "done");
+        assert!(!needs(&c), "a settled retry clears it");
+        // A later interruption needs the user again.
+        turn(&mut c, "s-a", 2, "cut", "interrupted");
+        let s = &summaries(&c)[0];
+        assert!(s.needs_you.as_deref().unwrap().contains("daemon stopped"));
+    }
+
+    #[test]
+    fn excerpts_keep_text_after_an_embedded_nul() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO turns(session, turn, command_id, text, system_rev, config_rev, status, attempts)
+             VALUES ('s-a', 1, 'c', ?1, 's', 'c', 'done', 1)",
+            ["a\0after-nul"],
+        )
+        .unwrap();
+        let reply = format!("{}\0reply-end", "é".repeat(400));
+        tx.execute(
+            "INSERT INTO answers(session, turn, attempt, text, reasoning, finish, seq)
+             VALUES ('s-a', 1, 1, ?1, '', 'stop', 7)",
+            [&reply],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let s = &summaries(&c)[0];
+        assert_eq!(s.title, "a\0after-nul");
+        assert_eq!(s.last_prompt, "a\0after-nul");
+        assert!(s.last_reply.ends_with("é\0reply-end"), "{:?}", s.last_reply);
+        assert!(s.last_reply.len() <= REPLY_MAX);
+        assert_eq!((s.answer_seq, s.answer_turn), (7, 1));
+    }
+
+    #[test]
+    fn excerpts_cut_on_char_boundaries() {
+        assert_eq!(excerpt_text("aé".as_bytes()[..2].to_vec(), false), "a");
+        assert_eq!(excerpt_text("éb".as_bytes()[1..].to_vec(), true), "b");
+        assert_eq!(excerpt_text(b"x\0y".to_vec(), true), "x\0y");
+    }
+
+    #[test]
+    fn the_answer_turn_is_the_newest_answers_turn() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        assert_eq!(summaries(&c)[0].answer_turn, 0);
+        turn(&mut c, "s-a", 1, "one", "done");
+        turn(&mut c, "s-a", 2, "two", "done");
+        turn(&mut c, "s-a", 3, "three", "failed");
+        let s = &summaries(&c)[0];
+        assert_eq!(s.answer_turn, 2);
+    }
+
+    #[test]
+    fn changed_session_scans_are_paged_by_events() {
+        let mut c = conn();
+        for i in 0..10 {
+            session(&mut c, &format!("s-{i}"));
+            turn(&mut c, &format!("s-{i}"), 1, "q", "done");
+        }
+        let through: i64 = c
+            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let mut cursor = 0;
+        let mut pages = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        while cursor < through {
+            let p = changed_sessions_in(&c, cursor, through, 3).unwrap();
+            assert!(p.sessions.len() <= 3);
+            assert!(p.covered > cursor && p.covered <= through);
+            seen.extend(p.sessions.into_iter().map(|s| s.session));
+            cursor = p.covered;
+            pages += 1;
+        }
+        assert_eq!(seen.len(), 10);
+        assert!(pages >= 4, "{pages}");
+    }
+
+    fn created(c: &mut Connection, id: &str) {
+        session(c, id);
+        let tx = c.transaction().unwrap();
+        append(
+            &tx,
+            NewEvent {
+                kind: "session.created",
+                session: id.into(),
+                data: serde_json::json!({}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn admit(c: &mut Connection, id: &str, n: i64) {
+        let seq = turn(c, id, n, "q", "done");
+        c.execute(
+            "INSERT INTO admissions(command_id, digest, session, turn, attempt, seq)
+             VALUES (?1, 'd', ?2, ?3, 1, ?4)",
+            params![format!("{id}-{n}"), id, n, seq],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_most_recent_session_follows_turns_not_reading() {
+        let mut c = conn();
+        assert_eq!(most_recent_session(&c, true).unwrap(), None);
+        created(&mut c, "s-a");
+        assert_eq!(
+            most_recent_session(&c, true).unwrap().as_deref(),
+            Some("s-a")
+        );
+        admit(&mut c, "s-a", 1);
+        created(&mut c, "s-b");
+        admit(&mut c, "s-b", 1);
+        admit(&mut c, "s-a", 2);
+        // Reading B's older answer is no activity.
+        let tx = c.transaction().unwrap();
+        mark_seen(&tx, "s-b", i64::MAX).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            most_recent_session(&c, false).unwrap().as_deref(),
+            Some("s-a")
+        );
+        assert_eq!(
+            most_recent_session(&c, true).unwrap().as_deref(),
+            Some("s-a")
+        );
+        // A new empty session: the newest for `open`, never for replay.
+        created(&mut c, "s-c");
+        assert_eq!(
+            most_recent_session(&c, false).unwrap().as_deref(),
+            Some("s-a")
+        );
+        assert_eq!(
+            most_recent_session(&c, true).unwrap().as_deref(),
+            Some("s-c")
+        );
+    }
+
+    #[test]
+    fn summaries_are_bounded_and_keep_creation_order() {
+        let mut c = conn();
+        for i in 0..5 {
+            session(&mut c, &format!("s-{i}"));
+        }
+        turn(&mut c, "s-3", 1, &"\u{1b}x".repeat(10_000), "done");
+        let s = summaries(&c);
+        let ids: Vec<&str> = s.iter().map(|s| s.session.as_str()).collect();
+        assert_eq!(ids, ["s-0", "s-1", "s-2", "s-3", "s-4"]);
+        let big = &s[3];
+        assert!(big.title.len() <= TITLE_MAX && big.last_prompt.len() <= PROMPT_MAX);
+        assert!(big.last_reply.len() <= REPLY_MAX && big.last_reply.ends_with('é'));
+        assert_eq!(s[0].status, "new");
+        // Pages continue after the last order.
+        let (_, rest, more) = sessions_in(&c, s[1].order, 1 << 20).unwrap();
+        assert_eq!(rest.len(), 3);
+        assert!(!more);
+        // A small budget still returns one and says more follow.
+        let (_, one, more) = sessions_in(&c, 0, 1).unwrap();
+        assert_eq!((one.len(), more), (1, true));
+    }
+
+    #[test]
+    fn changed_sessions_skip_stream_frames() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        session(&mut c, "s-b");
+        let seq = turn(&mut c, "s-a", 1, "q", "running");
+        let tx = c.transaction().unwrap();
+        append(
+            &tx,
+            NewEvent {
+                kind: "stream.frame",
+                session: "s-b".into(),
+                data: serde_json::json!({"chunks": []}),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let through: i64 = c
+            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let page = changed_sessions_in(&c, seq - 1, through, CHANGES_PAGE).unwrap();
+        assert_eq!(page.covered, through);
+        let ids: Vec<&str> = page.sessions.iter().map(|s| s.session.as_str()).collect();
+        assert_eq!(ids, ["s-a"]);
+    }
+
+    #[test]
+    fn the_latest_admission_is_read_through_a_seq_index() {
+        let c = conn();
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATEST_ADMISSION}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("; ");
+        assert!(plan.contains("admissions_seq"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn a_changed_page_never_reads_past_its_scan_boundary() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        let through = turn(&mut c, "s-a", 1, "q", "running");
+        // Committed after the round's boundary was frozen.
+        session(&mut c, "s-b");
+        turn(&mut c, "s-b", 1, "q", "running");
+        let page = changed_sessions_in(&c, 0, through, CHANGES_PAGE).unwrap();
+        assert_eq!((page.high_water, page.covered), (through, through));
+    }
+
+    #[test]
+    fn a_log_from_before_seen_markers_counts_its_answers_as_seen() {
+        let mut c = conn();
+        session(&mut c, "s-a");
+        turn(&mut c, "s-a", 1, "q", "done");
+        c.execute_batch("DROP TABLE seen").unwrap();
+        migrate(&mut c).unwrap();
+        assert!(!summaries(&c)[0].unread());
     }
 }
