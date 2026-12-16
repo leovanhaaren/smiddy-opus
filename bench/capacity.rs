@@ -8,25 +8,35 @@
 //! short turn, then the stream sessions S1..SA (S1 gets a short warm turn
 //! last, so a client started without arguments opens it). The real `smiddy`
 //! client runs in a 24x80 pseudo terminal on S1; then each stream session
-//! gets a long fixture reply from its own protocol client.
+//! gets a long fixture reply from its own protocol client. Only S1's reply
+//! words are padded with `~`, so its screen is told apart from the others.
+//!
+//! Before timing, the bench waits until the Workspace header counts every
+//! session, moves the selection to S1 explicitly and checks the highlighted
+//! row is S1 (open in the conversation).
 //!
 //! While the streams run, the bench repeats blocks of:
 //!   - key echo: type one letter into S1's composer and time until the
 //!     parsed screen's composer row equals everything typed in the block
 //!     (each sample's expected text is unique), then a short pause;
 //!   - a lost-key check (the row equals the typed text), Ctrl+U to clear;
-//!   - two switches: Ctrl+P, Up, Enter, Enter to Q (until its transcript
-//!     shows outside the Workspace), then Ctrl+P, Down, Enter, Enter back to
-//!     S1 (until its streaming reply shows);
-//!   - daemon and client RSS.
+//!   - daemon and client RSS (`ps`, bounded) and each stream's committed
+//!     `stream.frame` events since the last block (protocol `events`);
+//!   - two switches: Ctrl+P, Up, Enter, Enter to Q (until Q's prompt shows
+//!     with nothing streaming, outside the Workspace), then Ctrl+P, Down,
+//!     Enter, Enter back to S1 (until S1's padded streaming reply shows);
+//!     then, untimed, the Workspace must show S1 selected and open.
 //!
 //! Times run from writing the first byte to the PTY until the
 //! vt100 parse of the client's output shows the result, polled every
-//! 250 us. The parse is not physical paint.
+//! 250 us. The parse is not physical paint. A result first seen after its
+//! deadline counts as a timeout.
 //!
 //! A point passes when, over all its runs, key echo p95 <= 32 ms, switch
-//! p95 <= 100 ms, no key was lost or timed out, and every stream was still
-//! running at the end of measurement. Per D the sweep stops at the first
+//! p95 <= 100 ms, no key was lost, no wait timed out, every switch landed on
+//! its target, every stream committed frames throughout the measured window
+//! and still ran at its end, and teardown succeeded. Samples are kept when a
+//! run fails, including in teardown. Per D the sweep stops at the first
 //! failing A. Run through `bench/capacity.sh`.
 
 #[path = "../tests/common/mod.rs"]
@@ -34,6 +44,7 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 const ECHO_GATE_MS: f64 = 32.0;
@@ -41,6 +52,11 @@ const SWITCH_GATE_MS: f64 = 100.0;
 const ECHO_TIMEOUT: Duration = Duration::from_secs(2);
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Untimed checks that the selection is on S1.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const PS_TIMEOUT: Duration = Duration::from_secs(5);
+/// A stream with no committed frame for this long has stalled.
+const STALL_LIMIT: Duration = Duration::from_secs(5);
 /// Letters typed per block before the composer is checked and cleared; a
 /// block stays on one composer row at 80 columns.
 const BLOCK_KEYS: usize = 20;
@@ -56,6 +72,12 @@ const MAX_STREAM_WORDS: u64 = 200_000;
 const QUIET: &str = "you: quietzone";
 const STREAMING: &str = "[streaming...]";
 const WORKSPACE: &str = "Workspace ·";
+/// S1's first prompt, so its Workspace title.
+const S1_TITLE: &str = "warms1";
+/// S1's reply words are padded to this many bytes with `~` (at least four
+/// for words up to `MAX_STREAM_WORDS`); no other session shows `~`.
+const S1_PAD: usize = 16;
+const S1_MARK: &str = "~~~~";
 
 struct Opts {
     runs: usize,
@@ -131,11 +153,32 @@ fn parse() -> Opts {
     o
 }
 
-/// Resident memory of a running process; failures are errors, never zero.
+/// Resident memory of a running process through `ps`, bounded by
+/// `PS_TIMEOUT`; failures are errors, never zero.
 fn rss_kib(pid: i32) -> Result<u64, String> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
+    let mut cmd = std::process::Command::new("ps");
+    cmd.args(["-o", "rss=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = OwnedChild(Some(spawn_child(&mut cmd).map_err(|e| format!("ps: {e}"))?));
+    let deadline = Instant::now() + PS_TIMEOUT;
+    loop {
+        match child.0.as_mut().unwrap().try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() > deadline => {
+                return Err(format!("ps did not finish within {PS_TIMEOUT:?}"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) => return Err(format!("ps: {e}")),
+        }
+    }
+    // One short line: the pipe cannot have filled before `ps` exited.
+    let out = child
+        .0
+        .take()
+        .unwrap()
+        .wait_with_output()
         .map_err(|e| format!("ps: {e}"))?;
     if !out.status.success() {
         return Err(format!("ps failed for pid {pid}"));
@@ -146,20 +189,33 @@ fn rss_kib(pid: i32) -> Result<u64, String> {
         .map_err(|_| format!("cannot measure RSS of pid {pid}"))
 }
 
-/// Size of a file; a missing WAL is empty, any other error stops the bench.
-fn file_size(p: &std::path::Path) -> u64 {
-    match std::fs::metadata(p) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => panic!("cannot measure {}: {e}", p.display()),
+/// A child this bench spawned, killed and reaped through its own handle
+/// when dropped unfinished (a hung `ps`, or a panic).
+struct OwnedChild(Option<std::process::Child>);
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
-fn db_bytes(home: &Home) -> Value {
-    json!({
-        "db": file_size(&home.db()),
-        "wal": file_size(&home.db().with_extension("sqlite-wal")),
-    })
+fn file_size(p: &std::path::Path) -> Result<Option<u64>, String> {
+    match std::fs::metadata(p) {
+        Ok(m) => Ok(Some(m.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot measure {}: {e}", p.display())),
+    }
+}
+
+/// Database and WAL sizes. An absent WAL is legitimate (checkpointed away
+/// or not created yet); an absent database is an error.
+fn db_bytes(home: &Home) -> Result<Value, String> {
+    let db = file_size(&home.db())?.ok_or("the event database is missing")?;
+    let wal = file_size(&home.db().with_extension("sqlite-wal"))?;
+    Ok(json!({"db": db, "wal": wal.unwrap_or(0), "wal_present": wal.is_some()}))
 }
 
 fn pick(v: &[f64], q: f64) -> f64 {
@@ -202,15 +258,35 @@ fn composer_row(pty: &Pty) -> String {
     row.trim_end().to_string()
 }
 
-/// Poll `f` until it holds; the time since `t0`, or None at the deadline.
+/// The Workspace list row drawn in reverse video (the focused selection).
+/// The header (row 0) is reversed too; list rows start at row 2.
+fn selected_row(pty: &Pty) -> Option<String> {
+    let p = pty.screen.lock().unwrap();
+    let s = p.screen();
+    let (rows, cols) = s.size();
+    let texts: Vec<String> = s.rows(0, cols).collect();
+    (2..rows.saturating_sub(1))
+        .find(|&r| s.cell(r, 0).is_some_and(|c| c.inverse()))
+        .map(|r| texts[r as usize].clone())
+}
+
+/// S1's row, marked (second column) as the session open in the
+/// conversation.
+fn is_s1_row(row: &str) -> bool {
+    row.contains(S1_TITLE) && row.chars().nth(1) == Some('·')
+}
+
+/// Poll `f` until it holds; the time since `t0`, or None once more than
+/// `timeout` has passed, also when `f` first holds on that late poll.
 fn time_until(t0: Instant, timeout: Duration, mut f: impl FnMut() -> bool) -> Option<f64> {
-    let deadline = t0 + timeout;
     loop {
-        if f() {
-            return Some(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        if Instant::now() > deadline {
+        let ok = f();
+        let elapsed = t0.elapsed();
+        if elapsed > timeout {
             return None;
+        }
+        if ok {
+            return Some(elapsed.as_secs_f64() * 1000.0);
         }
         std::thread::sleep(Duration::from_micros(250));
     }
@@ -229,19 +305,20 @@ fn submit(c: &mut Client, cmd: &str, session: &str, text: &str) {
     assert_eq!(r["type"], "admitted", "submit {cmd}: {r}");
 }
 
-fn running(c: &mut Client) -> usize {
+/// Running replies and the high-water seq.
+fn status(c: &mut Client) -> Result<(usize, i64), String> {
     let r = c.call(json!({"type": "status"}));
-    r["running"]
-        .as_array()
-        .unwrap_or_else(|| panic!("status: {r}"))
-        .len()
+    match (r["running"].as_array(), r["high_water"].as_i64()) {
+        (Some(run), Some(h)) => Ok((run.len(), h)),
+        _ => Err(format!("status: {r}")),
+    }
 }
 
 /// Wait until the daemon runs exactly `n` replies.
 fn wait_running(c: &mut Client, n: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        let r = running(c);
+        let r = status(c).unwrap_or_else(|e| panic!("{e}")).0;
         if r == n {
             return;
         }
@@ -301,7 +378,12 @@ fn populate(home: &Home, d: usize, a: usize) -> Setup {
     submit(&mut c, "q", &q, "quietzone #words=3 #delay=0");
     let streams: Vec<String> = (0..a).map(|_| open_new(&mut c)).collect();
     wait_running(&mut c, 0, SETUP_TIMEOUT);
-    submit(&mut c, "w1", &streams[0], "warms1 #words=3 #delay=0");
+    submit(
+        &mut c,
+        "w1",
+        &streams[0],
+        &format!("{S1_TITLE} #words=3 #delay=0"),
+    );
     wait_running(&mut c, 0, SETUP_TIMEOUT);
     let list = all_sessions(&mut c);
     let total = d + 1 + a;
@@ -319,6 +401,54 @@ fn populate(home: &Home, d: usize, a: usize) -> Setup {
     }
 }
 
+/// Committed reply-text progress of one stream session in the measured
+/// window.
+struct Progress {
+    session: String,
+    cursor: i64,
+    frames: u64,
+    last_frame: Instant,
+    longest_gap: Duration,
+}
+
+/// Reply-text frames in a page of events, and the page's last seq.
+/// Keep-alive comments are committed as `stream.frame` too; only frames that
+/// advance the reply text are progress.
+fn text_frames(events: &[Value]) -> (u64, Option<i64>) {
+    let mut n = 0;
+    let mut last = None;
+    for e in events {
+        last = e["seq"].as_i64().max(last);
+        let d = &e["data"];
+        if e["kind"] == "stream.frame" && d["text_end"].as_i64() > d["text_start"].as_i64() {
+            n += 1;
+        }
+    }
+    (n, last)
+}
+
+/// Read each stream's events committed since its cursor (one bounded page
+/// per session; a full page continues at the next check) and count its
+/// reply-text frames.
+fn check_progress(ctl: &mut Client, streams: &mut [Progress]) -> Result<(), String> {
+    for p in streams.iter_mut() {
+        let r = ctl
+            .call(json!({"type": "events", "session": p.session, "after": p.cursor, "limit": 512}));
+        let events = r["events"]
+            .as_array()
+            .ok_or_else(|| format!("events: {r}"))?;
+        let (new, last) = text_frames(events);
+        p.cursor = last.unwrap_or(p.cursor).max(p.cursor);
+        let now = Instant::now();
+        p.longest_gap = p.longest_gap.max(now - p.last_frame);
+        if new > 0 {
+            p.frames += new;
+            p.last_frame = now;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Run {
     echo_ms: Vec<f64>,
@@ -326,9 +456,20 @@ struct Run {
     switch_ms: Vec<(&'static str, bool, f64)>,
     lost_keys: Vec<String>,
     timeouts: Vec<String>,
+    /// A switch back that did not leave S1 selected and open.
+    wrong_session: Vec<String>,
+    /// What ended the run early (a panic in setup, `ps`, the protocol).
+    errors: Vec<String>,
+    /// Teardown failures; the samples stay valid and are kept.
+    cleanup_errors: Vec<String>,
+    /// Per stream session S1..SA: frames committed while measured, and the
+    /// longest stretch between checks without a new one.
+    stream_frames: Vec<u64>,
+    stream_longest_gap_ms: Vec<f64>,
+    stream_problems: Vec<String>,
+    streams_running_at_end: Option<usize>,
     daemon_rss_kib: Vec<f64>,
     client_rss_kib: Vec<f64>,
-    streams_running_at_end: usize,
     setup_ms: f64,
     measured_ms: f64,
     db_live: Value,
@@ -344,7 +485,13 @@ impl Run {
             "switch_ms": stats(&self.switch_ms.iter().map(|s| s.2).collect::<Vec<_>>()),
             "lost_keys": self.lost_keys,
             "timeouts": self.timeouts,
+            "wrong_session": self.wrong_session,
+            "errors": self.errors,
+            "cleanup_errors": self.cleanup_errors,
             "streams_running_at_end": self.streams_running_at_end,
+            "stream_frames": self.stream_frames,
+            "stream_longest_gap_ms": self.stream_longest_gap_ms,
+            "stream_problems": self.stream_problems,
             "daemon_rss_kib": stats(&self.daemon_rss_kib),
             "client_rss_kib": stats(&self.client_rss_kib),
             "db_live_bytes": self.db_live,
@@ -357,9 +504,60 @@ impl Run {
             },
         })
     }
+
+    /// Why this run fails its point; empty when it does not.
+    fn reasons(&self, active: usize) -> Vec<String> {
+        let mut r = self.errors.clone();
+        if !self.lost_keys.is_empty() {
+            r.push(format!("lost keys: {}", self.lost_keys.join("; ")));
+        }
+        r.extend(self.timeouts.iter().cloned());
+        r.extend(self.wrong_session.iter().cloned());
+        r.extend(self.stream_problems.iter().cloned());
+        match self.streams_running_at_end {
+            Some(n) if n == active => {}
+            Some(n) => r.push(format!(
+                "{n} of {active} streams running at the end (invalid)"
+            )),
+            None if self.errors.is_empty() => {
+                r.push("streams running at the end not measured".into())
+            }
+            None => {}
+        }
+        r.extend(self.cleanup_errors.iter().map(|e| format!("cleanup: {e}")));
+        r
+    }
 }
 
-/// Switch with Ctrl+P, `arrow`, Enter, Enter; time until `shown` holds.
+fn panic_text(e: Box<dyn std::any::Any + Send>) -> String {
+    e.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "panic".into())
+}
+
+/// One teardown step: its failure or panic is recorded in `errors`, and
+/// later steps still run.
+fn cleanup<T>(
+    errors: &mut Vec<String>,
+    what: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            errors.push(format!("{what}: {e}"));
+            None
+        }
+        Err(e) => {
+            errors.push(format!("{what}: {}", panic_text(e)));
+            None
+        }
+    }
+}
+
+/// Switch with Ctrl+P, `arrow`, Enter, Enter; time until `shown` holds
+/// outside the Workspace.
 fn switch(
     pty: &mut Pty,
     run: &mut Run,
@@ -389,54 +587,103 @@ fn switch(
     }
 }
 
-fn measure(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize) -> Run {
+/// Untimed: open the Workspace, require every session listed and the
+/// highlighted row to be S1, open in the conversation; then close it. So
+/// the conversation shows S1, and Up from the selection reaches Q.
+fn verify_on_s1(pty: &mut Pty, total: usize) -> Result<(), String> {
+    let header = format!("{WORKSPACE} {total} sessions");
+    pty.type_text("\x10");
+    let ok = time_until(Instant::now(), VERIFY_TIMEOUT, || {
+        screen(pty).contains(&header) && selected_row(pty).is_some_and(|r| is_s1_row(&r))
+    });
+    let seen = (screen(pty), selected_row(pty));
+    pty.type_text("\x1b");
+    let closed = time_until(Instant::now(), VERIFY_TIMEOUT, || {
+        !screen(pty).contains(WORKSPACE)
+    });
+    match (ok, closed) {
+        (Some(_), Some(_)) => Ok(()),
+        (None, _) => {
+            eprintln!("selection not on S1; screen:\n{}", seen.0);
+            Err(format!("selection not on S1: highlighted row {:?}", seen.1))
+        }
+        (_, None) => Err("the Workspace did not close".into()),
+    }
+}
+
+/// Fill `run`; when this panics, the samples gathered so far stay in it.
+fn measure(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize, run: &mut Run) {
     let home = Home::with_fixture(fixture);
     home.spawn_daemon_detached();
     let setup = populate(&home, d, a);
-    let mut run = Run {
-        setup_ms: setup.setup_ms,
-        ..Run::default()
-    };
+    run.setup_ms = setup.setup_ms;
 
     let mut pty = Pty::spawn(home.command(), 24, 80);
     // The status line may drop `connected` for the attention counter; the
     // attached transcript proves the attach.
-    pty.wait_for("you: warms1", SETUP_TIMEOUT);
+    pty.wait_for(&format!("you: {S1_TITLE}"), SETUP_TIMEOUT);
 
-    // Total stream bytes are bounded by words x A.
+    // Total stream bytes are bounded by words x A x the padded word size.
     let words =
         ((o.duration_secs + STREAM_SLACK_SECS) * 1000 / o.word_delay_ms).clamp(1, MAX_STREAM_WORDS);
     let mut streamers: Vec<Client> = Vec::with_capacity(a);
     for (i, s) in setup.stream_sessions.iter().enumerate() {
         let mut c = Client::connect(&home);
+        let pad = if i == 0 {
+            format!(" #pad={S1_PAD}")
+        } else {
+            String::new()
+        };
         submit(
             &mut c,
             &format!("st{i}"),
             s,
-            &format!("stream {i} #words={words} #delay={}", o.word_delay_ms),
+            &format!("stream {i} #words={words} #delay={}{pad}", o.word_delay_ms),
         );
         streamers.push(c);
     }
     let mut ctl = Client::connect(&home);
     wait_running(&mut ctl, a, SETUP_TIMEOUT);
-    pty.wait_for(STREAMING, SETUP_TIMEOUT);
+    pty.wait_for_fn(SETUP_TIMEOUT, |s| {
+        s.contains(STREAMING) && s.contains(S1_MARK)
+    });
 
-    // Let the Workspace list load fully before timing switches.
+    // Warm-up. A selection made while the list was still paging in can rest
+    // on a dormant session (the suspected cause of the earlier D=1000
+    // switch timeout), so wait for the full list, then select S1
+    // explicitly: End, then Up past SA..S2 (creation order), and check.
     pty.type_text("\x10");
     pty.wait_for(
         &format!("{WORKSPACE} {} sessions", setup.total_sessions),
         SETUP_TIMEOUT,
     );
+    pty.type_text(&format!("\x1b[F{}", "\x1b[A".repeat(a - 1)));
+    pty.wait_for_fn(SETUP_TIMEOUT, |_| {
+        selected_row(&pty).is_some_and(|r| is_s1_row(&r))
+    });
     pty.type_text("\x1b");
     pty.wait_for_fn(SETUP_TIMEOUT, |s| {
-        !s.contains(WORKSPACE) && s.contains(STREAMING)
+        !s.contains(WORKSPACE) && s.contains(S1_MARK)
     });
+    verify_on_s1(&mut pty, setup.total_sessions).unwrap_or_else(|e| panic!("warm-up: {e}"));
 
     // Pids are only read here for `ps`; nothing is signalled through them.
     let daemon_pid = home.answering_pid().expect("daemon running");
     let client_pid = pty.child.id() as i32;
     let letters: Vec<char> = ('a'..='z').collect();
+    let (_, start_hw) = status(&mut ctl).unwrap_or_else(|e| panic!("{e}"));
     let started = Instant::now();
+    let mut progress: Vec<Progress> = setup
+        .stream_sessions
+        .iter()
+        .map(|s| Progress {
+            session: s.clone(),
+            cursor: start_hw,
+            frames: 0,
+            last_frame: started,
+            longest_gap: Duration::ZERO,
+        })
+        .collect();
     let duration = Duration::from_secs(o.duration_secs);
     let max_blocks = o.samples.div_ceil(BLOCK_KEYS);
     let mut typed_total = 0usize;
@@ -490,17 +737,30 @@ fn measure(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize) -> Run {
                 run.daemon_rss_kib.push(dr as f64);
                 run.client_rss_kib.push(cr as f64);
             }
-            (e1, e2) => panic!("RSS: {e1:?} {e2:?}"),
+            (e1, e2) => {
+                run.errors.push(format!("RSS: {e1:?} {e2:?}"));
+                break;
+            }
         }
-        if !switch(&mut pty, &mut run, "quiet", "\x1b[A", block == 0, |s| {
-            s.contains(QUIET)
+        if let Err(e) = check_progress(&mut ctl, &mut progress) {
+            run.errors.push(e);
+            break;
+        }
+        // Q is settled: its prompt shows and nothing streams on screen.
+        if !switch(&mut pty, run, "quiet", "\x1b[A", block == 0, |s| {
+            s.contains(QUIET) && !s.contains(STREAMING)
         }) {
             break;
         }
         std::thread::sleep(KEY_GAP);
-        if !switch(&mut pty, &mut run, "stream", "\x1b[B", false, |s| {
-            s.contains(STREAMING) && !s.contains(QUIET)
+        // S1 itself, not just any stream: only its words carry `~`.
+        if !switch(&mut pty, run, "stream", "\x1b[B", false, |s| {
+            s.contains(STREAMING) && s.contains(S1_MARK) && !s.contains(QUIET)
         }) {
+            break;
+        }
+        if let Err(e) = verify_on_s1(&mut pty, setup.total_sessions) {
+            run.wrong_session.push(e);
             break;
         }
         std::thread::sleep(KEY_GAP);
@@ -509,34 +769,102 @@ fn measure(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize) -> Run {
         }
     }
     run.measured_ms = started.elapsed().as_secs_f64() * 1000.0;
-    run.streams_running_at_end = running(&mut ctl);
 
+    // While the streams still run: their progress, their count, the disk.
+    match check_progress(&mut ctl, &mut progress) {
+        Ok(()) => {
+            for (i, p) in progress.iter().enumerate() {
+                if p.frames == 0 {
+                    run.stream_problems.push(format!(
+                        "stream S{} committed no frame while measured",
+                        i + 1
+                    ));
+                } else if p.longest_gap > STALL_LIMIT {
+                    run.stream_problems.push(format!(
+                        "stream S{} committed no frame for {} ms",
+                        i + 1,
+                        p.longest_gap.as_millis()
+                    ));
+                }
+            }
+        }
+        Err(e) => run.errors.push(e),
+    }
+    run.stream_frames = progress.iter().map(|p| p.frames).collect();
+    run.stream_longest_gap_ms = progress
+        .iter()
+        .map(|p| p.longest_gap.as_secs_f64() * 1000.0)
+        .collect();
+    match status(&mut ctl) {
+        Ok((n, _)) => run.streams_running_at_end = Some(n),
+        Err(e) => run.errors.push(e),
+    }
+    match db_bytes(&home) {
+        Ok(v) => run.db_live = v,
+        Err(e) => run.errors.push(format!("disk while streaming: {e}")),
+    }
+
+    // Teardown: every step runs and records its own failure.
     drop(pty);
     drop(streamers);
-    let r = ctl.call(json!({"type": "cancel"}));
-    assert_eq!(r["type"], "cancelled", "cancel: {r}");
-    wait_running(&mut ctl, 0, SETUP_TIMEOUT);
-    run.db_live = db_bytes(&home);
+    let errors = &mut run.cleanup_errors;
+    let cancelled = cleanup(errors, "cancel", || {
+        let r = ctl.call(json!({"type": "cancel"}));
+        match r["type"].as_str() {
+            Some("cancelled") => Ok(()),
+            Some("error") if r["code"] == "idle" => {
+                Err("streams ended early (nothing was running to cancel)".to_string())
+            }
+            _ => Err(format!("unexpected answer {r}")),
+        }
+    });
+    if cancelled.is_some() {
+        cleanup(errors, "wait for cancel", || {
+            wait_running(&mut ctl, 0, SETUP_TIMEOUT);
+            Ok(())
+        });
+    }
     drop(ctl);
-    assert!(
-        home.stop_detached_daemon(SETUP_TIMEOUT),
-        "the daemon did not stop on request"
-    );
-    run.db_after_stop = db_bytes(&home);
+    cleanup(errors, "stop", || {
+        if home.stop_detached_daemon(SETUP_TIMEOUT) {
+            Ok(())
+        } else {
+            Err("the daemon did not stop on request".to_string())
+        }
+    });
+    if let Some(v) = cleanup(errors, "disk after stop", || db_bytes(&home)) {
+        run.db_after_stop = v;
+    }
+}
+
+/// One run of a point. A panic fails the run but keeps its samples; the
+/// guards (Pty, Home, clients) dropped while unwinding clean up.
+fn run_once(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize) -> Run {
+    let mut run = Run::default();
+    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        measure(o, fixture, d, a, &mut run)
+    })) {
+        run.errors.push(panic_text(e));
+    }
     run
 }
 
-/// One run of a point; a panic in setup or teardown is a failed run, after
-/// the guards (Pty, Home, clients) dropped during unwinding.
-fn run_once(o: &Opts, fixture: &FixtureProvider, d: usize, a: usize) -> Result<Run, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| measure(o, fixture, d, a))).map_err(
-        |e| {
-            e.downcast_ref::<String>()
-                .cloned()
-                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_else(|| "panic".into())
-        },
-    )
+/// The result file, created before the sweep starts: a new file only,
+/// never an existing file or a symlink, readable by its owner only.
+fn create_out(p: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(p)
+        .unwrap_or_else(|e| {
+            panic!(
+                "cannot create {} as a new file: {e}; use a new path in a private directory",
+                p.display()
+            )
+        })
 }
 
 fn active_steps(max: usize) -> Vec<usize> {
@@ -554,6 +882,8 @@ fn active_steps(max: usize) -> Vec<usize> {
 
 fn main() {
     let o = parse();
+    // Before any work, so a bad path fails at once.
+    let mut out = o.out.as_deref().map(create_out);
     let fixture = FixtureProvider::start_with(smiddy::dev::FixtureDefaults {
         record: false,
         ..Default::default()
@@ -570,7 +900,10 @@ fn main() {
             "dormant_session": "one settled turn of 3 words",
             "pty": "24x80, vt100 parse polled every 250 us",
             "echo": format!("{BLOCK_KEYS} letters per block, {} ms pause after each echo, composer cleared with Ctrl+U between blocks", KEY_GAP.as_millis()),
-            "switch": "Ctrl+P, Up or Down, Enter, Enter as one write; until the other session's content shows outside the Workspace",
+            "switch": "Ctrl+P, Up or Down, Enter, Enter as one write; until Q's prompt (nothing streaming) or S1's padded streaming reply shows outside the Workspace; then, untimed, the Workspace must highlight S1 as the open session",
+            "warm_up": "Workspace header counts every session, selection moved to S1 and checked before timing",
+            "streams": format!("each stream must commit stream.frame events during the measured window (checked per block over the protocol), with no gap over {} s, and still run at its end", STALL_LIMIT.as_secs()),
+            "db_live": "database and WAL sizes sampled while the streams still run, before cancel",
             "gates": {"echo_p95_ms": ECHO_GATE_MS, "switch_p95_ms": SWITCH_GATE_MS, "lost_keys": 0},
             "note": "the research contract asks 5 min x 3 runs per point; shorter runs are a first sweep",
         },
@@ -586,42 +919,27 @@ fn main() {
             let mut reasons = Vec::new();
             let (mut echo, mut sw, mut drss, mut crss) = (vec![], vec![], vec![], vec![]);
             for r in 0..o.runs {
-                match run_once(&o, &fixture, d, a) {
-                    Ok(run) => {
-                        if !run.lost_keys.is_empty() {
-                            reasons.push(format!("run {}: lost keys", r + 1));
-                        }
-                        if !run.timeouts.is_empty() {
-                            reasons.push(format!("run {}: {}", r + 1, run.timeouts.join("; ")));
-                        }
-                        if run.streams_running_at_end != a {
-                            reasons.push(format!(
-                                "run {}: {} of {a} streams running at the end (invalid)",
-                                r + 1,
-                                run.streams_running_at_end
-                            ));
-                        }
-                        echo.extend(run.echo_ms.iter().copied());
-                        sw.extend(run.switch_ms.iter().map(|s| s.2));
-                        drss.extend(run.daemon_rss_kib.iter().copied());
-                        crss.extend(run.client_rss_kib.iter().copied());
-                        let j = run.json();
-                        eprintln!(
-                            "D={d} A={a} run {}: echo {} switch {} lost {} timeouts {}",
-                            r + 1,
-                            j["echo_ms"],
-                            j["switch_ms"],
-                            run.lost_keys.len(),
-                            run.timeouts.len()
-                        );
-                        runs.push(j);
+                let run = run_once(&o, &fixture, d, a);
+                let why = run.reasons(a);
+                reasons.extend(why.iter().map(|w| format!("run {}: {w}", r + 1)));
+                echo.extend(run.echo_ms.iter().copied());
+                sw.extend(run.switch_ms.iter().map(|s| s.2));
+                drss.extend(run.daemon_rss_kib.iter().copied());
+                crss.extend(run.client_rss_kib.iter().copied());
+                let j = run.json();
+                eprintln!(
+                    "D={d} A={a} run {}: echo {} switch {} frames {:?} {}",
+                    r + 1,
+                    j["echo_ms"],
+                    j["switch_ms"],
+                    run.stream_frames,
+                    if why.is_empty() {
+                        "ok".to_string()
+                    } else {
+                        format!("FAILED: {}", why.join("; "))
                     }
-                    Err(e) => {
-                        eprintln!("D={d} A={a} run {}: failed: {e}", r + 1);
-                        reasons.push(format!("run {}: {e}", r + 1));
-                        runs.push(json!({"error": e}));
-                    }
-                }
+                );
+                runs.push(j);
             }
             let echo_p95 = p95(&echo);
             let switch_p95 = p95(&sw);
@@ -683,8 +1001,11 @@ fn main() {
         }));
     }
     let text = serde_json::to_string_pretty(&report).unwrap();
-    match &o.out {
-        Some(p) => std::fs::write(p, &text).unwrap(),
+    match &mut out {
+        Some(f) => f
+            .write_all(text.as_bytes())
+            .and_then(|_| f.sync_all())
+            .unwrap_or_else(|e| panic!("cannot write the results: {e}")),
         None => println!("{text}"),
     }
     eprintln!(
@@ -694,4 +1015,104 @@ fn main() {
         )
         .unwrap()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_seen_after_the_deadline_is_a_timeout() {
+        let t0 = Instant::now();
+        let late = time_until(t0, Duration::from_millis(5), || {
+            std::thread::sleep(Duration::from_millis(20));
+            true
+        });
+        assert_eq!(late, None);
+        assert!(time_until(Instant::now(), Duration::from_secs(5), || true).is_some());
+    }
+
+    #[test]
+    fn rss_is_measured_through_a_bounded_ps() {
+        let me = std::process::id() as i32;
+        assert!(rss_kib(me).unwrap() > 0);
+    }
+
+    #[test]
+    fn results_go_to_a_new_private_file_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Home::new();
+        let p = home.path.join("r.json");
+        drop(create_out(&p));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let again = std::panic::catch_unwind(|| create_out(&p));
+        assert!(again.is_err(), "an existing file is refused");
+        let target = home.path.join("target");
+        let link = home.path.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let via_link = std::panic::catch_unwind(|| create_out(&link));
+        assert!(via_link.is_err(), "a symlink is refused");
+        assert!(!target.exists(), "nothing is created through the link");
+    }
+
+    #[test]
+    fn an_absent_wal_is_fine_an_absent_database_is_not() {
+        let home = Home::new();
+        assert!(db_bytes(&home).is_err());
+        std::fs::create_dir_all(home.db().parent().unwrap()).unwrap();
+        std::fs::write(home.db(), b"x").unwrap();
+        let v = db_bytes(&home).unwrap();
+        assert_eq!(v["db"], 1);
+        assert_eq!(v["wal_present"], false);
+    }
+
+    #[test]
+    fn a_teardown_failure_keeps_the_samples_and_fails_the_run() {
+        let mut run = Run {
+            echo_ms: vec![1.0, 2.0],
+            streams_running_at_end: Some(2),
+            ..Run::default()
+        };
+        let errors = &mut run.cleanup_errors;
+        let none: Option<()> = cleanup(errors, "cancel", || {
+            Err("streams ended early (nothing was running to cancel)".into())
+        });
+        assert!(none.is_none());
+        let after = cleanup(errors, "stop", || -> Result<u8, String> { panic!("boom") });
+        assert!(after.is_none());
+        let reasons = run.reasons(2);
+        assert_eq!(
+            reasons,
+            vec![
+                "cleanup: cancel: streams ended early (nothing was running to cancel)",
+                "cleanup: stop: boom"
+            ]
+        );
+        assert_eq!(run.json()["echo_ms"]["n"], 2);
+    }
+
+    #[test]
+    fn only_frames_with_reply_text_count_as_progress() {
+        let frame = |seq: i64, start: i64, end: i64| json!({"seq": seq, "kind": "stream.frame", "data": {"text_start": start, "text_end": end}});
+        let keep_alive = [frame(7, 40, 40), frame(9, 40, 40)];
+        assert_eq!(text_frames(&keep_alive), (0, Some(9)));
+        let text = [
+            frame(10, 40, 46),
+            json!({"seq": 11, "kind": "attempt.settled"}),
+        ];
+        assert_eq!(text_frames(&text), (1, Some(11)));
+    }
+
+    #[test]
+    fn a_stream_without_frames_or_a_count_short_fails_the_run() {
+        let run = Run {
+            streams_running_at_end: Some(1),
+            stream_problems: vec!["stream S2 committed no frame while measured".into()],
+            ..Run::default()
+        };
+        let r = run.reasons(2);
+        assert!(r.iter().any(|w| w.contains("S2 committed no frame")));
+        assert!(r.iter().any(|w| w.contains("1 of 2 streams")));
+    }
 }

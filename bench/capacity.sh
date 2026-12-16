@@ -5,7 +5,12 @@
 #
 #   bench/capacity.sh [--runs 3] [--samples 2000] [--duration-secs 10] \
 #                     [--dormant 0,100,1000] [--max-active 64] \
-#                     [--word-delay-ms 20] [--out results.json]
+#                     [--word-delay-ms 20] [--out FILE]
+#
+# --out creates a new file (mode 0600) and refuses an existing path or a
+# symlink; raw samples belong in a private directory, for example:
+#
+#   out="$(mktemp -d)" && bench/capacity.sh --out "$out/capacity.json"
 set -eu
 cd "$(dirname "$0")/.."
 cargo build --release --quiet
