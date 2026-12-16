@@ -1611,14 +1611,19 @@ impl App {
             hints
         };
         // The first status part is read whole before hints get room: they
-        // shrink to their essential keys (Ctrl+Q always stays).
+        // shrink to their essential keys, and give way entirely to urgent
+        // text (a quit question, a sticky notice, a daemon going away).
         let first = parts.first().map_or(0, |p| p.width());
         let short;
         let hints: &str = if first + hints.width() < width {
             hints
         } else {
             short = essential_hints(hints);
-            &short
+            if first + short.width() < width || !self.urgent() {
+                &short
+            } else {
+                ""
+            }
         };
         let room = width.saturating_sub(hints.width() + 1);
         let shown = fit_parts(&parts, room);
