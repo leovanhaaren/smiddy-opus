@@ -440,6 +440,60 @@ pub async fn cancel(d: &Arc<Daemon>, session: Option<String>) -> Response {
     }
 }
 
+/// Cancel one attempt the client shows as running. Marked in the same
+/// transaction that checks it is still the session's running attempt, so a
+/// newer attempt is never cancelled in its place.
+pub async fn cancel_attempt(d: &Arc<Daemon>, session: String, turn: i64, attempt: i64) -> Response {
+    let marked = d
+        .store
+        .write(move |tx| {
+            let active: bool = tx
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session = ?1 AND turn = ?2
+                           AND attempts = ?3 AND status IN ({ACTIVE})
+                           AND turn = (SELECT MAX(turn) FROM turns WHERE session = ?1))"
+                    ),
+                    params![session, turn, attempt],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !active {
+                return Ok((None, vec![]));
+            }
+            tx.execute(
+                "UPDATE turns SET cancel_requested = 1 WHERE session = ?1 AND turn = ?2",
+                params![session, turn],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((
+                Some(RunningTurn {
+                    session,
+                    turn,
+                    attempt,
+                }),
+                vec![],
+            ))
+        })
+        .await;
+    match marked {
+        Ok(None) => Response::error("stale", "that reply already ended; nothing was cancelled"),
+        Ok(Some(target)) => {
+            crate::hooks::hooks().barrier("cancel_signal").await;
+            let running = d.running.lock().unwrap();
+            if let Some((t, a, tx)) = running.get(&target.session) {
+                if *t == target.turn && *a == target.attempt {
+                    let _ = tx.send(true);
+                }
+            }
+            Response::Cancelled {
+                cancelled: vec![target],
+            }
+        }
+        Err(e) => Response::error("storage", e),
+    }
+}
+
 struct Start {
     config: Config,
     body: Value,
@@ -1173,17 +1227,18 @@ pub async fn open(d: &Arc<Daemon>, session: Option<String>, new: bool, create: b
                 Some(id) => tx
                     .query_row("SELECT id FROM sessions WHERE id = ?1", [id], |r| r.get(0))
                     .optional(),
-                None => tx
-                    .query_row(
-                        "SELECT id FROM sessions ORDER BY last_seq DESC, created_ms DESC LIMIT 1",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional(),
+                // Most recent by activity, never by reading.
+                None => crate::store::most_recent_session(tx, true),
             }
             .map_err(|e| e.to_string())?;
+            // The high water comes from this transaction, so a committed
+            // creation is always answered as such.
+            let high_water = |tx: &rusqlite::Transaction| -> Result<i64, String> {
+                tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            };
             if let Some(id) = found {
-                return Ok((Ok(id), vec![]));
+                return Ok((Ok((id, high_water(tx)?)), vec![]));
             }
             if session.is_some() || !create {
                 return Ok((Err(()), vec![]));
@@ -1204,16 +1259,18 @@ pub async fn open(d: &Arc<Daemon>, session: Option<String>, new: bool, create: b
                 },
             )
             .map_err(|e| e.to_string())?;
-            Ok((Ok(id), vec![ev]))
+            let seq = ev.seq;
+            Ok((Ok((id, seq)), vec![ev]))
         })
         .await;
+    open_response(result)
+}
+
+fn open_response(result: Result<Result<(String, i64), ()>, String>) -> Response {
     match result {
-        Ok(Ok(session)) => match d.store.high_water().await {
-            Ok(high_water) => Response::Session {
-                session,
-                high_water,
-            },
-            Err(e) => Response::error("storage", e),
+        Ok(Ok((session, high_water))) => Response::Session {
+            session,
+            high_water,
         },
         Ok(Err(())) => Response::error("not_found", "no such session"),
         Err(e) => Response::error("storage", e),

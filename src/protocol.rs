@@ -41,10 +41,17 @@ pub enum Request {
     Query {
         command_id: String,
     },
-    /// Cancel the running reply of a session, or of every session.
+    /// Cancel the running reply of a session, or of every session. With
+    /// `turn` and `attempt` (and a session), only that attempt: when it is
+    /// no longer the session's running one nothing is cancelled and the
+    /// answer is a `stale` error.
     Cancel {
         #[serde(default)]
         session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<i64>,
     },
     Retry {
         command_id: String,
@@ -251,9 +258,14 @@ pub struct SessionSummary {
     pub last_reply: String,
     /// Seq of the newest settled answer, and how far the user has seen.
     pub answer_seq: i64,
+    /// The turn of that answer; 0 without one.
+    #[serde(default)]
+    pub answer_turn: i64,
     pub seen_through: i64,
-    /// Why the session waits for the user (its latest turn failed or was
-    /// interrupted). Reading alone never clears it; a new attempt does.
+    /// Why the session waits for the user: its latest attempt to end, other
+    /// than by cancel, failed or was interrupted. Reading, a new turn or a
+    /// retry starting, and a cancel never clear it; only a reply that
+    /// settles does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_you: Option<String>,
 }

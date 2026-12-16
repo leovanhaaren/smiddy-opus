@@ -78,8 +78,9 @@ fn hello_must_come_first_and_match_protocol() {
     let r = c.call(serde_json::json!({"type": "status"}));
     assert_eq!(r["code"], "hello_required");
 
-    // Both a newer and an older (protocol 1, pre-release) client are refused.
-    for v in [99, 1, 2] {
+    // Both a newer and an older (protocols 1-3, pre-release) client are
+    // refused.
+    for v in [99, 1, 2, 3] {
         let mut c = Client::try_connect(&home).unwrap();
         let r = c.call(serde_json::json!({"type": "hello", "protocol": v, "build": "other"}));
         assert_eq!(r["code"], "incompatible", "{v}: {r}");

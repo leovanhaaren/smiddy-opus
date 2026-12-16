@@ -446,6 +446,15 @@ async fn connection(d: Arc<Daemon>, stream: UnixStream) {
                 env.body,
                 Request::Watch { .. } | Request::WatchSessions { .. }
             );
+            // A live id stays bound to its watch: replacing the handle would
+            // detach the old task beyond `unwatch`, cleanup and the limit.
+            if watching && watches.contains_key(&id) {
+                let body = Response::error("duplicate", "a watch with this request id is live");
+                if !send_or_lag(&tx, &laggard, ResponseEnvelope { re: id, body }).await {
+                    break;
+                }
+                continue;
+            }
             if watching && watches.len() >= MAX_WATCHES {
                 let body = Response::error("too_many", "too many watches on one connection");
                 if !send_or_lag(&tx, &laggard, ResponseEnvelope { re: id, body }).await {
@@ -686,7 +695,18 @@ async fn handle(d: &Arc<Daemon>, req: Request) -> Response {
             session::retry(d, command_id, session, turn).await
         }
         Request::Query { command_id } => session::query(d, command_id).await,
-        Request::Cancel { session } => session::cancel(d, session).await,
+        Request::Cancel {
+            session,
+            turn,
+            attempt,
+        } => match (turn, attempt) {
+            (None, None) => session::cancel(d, session).await,
+            (Some(turn), Some(attempt)) => match session {
+                Some(s) => session::cancel_attempt(d, s, turn, attempt).await,
+                None => Response::error("invalid", "an attempt to cancel needs its session"),
+            },
+            _ => Response::error("invalid", "name both the turn and the attempt to cancel"),
+        },
         Request::Events {
             session,
             after,
@@ -801,6 +821,15 @@ struct SessionsWatcher {
 }
 
 impl SessionsWatcher {
+    async fn read_failed(&self, e: String) {
+        crate::ids::log_line(&format!("sessions watch ended: {e}"));
+        let _ = self
+            .send(Response::WatchEnded {
+                reason: "the daemon could not read the event log".into(),
+            })
+            .await;
+    }
+
     async fn send(&self, body: Response) -> bool {
         let msg = ResponseEnvelope { re: self.id, body };
         match tokio::time::timeout(slow_client_limit(), self.tx.send(msg)).await {
@@ -819,49 +848,50 @@ impl SessionsWatcher {
         let d = self.d.clone();
         let mut hints = d.store.subscribe();
         loop {
-            let (high_water, changed) = match d.store.changed_sessions(cursor).await {
-                Ok(r) => r,
-                Err(e) => {
-                    crate::ids::log_line(&format!("sessions watch ended: {e}"));
-                    let _ = self
-                        .send(Response::WatchEnded {
-                            reason: "the daemon could not read the event log".into(),
-                        })
-                        .await;
-                    return;
-                }
+            // One round covers what is committed now; it is read in bounded
+            // pages, and the cursor moves past a page only once it is sent.
+            let through = match d.store.high_water().await {
+                Ok(h) => h,
+                Err(e) => return self.read_failed(e).await,
             };
-            // Every summary is bounded, so pages cut by bytes always fit one
-            // message.
-            let mut page = Vec::new();
-            let mut size = 0;
-            for s in changed {
-                let n = serde_json::to_string(&s).map(|j| j.len()).unwrap_or(0);
-                if !page.is_empty() && size + n > PAGE_BYTES {
+            while cursor < through {
+                let page = match d.store.changed_sessions(cursor, through).await {
+                    Ok(p) => p,
+                    Err(e) => return self.read_failed(e).await,
+                };
+                // Every summary is bounded, so pages cut by bytes always fit
+                // one message.
+                let more = page.covered < through;
+                let mut out = Vec::new();
+                let mut size = 0;
+                for s in page.sessions {
+                    let n = serde_json::to_string(&s).map(|j| j.len()).unwrap_or(0);
+                    if !out.is_empty() && size + n > PAGE_BYTES {
+                        let body = Response::Sessions {
+                            high_water: page.high_water,
+                            sessions: std::mem::take(&mut out),
+                            more: true,
+                        };
+                        if !self.send(body).await {
+                            return;
+                        }
+                        size = 0;
+                    }
+                    size += n;
+                    out.push(s);
+                }
+                if !out.is_empty() {
                     let body = Response::Sessions {
-                        high_water,
-                        sessions: std::mem::take(&mut page),
-                        more: true,
+                        high_water: page.high_water,
+                        sessions: out,
+                        more,
                     };
                     if !self.send(body).await {
                         return;
                     }
-                    size = 0;
                 }
-                size += n;
-                page.push(s);
+                cursor = page.covered;
             }
-            if !page.is_empty() {
-                let body = Response::Sessions {
-                    high_water,
-                    sessions: page,
-                    more: false,
-                };
-                if !self.send(body).await {
-                    return;
-                }
-            }
-            cursor = cursor.max(high_water);
             let heartbeat = tokio::time::Instant::now() + HEARTBEAT;
             crate::hooks::hooks().mark("sessions_idle");
             loop {
